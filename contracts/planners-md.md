@@ -1,0 +1,59 @@
+# `planners-md/1` 运行时与旁路状态契约
+
+单源权威契约，由 `scripts/planners-md.mjs`、`scripts/lib/server.mjs` 与 `review-backend.json` 共同落实，并由 `test/test_contract_sync.mjs` 保持同步校验。
+
+## 1. 核心不变量（Invariants）
+
+- **磁盘 100% 纯净无锚点**：原生 `.md` 仅由人类通过本地编辑/同步或显式采纳修改；内核永不向磁盘写入 `<!-- b:... -->` 注释锚点，不设 `deck` 内置模式，不提供 `export --clean`，不维护 `journal.json`。
+- **100% 协议无关**：内核只解析标准 Markdown（Frontmatter、围栏代码块、ATX 标题、列表、表格、引用、图片），不内嵌任何商业提案或逐页规则；领域规则由外部协议 CLI 校验。
+- **单文档单活跃租约**：`lease.json` 绑定唯一活跃 `session_id` + `bind_token`，新会话接管时将旧会话记入 `lease-history.json`；所有写操作在 `write.lock/`（`mkdirSync` + `owner.json`）互斥下先校验租约。
+- **三路合并与有限历史**：外部修改磁盘 `.md` 时，基于 `baseline.json` 快照按段落执行三路合并，仅同一段落双方冲突时生成 `source: "external"` 的 `replace` 建议；每次落盘写前向 `history/` 归档（上限 50 份）。
+
+## 2. 旁路目录布局（`<doc-dir>/.planners-md/<bucket>/`）
+
+`<bucket>` 为 `<slug>-<sha256(canonicalDocPath).slice(0, 6)>`：
+
+| 路径 | 契约标识 | 职责 |
+|---|---|---|
+| `binding.json` | `planners-md-surface/1` | `{ contract, doc }`，将 `review-surface.json` 绑定到 `../../<doc>` |
+| `review-surface.json` | `review-surface/2.0.0` | DSH 侧栏审阅面声明（`command_backend: "planners-md/1"`） |
+| `index.html` | — | 自包含 Bear 浮纸编辑前端（按内容哈希跳过重复写入） |
+| `baseline.json` | `planners-md-baseline/1` | 最多 16 份同步基线快照，供三路合并使用 |
+| `suggestions.json` | `planners-md-suggestions/1` | 旁路审阅队列（`replace` / `flag` 建议与三层模糊锚定信息） |
+| `notes.json` | `planners-md-notes/1` | 批注抽屉草稿、已提交及重开记录 |
+| `tasks.json` | `planners-md-tasks/1` | 统一待办任务队列（`cmdk` / `notes` / `flag_verify`） |
+| `lease.json` | `planners-md-lease/1` | 当前唯一活跃会话租约与 `waiter` 在线状态 |
+| `lease-history.json` | `planners-md-lease/1` | 已失效（`superseded`）会话审计记录（上限 64 条） |
+| `history/` | `planners-md-history/1` | 落盘前全文版本快照目录（上限 50 份） |
+| `write.lock/` | — | 跨进程目录互斥写锁（内含 `owner.json`） |
+
+## 3. CLI 单入口（`scripts/planners-md.mjs`）
+
+| 子命令 | 用途 |
+|---|---|
+| `open` | 启动本地 HTTP + SSE 编辑服务（标签页断连宽限后自动退出） |
+| `surface` | 生成 `.planners-md/<bucket>/` 下的 `review-surface.json`、`binding.json` 与 `index.html` |
+| `wait` | 事件驱动等待任务到达或租约被接管（`fs.watch` + 5s 兜底） |
+| `suggest` | 向 `suggestions.json` 推送 `replace` / `flag` 建议（不改磁盘 `.md`） |
+| `tasks` | 列出、领取（`--take` / `--claim`）或完结（`--complete`）`tasks.json` 任务 |
+| `validate-assets` | 校验同级 `doc-assets/1` 清单（`<doc>.assets.json`）与正文图片、磁盘字节一致性 |
+| `command` | 实现 `review-backend/1` 后端执行（`--command-json` 或常驻 `--worker-stdio` NDJSON） |
+
+## 4. 命令后端与模型隔离（`review-backend.json`）
+
+`review-backend.json` 声明 `backend_id: "planners-md/1"`、`worker_stdio: true` 与 `model_only_routes: ["claim", "complete", "suggest"]`。
+
+- **浏览器可用路由**：`open`、`doc`、`lease`、`heartbeat`、`sync`、`suggestions`、`suggest_decide`、`decide`、`suggest_accept_all`、`accept_all`、`cmdk`、`flags_verify`、`notes`、`note_add`、`note_delete`、`note_reopen`、`note_submit`、`tasks`、`history`、`restore`、`asset_upload`。
+- **仅限模型路由（`--browser` 拒绝）**：`claim`、`complete`、`suggest`。
+
+## 5. 本地 HTTP + SSE 路由（`scripts/lib/server.mjs`）
+
+- **页面与静态资源**：`GET /`、`GET /index.html`、外壳静态资源（`*.js` / `*.css` / `*.svg`）及图片资源 `GET /asset`（`?path=...`，仅白名单图片 MIME，SVG 附加 `Content-Security-Policy: sandbox; script-src 'none'`）。
+- **实时事件流**：`GET /api/events` 推送 `connected`、`file_changed`、`suggestions_updated`、`tasks_updated`、`lease_updated`、`notes_updated`。
+- **文档与状态**：`GET /api/doc`、`GET /api/lease`、`GET /api/suggestions`、`GET /api/notes`、`GET /api/tasks`、`GET /api/history`。
+- **写操作（全部校验同源、`application/json` 与活跃租约）**：`POST /api/lease/heartbeat`、`POST /api/sync`、`POST /api/suggest/decide`、`POST /api/suggest/accept-all`、`POST /api/cmdk`、`POST /api/flags/verify`、`POST /api/note`、`POST /api/note/delete`、`POST /api/note/reopen`、`POST /api/note/submit`、`POST /api/history/restore`、`POST /api/assets/upload`。
+
+## 6. 建议与图片资产结构
+
+- **`suggestion` 对象**：`id`、`kind`（`replace | flag`）、`source`（`agent | cmdk | editor | protocol | external`）、`anchor`（`{ headingPath, exact, prefix, suffix, blockHash }`）、`replacement`（`replace` 为字符串，纯删除为空串）、`reason`、`severity`（`high | medium | low | null`）、`verifyHint`、`status`（`pending | accepted | rejected | checked | stale`）。
+- **上传与 `doc-assets/1`**：前端贴图/拖图通过 `asset_upload` 或 `/api/assets/upload` 校验证书签名字节后写入 `<doc-dir>/assets/<YYYYMMDD-HHmmss>-<4hex>.<ext>`（同目录已有图直接复用原相对路径）；下游使用 `validate-assets` 核验 `doc-assets/1` 三边一致（纯无锚点文档 `anchors` 为 `[]`）。

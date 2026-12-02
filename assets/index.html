@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Planners-md</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='16 16 68 68'%3E%3Cstyle%3E.ink%7Bfill:%231F2328%7D@media(prefers-color-scheme:dark)%7B.ink%7Bfill:%23E9E9EC%7D%7D%3C/style%3E%3Cpath class='ink' d='M20 25.5 A3.5 3.5 0 0 1 23.5 22 H33.5 A3.5 3.5 0 0 1 37 25.5 V59 H54.5 A3.5 3.5 0 0 1 58 62.5 V72.5 A3.5 3.5 0 0 1 54.5 76 H20 Z'/%3E%3Ccircle cx='55' cy='42' r='14.5' fill='%23E24B2B'/%3E%3Ccircle class='ink' cx='70' cy='68' r='7'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/cm6-editor.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="top-left">
+      <button type="button" class="topbar-toggle" id="tocCollapse" data-collapse="toc" aria-expanded="true" aria-controls="tocPanel" aria-label="收起目录" title="收起目录">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+          <rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>
+        </svg>
+      </button>
+      <div class="brand">
+        <svg class="brand-mark" width="22" height="22" viewBox="16 16 68 68" role="img" aria-label="Planners-md" focusable="false">
+          <path d="M20 25.5 A3.5 3.5 0 0 1 23.5 22 H33.5 A3.5 3.5 0 0 1 37 25.5 V59 H54.5 A3.5 3.5 0 0 1 58 62.5 V72.5 A3.5 3.5 0 0 1 54.5 76 H20 Z" fill="currentColor"/>
+          <circle cx="55" cy="42" r="14.5" fill="var(--logics-accent, #E24B2B)"/>
+          <circle cx="70" cy="68" r="7" fill="currentColor"/>
+        </svg>
+        <div class="doc-meta">
+          <strong id="projectName" title="文档标题">Planners-md</strong>
+        </div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <div id="topbarExtSlot" class="topbar-ext-slot"></div>
+      <div class="status-trigger-wrap" id="statusTriggerWrap">
+        <button type="button" class="status-pill is-offline" id="sessionState" aria-label="对话连接状态" aria-describedby="sessionPopover">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span class="status-label" id="sessionStateText">离线</span>
+        </button>
+        <div class="status-popover" id="sessionPopover" role="region" aria-label="连接详情">
+          <strong class="status-pop-title" id="sessionPopTitle">对话暂不在线</strong>
+          <div class="status-pop-row"><span>绑定会话</span><strong id="sessionPopSession">—</strong></div>
+          <div class="status-pop-row"><span>保存状态</span><strong class="save-state" id="saveState" role="status" aria-live="polite">正在打开…</strong></div>
+          <div class="status-pop-row"><span>唤醒通道</span><strong id="sessionPopChannel">批注暂存本地，回到对话即可处理</strong></div>
+        </div>
+      </div>
+      <div class="type-trigger-wrap" id="typeTriggerWrap">
+        <button type="button" class="topbar-toggle topbar-type-btn" id="typeToggle" aria-haspopup="true" aria-expanded="false" aria-controls="typePopover" aria-label="正文字号" title="正文字号">Aa</button>
+        <div class="dropdown-popover type-popover" id="typePopover" role="region" aria-label="排版设置" hidden>
+          <span class="pop-label">正文字号</span>
+          <div class="font-stepper" role="group" aria-label="正文字号调整">
+            <button type="button" class="font-step-btn" id="fontSmaller" title="字号小一点" aria-label="字号小一点">A−</button>
+            <span class="font-size-value" id="fontSizeValue" aria-live="polite">16.5px</span>
+            <button type="button" class="font-step-btn" id="fontLarger" title="字号大一点" aria-label="字号大一点">A+</button>
+          </div>
+        </div>
+      </div>
+      <button type="button" class="topbar-toggle" id="notesCollapse" data-collapse="notes" aria-expanded="false" aria-controls="notesPanel" aria-label="展开批注" title="展开批注">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+        </svg>
+        <span class="notes-dot-badge" id="notesDot" hidden aria-hidden="true"></span>
+      </button>
+      <button type="button" class="topbar-toggle history-open" id="historyOpen" aria-haspopup="dialog" aria-controls="historyPanel" aria-label="版本历史" title="版本历史">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+          <path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/><path d="M12 7v5l3 2"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+  <div class="lease-banner" id="leaseBanner" role="alert" hidden></div>
+  <div class="bridge-notice" id="bridgeNotice" role="alert" hidden></div>
+  <div class="history-panel" id="historyPanel" role="dialog" aria-label="版本历史" hidden>
+    <div class="history-head">
+      <strong>版本历史</strong>
+      <button type="button" class="history-close" id="historyClose">关闭</button>
+    </div>
+    <p class="history-note" id="historyNote"></p>
+    <ul class="history-list" id="historyList"></ul>
+  </div>
+  <div class="workspace" id="workspace">
+    <div class="workbench">
+      <aside class="toc-panel" id="tocPanel" aria-label="目录">
+        <nav class="toc" id="toc"></nav>
+      </aside>
+      <main class="doc" id="blocks" aria-label="文档正文">
+        <div id="editor-root"></div>
+        <footer class="doc-foot">
+          <span class="word-count" id="wordCount" aria-live="polite" title="实时字数统计">0 字</span>
+        </footer>
+      </main>
+      <aside class="notes-panel" id="notesPanel" aria-label="批注">
+        <header class="notes-head">
+          <strong class="notes-title">批注与审阅</strong>
+        </header>
+        <div class="suggestions-drawer" id="suggestionsDrawer" hidden></div>
+        <div class="notes-body" id="notesList"></div>
+        <div class="tasks-history-section" id="tasksHistorySection" hidden></div>
+        <footer class="notes-foot">
+          <button type="button" class="notes-whole" id="notesOverallDoc">整篇批注</button>
+          <p class="notes-hint" id="notesHint" hidden></p>
+          <button type="button" class="notes-submit" id="notesSubmit" disabled hidden>提交模型</button>
+        </footer>
+      </aside>
+    </div>
+  </div>
+  <div class="inline-toolbar" id="inlineToolbar" role="toolbar" aria-label="行内格式与批注" hidden></div>
+  <div class="cmdk-slot" id="cmdkSlot" hidden></div>
+  <div class="suggestion-popover" id="suggestionPopover" role="tooltip" hidden></div>
+  <div class="toast-banner" id="toastBanner" role="status" aria-live="polite" hidden></div>
+  <script src="/app-transport.js"></script>
+  <script src="/app-layout.js"></script>
+  <script src="/app-images.js"></script>
+  <script src="/app-toc.js"></script>
+  <script src="/cm6-editor.bundle.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

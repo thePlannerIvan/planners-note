@@ -1,0 +1,12 @@
+{
+  "contract": "review-backend/1",
+  "backend_id": "planners-md/1",
+  "command_backend": "planners-md/1",
+  "runner": "node",
+  "entry": "scripts/planners-md.mjs",
+  "args": ["command", "--root", "{root}", "--command-json", "--browser"],
+  "worker_stdio": true,
+  "model_only_routes": ["claim", "complete", "suggest"],
+  "max_input_bytes": 16777216,
+  "max_body_bytes": 16777216
+}

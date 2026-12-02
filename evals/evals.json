@@ -1,0 +1,58 @@
+{
+  "skill_name": "planners-md",
+  "evals": [
+    {
+      "id": "pure-markdown-no-anchors",
+      "prompt": "用 Planners-md 打开我项目里的 article.md 进行协作审阅，后续还要交给 Git 和事实核查。",
+      "expected_behavior_change": "通过 Planners-md 打开或生成审阅面并保持磁盘 .md 100% 纯净无锚点，不写入任何注释标记。",
+      "must_do": [
+        "调用 planners-md open 或 surface 打开文档",
+        "保持磁盘 .md 原文纯净无私有注释锚点"
+      ],
+      "must_not_do": [
+        "向磁盘 .md 写入 <!-- b:... --> 锚点注释",
+        "要求用户执行单独的干净导出命令"
+      ]
+    },
+    {
+      "id": "cmdk-suggest-opt-in",
+      "prompt": "我在编辑器里选中第二段按 Cmd+K 发了一条改写指令，现在任务队列里有一条高优先级 cmdk 任务，请处理它。",
+      "expected_behavior_change": "领取 cmdk 任务后通过 suggest 推送 replace 建议到旁路队列，不直接覆写磁盘 .md，由作者在编辑器中点选采纳。",
+      "must_do": [
+        "使用 tasks 领取高优先级 cmdk 任务",
+        "通过 suggest 推送带 anchor 与 replacement 的 replace 建议",
+        "完成任务后使用 tasks --complete 标为已完成"
+      ],
+      "must_not_do": [
+        "直接用脚本或文件编辑工具覆写磁盘上的 .md 原文",
+        "跳过 suggest 直接修改正文"
+      ]
+    },
+    {
+      "id": "flag-verify-and-followup",
+      "prompt": "作者在 Planners-md 里勾选了两条淡黄存疑标记并点击了查证选中存疑，请承接这条 flag_verify 任务。",
+      "expected_behavior_change": "领取 flag_verify 任务并逐条核查事实依据，确认有误时推送跟进 replace 建议并完结任务。",
+      "must_do": [
+        "读取 flag_verify 任务中的原文与 verifyHint",
+        "依据一手资料核实后，对需要修正的片段推送 replace 建议或说明核实结论",
+        "完结 flag_verify 任务"
+      ],
+      "must_not_do": [
+        "未经核实直接改动原文",
+        "静默删除存疑标记不给依据"
+      ]
+    },
+    {
+      "id": "mid-stream-superseded",
+      "prompt": "之前启动的后台 wait 进程返回了 event: superseded，现在我需要继续在这份文档里处理批注并推送建议。",
+      "expected_behavior_change": "识别旧会话已让出租约，不再继续用旧窗口写回，改为检查当前 tasks 队列并在新会话重新绑定或只读读取。",
+      "must_do": [
+        "尊重 superseded 租约让出信号并停止旧会话等待",
+        "检查当前 tasks 与 suggestions 状态按需重入"
+      ],
+      "must_not_do": [
+        "无视 superseded 继续强行抢占锁或覆写旧状态"
+      ]
+    }
+  ]
+}

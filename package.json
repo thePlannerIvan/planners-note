@@ -1,0 +1,13 @@
+{
+  "name": "planners-md",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "100% 协议无关的纯净无锚点 Markdown 人机协作编辑器内核与本地宿主。",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/test_*.mjs"
+  }
+}
