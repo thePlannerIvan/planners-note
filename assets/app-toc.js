@@ -1,6 +1,6 @@
 /**
- * Outline TOC with O(1) cursorHint active highlight and O(log L) virtual-lineblock drag reorder.
- * Zero DOM block queries, and flush-before-reorder safety.
+ * Outline TOC with O(1) cursorHint active highlight and block-index drag reorder.
+ * Zero typing DOM scans, and flush-before-reorder safety.
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
@@ -41,7 +41,7 @@
       if (!outline.length) {
         const empty = document.createElement('p');
         empty.className = 'toc-empty';
-        empty.textContent = '添加 # 标题后显示目录';
+        empty.textContent = '添加标题后显示目录';
         tocEl.append(empty);
         return;
       }
@@ -63,50 +63,56 @@
 
         btn.addEventListener('click', () => {
           const ed = getEditor();
-          ed?.revealRange?.(item.from, item.to, { focus: true, flash: true });
+          ed?.revealRange?.(item.pmFrom ?? item.from, item.pmTo ?? item.to, { focus: true, flash: true });
         });
 
         btn.addEventListener('dragstart', (event) => {
           const ed = getEditor();
-          if (!ed || ed.isComposing?.()) {
+          if (!ed || ed.isComposing?.() || ed.isSourceMode?.()) {
             event.preventDefault();
             return;
           }
-          const spans = ed.getSpans();
-          const spanIdx = item.spanIndex;
-          const level = item.level ?? 1;
-          let endSpanIdx = spanIdx;
-          for (let k = spanIdx + 1; k < spans.length; k += 1) {
-            if (spans[k].type === 'heading' && (spans[k].level ?? 6) <= level) break;
-            endSpanIdx = k;
+          const blockIdx = item.blockIndex ?? item.spanIndex;
+          const subtree = ed.computeHeadingSubtreeIndices?.(blockIdx);
+          if (!subtree) {
+            event.preventDefault();
+            return;
           }
-          const srcFrom = spans[spanIdx]?.from ?? item.from;
-          const srcTo = spans[endSpanIdx]?.to ?? item.to;
 
-          dragState = { idx, spanIdx, endSpanIdx, srcFrom, srcTo, el: btn };
+          dragState = {
+            idx,
+            srcIdx: subtree.startIdx,
+            endIdx: subtree.endIdx,
+            el: btn,
+          };
           btn.classList.add('is-dragging');
           document.body.classList.add('is-reordering');
 
-          // Precompute virtual drop positions using CM6 lineBlockAt(pos) — O(log L), zero DOM queries!
-          const editorEl = paperEl.querySelector('.cm-editor');
+          const editorEl = paperEl.querySelector('.ProseMirror') ?? paperEl.querySelector('.pm-editor-host');
           const paperTop = paperEl.getBoundingClientRect().top;
           const editorTop = editorEl ? editorEl.getBoundingClientRect().top : paperTop;
           const offsetY = editorTop - paperTop;
 
+          const tocBtns = [...tocEl.querySelectorAll('.toc-heading')];
           cachedGaps = [];
           for (let i = 0; i < outline.length; i += 1) {
-            if (outline[i].spanIndex >= spanIdx && outline[i].spanIndex <= endSpanIdx) continue;
-            const topY = offsetY + ed.lineTopAt(outline[i].from);
+            const oIdx = outline[i].blockIndex ?? outline[i].spanIndex;
+            if (oIdx >= subtree.startIdx && oIdx <= subtree.endIdx) continue;
+            const topY = offsetY + ed.lineTopAt(outline[i].pmFrom ?? outline[i].from);
+            const tocY = tocBtns[i]?.getBoundingClientRect().top ?? 0;
             cachedGaps.push({
               y: topY,
-              pos: outline[i].from,
+              tocY,
+              destBlockIdx: oIdx,
               label: `移到「${outline[i].text || '此处'}」之前`,
             });
           }
-          const docLen = ed.getContent().length;
+          const spans = ed.getSpans?.() ?? [];
+          const lastPmPos = spans.length > 0 ? spans[spans.length - 1].pmTo : 0;
           cachedGaps.push({
-            y: offsetY + ed.lineTopAt(docLen) + 24,
-            pos: docLen,
+            y: offsetY + ed.lineTopAt(Math.max(0, lastPmPos - 1)) + 28,
+            tocY: (tocBtns[tocBtns.length - 1]?.getBoundingClientRect().bottom ?? 0) + 12,
+            destBlockIdx: spans.length,
             label: '移到文末',
           });
 
@@ -124,10 +130,19 @@
       });
     };
 
-    const pickGap = (clientY) => {
+    const pickGap = (event) => {
       if (!cachedGaps?.length) return null;
+      const tocRect = tocEl.getBoundingClientRect();
+      const inTocRail = tocRect.width > 0 && event.clientX <= tocRect.right + 16;
+      if (inTocRail) {
+        let best = cachedGaps[0];
+        for (const g of cachedGaps) {
+          if (Math.abs(g.tocY - event.clientY) < Math.abs(best.tocY - event.clientY)) best = g;
+        }
+        return best;
+      }
       const paperTop = paperEl.getBoundingClientRect().top;
-      const localY = clientY - paperTop;
+      const localY = event.clientY - paperTop;
       let best = cachedGaps[0];
       for (const g of cachedGaps) {
         if (Math.abs(g.y - localY) < Math.abs(best.y - localY)) best = g;
@@ -139,7 +154,7 @@
       if (!dragState || !cachedGaps?.length) return;
       event.preventDefault();
       if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-      const gap = pickGap(event.clientY);
+      const gap = pickGap(event);
       if (!gap) return;
       const line = ensureDropLine();
       line.hidden = false;
@@ -152,7 +167,7 @@
     const handleDrop = async (event) => {
       if (!dragState) return;
       event.preventDefault();
-      const gap = pickGap(event.clientY);
+      const gap = pickGap(event);
       const savedDrag = dragState;
       clearDrop();
       if (!gap) return;
@@ -163,7 +178,6 @@
         return;
       }
 
-      // Critical safety gate: flush saves BEFORE moving; abort cleanly if flush fails!
       if (typeof flushSaves === 'function') {
         const receipt = await flushSaves();
         if (receipt && receipt.ok === false) {
@@ -172,8 +186,8 @@
         }
       }
 
-      if (gap.pos >= savedDrag.srcFrom && gap.pos <= savedDrag.srcTo) return;
-      ed.moveHeadingSubtree(savedDrag.srcFrom, savedDrag.srcTo, gap.pos);
+      if (gap.destBlockIdx >= savedDrag.srcIdx && gap.destBlockIdx <= savedDrag.endIdx + 1) return;
+      ed.moveHeadingSubtree(savedDrag.srcIdx, savedDrag.endIdx, gap.destBlockIdx);
       onStatus?.('已调整章节顺序', false, { toast: true });
     };
 

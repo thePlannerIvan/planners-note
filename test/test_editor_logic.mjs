@@ -11,17 +11,28 @@ import {
   htmlTableToMarkdownTable,
   parseImageLine,
   parseTableBlock,
+  scanMarkdownBlocks,
   splitMarkdownBlocks,
   tsvToMarkdownTable,
   wordCountOf,
 } from '../editor-src/blocks.js';
+import {
+  nodeFingerprint,
+  parseMarkdownFragmentToPmNodes,
+  parseMarkdownToPmDoc,
+  serializeNodeToMarkdown,
+  serializePmDocDirty,
+  serializeSliceToMarkdown,
+  splitRawBlocks,
+} from '../editor-src/dirty-markdown.js';
+import { buildBlockPosMap } from '../editor-src/pm-anchor.js';
 import {
   computeCleanReplaceEdit,
   computeSuggestionDisplay,
 } from '../editor-src/suggestions.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const BUNDLE_PATH = join(ROOT, 'assets', 'cm6-editor.bundle.js');
+const BUNDLE_PATH = join(ROOT, 'assets', 'editor.bundle.js');
 
 function loadEditorBundle() {
   const code = readFileSync(BUNDLE_PATH, 'utf8');
@@ -107,79 +118,147 @@ test('tsvToMarkdownTable and htmlTableToMarkdownTable convert spreadsheet/web ta
   assert.equal(formatMarkdownTable([['A', 'B'], ['1', '2']]), '| A | B |\n| --- | --- |\n| 1 | 2 |');
 });
 
-test('incremental blockSpansField avoids multi-block select-and-paste duplication and keeps disjoint spans', () => {
-  const { EditorState, blockSpansField } = loadEditorBundle();
-  const initial = [
-    '# Section 1',
+test('dirty-block serializer round-trips complex unmodified Markdown 100% byte-for-byte', () => {
+  const complexDoc = [
+    '---',
+    'title: "Byte Fidelity Spec"',
+    'author: Ivan',
+    '---',
     '',
-    'Alpha paragraph.',
+    '# 主标题   ',
     '',
-    'Beta paragraph.',
+    'First paragraph with **bold**, *italic*, ~~strike~~, `code`, and [link](https://demyth.info).',
     '',
-    'Gamma paragraph.',
+    '* Bullet using asterisk',
+    '  * Nested asterisk item',
+    '* Second bullet',
+    '',
+    '1. First ordered',
+    '2. Second ordered',
+    '',
+    '- [ ] Unchecked task',
+    '- [x] Checked task',
+    '',
+    '| Col A   | Col B     | Col C |',
+    '| :---    | :-------: | ----: |',
+    '| left    | **mid**   | `123` |',
+    '',
+    '> [!warning]- Careful note',
+    '> Line 1 inside callout',
+    '> Line 2 inside callout',
+    '',
+    '> Plain quote line 1',
+    '>',
+    '> Plain quote line 2',
+    '',
+    '~~~python',
+    'def hello():',
+    '    return "world"',
+    '~~~',
+    '',
+    '```mermaid',
+    'flowchart LR',
+    '  A --> B',
+    '```',
+    '',
+    '![diagram](assets/20261203-101010-1a2b.png)',
+    '',
+    '---',
+    '',
+    'Tail paragraph.',
+    '',
   ].join('\n');
 
-  let state = EditorState.create({
-    doc: initial,
-    extensions: [blockSpansField],
-  });
-
-  // Select across Beta and Gamma and paste 3 new blocks
-  const from = initial.indexOf('Beta');
-  const to = initial.indexOf('Gamma') + 'Gamma paragraph.'.length;
-  const pasted = 'Pasted 1.\n\n## Subheading\n\nPasted 2.';
-  state = state.update({
-    changes: { from, to, insert: pasted },
-  }).state;
-
-  const { spans } = state.field(blockSpansField);
-  const docStr = state.doc.toString();
-  for (let i = 1; i < spans.length; i += 1) {
-    assert.ok(spans[i].from >= spans[i - 1].to, `Span ${i} overlaps previous span`);
-  }
-  const reconstructed = spans.map((s) => docStr.slice(s.from, s.to));
-  const fresh = splitMarkdownBlocks(docStr).map((b) => docStr.slice(b.from, b.to));
-  assert.deepEqual([...reconstructed], fresh);
+  const { doc, snapshotStore } = parseMarkdownToPmDoc(complexDoc);
+  const roundTrip = serializePmDocDirty(doc, snapshotStore);
+  assert.equal(roundTrip, complexDoc);
 });
 
-test('incremental blockSpansField propagates code fence open/close across downstream blocks', () => {
-  const { EditorState, blockSpansField } = loadEditorBundle();
-  const initial = [
-    '# Top',
+test('dirty-block serializer rewrites ONLY edited/inserted blocks while keeping untouched blocks verbatim', () => {
+  const original = [
+    '---',
+    'project: Alpha',
+    '---',
     '',
-    '```js',
-    'const a = 1;',
+    '# Section One',
     '',
-    '# Inside until closed',
+    'Paragraph to edit here.',
     '',
-    'plain line',
+    '* Asterisk bullet 1',
+    '* Asterisk bullet 2',
+    '',
+    '| Custom   | Widths    |',
+    '| :------- | --------: |',
+    '| keep     | formatting |',
+    '',
+    '~~~bash',
+    'echo "untouched fence style"',
+    '~~~',
+    '',
   ].join('\n');
 
-  let state = EditorState.create({
-    doc: initial,
-    extensions: [blockSpansField],
-  });
+  const { doc, snapshotStore } = parseMarkdownToPmDoc(original);
 
-  assert.equal(state.field(blockSpansField).spans.filter((s) => s.type === 'heading').length, 1);
+  // Modify only the paragraph "Paragraph to edit here."
+  const paraNode = doc.content.find((n) => n.type === 'paragraph');
+  assert.ok(paraNode);
+  paraNode.content = [{ type: 'text', text: 'Updated paragraph text.' }];
 
-  const insertAt = initial.indexOf('const a = 1;') + 'const a = 1;'.length;
-  state = state.update({
-    changes: { from: insertAt, to: insertAt, insert: '\n```' },
-  }).state;
+  // Insert a new heading + paragraph after the edited paragraph
+  const idx = doc.content.indexOf(paraNode);
+  doc.content.splice(
+    idx + 1,
+    0,
+    { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: 'Inserted Heading' }] },
+  );
 
-  const { spans } = state.field(blockSpansField);
-  const headings = spans.filter((s) => s.type === 'heading');
-  assert.equal(headings.length, 2);
-  assert.equal(headings[1].text, 'Inside until closed');
+  const output = serializePmDocDirty(doc, snapshotStore);
+  assert.ok(output.includes('Updated paragraph text.\n\n## Inserted Heading'));
+  assert.equal(output.includes('Paragraph to edit here.'), false);
 
-  state = state.update({
-    changes: { from: insertAt, to: insertAt + 4, insert: '' },
-  }).state;
-  assert.equal(state.field(blockSpansField).spans.filter((s) => s.type === 'heading').length, 1);
+  // Untouched blocks MUST retain their non-canonical formatting byte-for-byte!
+  assert.ok(output.includes('---\nproject: Alpha\n---'));
+  assert.ok(output.includes('* Asterisk bullet 1\n* Asterisk bullet 2'));
+  assert.ok(output.includes('| Custom   | Widths    |\n| :------- | --------: |\n| keep     | formatting |'));
+  assert.ok(output.includes('~~~bash\necho "untouched fence style"\n~~~'));
 });
 
-test('outlineOf, headingAtPos, computeHeadingSubtreeRange, and wordCountOf work accurately', () => {
-  const { EditorState, blockSpansField, outlineOf, headingAtPos } = loadEditorBundle();
+test('dirty-block serializer handles node deletion, reordering, empty docs, and clipboard slice serialization', () => {
+  const md = '# A\n\nBody A.\n\n# B\n\nBody B.\n';
+  const { doc, snapshotStore } = parseMarkdownToPmDoc(md);
+  // Swap # A + Body A after # B + Body B
+  const aHead = doc.content[0];
+  const aBody = doc.content[1];
+  const bHead = doc.content[2];
+  const bBody = doc.content[3];
+  doc.content = [bHead, bBody, aHead, aBody];
+
+  const reordered = serializePmDocDirty(doc, snapshotStore);
+  assert.equal(reordered, '# B\n\nBody B.\n\n# A\n\nBody A.\n');
+
+  const emptyParsed = parseMarkdownToPmDoc('');
+  assert.equal(serializePmDocDirty(emptyParsed.doc, emptyParsed.snapshotStore), '');
+
+  const fragNodes = parseMarkdownFragmentToPmNodes('## Sub\n\n- [x] Done');
+  assert.equal(fragNodes[0].type, 'heading');
+  assert.equal(fragNodes[1].type, 'taskList');
+  assert.equal(serializeSliceToMarkdown(fragNodes), '## Sub\n\n- [x] Done');
+  assert.equal(serializeNodeToMarkdown({ type: 'horizontalRule' }), '---');
+  assert.equal(nodeFingerprint({ type: 'paragraph', attrs: { blockUid: 'x' }, content: [{ type: 'text', text: 'hi' }] }),
+    nodeFingerprint({ type: 'paragraph', attrs: { blockUid: 'y' }, content: [{ type: 'text', text: 'hi' }] }));
+  assert.equal(splitRawBlocks(md).blocks.length, 4);
+});
+
+test('offline editor bundle loads cleanly in sandbox and exposes TipTap + dirty serializer', () => {
+  const bundle = loadEditorBundle();
+  assert.equal(typeof bundle.Editor, 'function');
+  assert.equal(typeof bundle.parseMarkdownToPmDoc, 'function');
+  assert.equal(typeof bundle.serializePmDocDirty, 'function');
+  const { doc, snapshotStore } = bundle.parseMarkdownToPmDoc('# Bundle Test\n\nOK.\n');
+  assert.equal(bundle.serializePmDocDirty(doc, snapshotStore), '# Bundle Test\n\nOK.\n');
+});
+
+test('wordCountOf and computeHeadingSubtreeRange work accurately', () => {
   const doc = [
     '# H1',
     '',
@@ -188,30 +267,12 @@ test('outlineOf, headingAtPos, computeHeadingSubtreeRange, and wordCountOf work 
     '## H2 A',
     '',
     'Body A.',
-    '',
-    '### H3 A1',
-    '',
-    'Sub body.',
-    '',
-    '## H2 B',
-    '',
-    'Body B.',
   ].join('\n');
 
-  const state = EditorState.create({ doc, extensions: [blockSpansField] });
-  const { spans } = state.field(blockSpansField);
-  const outline = outlineOf(state.doc, spans);
-  assert.deepEqual([...outline.map((h) => h.text)], ['H1', 'H2 A', 'H3 A1', 'H2 B']);
-
-  const posInSub = doc.indexOf('Sub body.');
-  assert.equal(headingAtPos(outline, posInSub)?.text, 'H3 A1');
-
+  const spans = splitMarkdownBlocks(doc);
   const h2AIdx = spans.findIndex((s) => s.type === 'heading' && s.text === 'H2 A');
-  const range = computeHeadingSubtreeRange(state.doc, spans, h2AIdx);
-  assert.equal(
-    doc.slice(range.from, range.to),
-    ['## H2 A', '', 'Body A.', '', '### H3 A1', '', 'Sub body.'].join('\n'),
-  );
+  const range = computeHeadingSubtreeRange({ length: doc.length }, spans, h2AIdx);
+  assert.equal(doc.slice(range.from, range.to), '## H2 A\n\nBody A.');
 
   const wc = wordCountOf(doc);
   assert.equal(wc.cjk, 4);
@@ -220,43 +281,69 @@ test('outlineOf, headingAtPos, computeHeadingSubtreeRange, and wordCountOf work 
 
 test('computeSuggestionDisplay borrows adjacent chars for pure deletion/insertion and computeCleanReplaceEdit cleans whitespace/punctuation', () => {
   const cn = '能够平静的表达，但发出去朋友说，对抗岁月的具体的“抗皱”，Estée Lauder的 “Every”。';
-  // Minimal diff replacement
   const f1 = cn.indexOf('能够平静的表达');
   const d1 = computeSuggestionDisplay(cn, f1, f1 + '能够平静的表达'.length, '能够平静地表达');
   assert.equal(d1.delText, '的');
   assert.equal(d1.insText, '地');
 
-  // Pure insertion -> borrows left char
   const f2 = cn.indexOf('但发出去朋友说');
   const d2 = computeSuggestionDisplay(cn, f2, f2 + '但发出去朋友说'.length, '但发出去，朋友说');
   assert.equal(d2.delText, '去');
   assert.equal(d2.insText, '去，');
 
-  // Pure space deletion -> borrows both adjacent chars
   const f3 = cn.indexOf('Estée Lauder的 “Every');
   const d3 = computeSuggestionDisplay(cn, f3, f3 + 'Estée Lauder的 “Every'.length, 'Estée Lauder的“Every');
   assert.equal(d3.delText, '的 “');
   assert.equal(d3.insText, '的“');
 
-  // Pure word deletion -> borrows left char
   const f4 = cn.indexOf('具体的');
   const d4 = computeSuggestionDisplay(cn, f4, f4 + '具体的'.length, '');
   assert.equal(d4.delText, '的具体的');
   assert.equal(d4.insText, '的');
 
-  // Clean accept of pure deletion between ASCII spaces removes double space
   const en = 'Hello redundant world.';
   const eFrom = en.indexOf('redundant');
   const edit = computeCleanReplaceEdit(en, eFrom, eFrom + 'redundant'.length, '');
-  const applied = en.slice(0, edit.from) + edit.insert + en.slice(edit.to);
-  assert.equal(applied, 'Hello world.');
+  assert.equal(en.slice(0, edit.from) + edit.insert + en.slice(edit.to), 'Hello world.');
 
-  // Clean accept of pure deletion leaving duplicate comma removes extra comma
-  const dupPunc = '先看这里，，再看那里。';
-  const pFrom = dupPunc.indexOf('，');
-  // Deleting word between commas scenario: "先看这里，多余，再看那里。" where "多余，" is deleted? No, "多余" is deleted -> "先看这里，，再看那里"
   const pDoc = '先看这里，多余，再看那里。';
   const pWordFrom = pDoc.indexOf('多余');
   const pEdit = computeCleanReplaceEdit(pDoc, pWordFrom, pWordFrom + '多余'.length, '');
   assert.equal(pDoc.slice(0, pEdit.from) + pEdit.insert + pDoc.slice(pEdit.to), '先看这里，再看那里。');
+});
+
+test('buildBlockPosMap toPmRange stays within sub-block boundaries and scanMarkdownBlocks matches splitRawBlocks', () => {
+  // Mock PM bulletList with 2 listItems:
+  // bulletList(start=0, size=24) -> listItem1(rel=0 -> abs=1, size=11) -> paragraph(abs=2, size=9) -> text "First" (abs=3..8)
+  // listItem2(rel=11 -> abs=12, size=12) -> paragraph(abs=13, size=10) -> text "Second" (abs=14..20)
+  const makeLeafText = (text) => ({ isText: true, isLeaf: true, isBlock: false, type: { name: 'text' }, text, nodeSize: text.length, forEach() {} });
+  const makeContainer = (name, isBlock, nodeSize, children) => ({
+    isText: false,
+    isLeaf: false,
+    isAtom: false,
+    isBlock,
+    type: { name },
+    nodeSize,
+    forEach(cb) {
+      let off = 0;
+      for (const ch of children) {
+        cb(ch, off);
+        off += ch.nodeSize;
+      }
+    },
+  });
+  const bulletList = makeContainer('bulletList', true, 25, [
+    makeContainer('listItem', true, 11, [makeContainer('paragraph', true, 9, [makeLeafText('First')])]),
+    makeContainer('listItem', true, 12, [makeContainer('paragraph', true, 10, [makeLeafText('Second')])]),
+  ]);
+
+  const map = buildBlockPosMap(bulletList, 0);
+  assert.equal(map.text, 'First\nSecond');
+  // Match ending at last char of item 1 MUST NOT cross `</p></li><li><p>` (must equal 3 + 5 = 8, NOT 12!)
+  assert.deepEqual(map.toPmRange(0, 5), { pmFrom: 3, pmTo: 8 });
+  // Match at start of item 2 MUST start at 14 and end at 20
+  assert.deepEqual(map.toPmRange(6, 12), { pmFrom: 14, pmTo: 20 });
+
+  const sample = '# Heading\n\n> [!tip] Note\n> Body\n\n- A\n- B\n';
+  assert.equal(scanMarkdownBlocks(sample, { allowFrontmatter: true, detectCallout: true }).length, splitRawBlocks(sample).blocks.length);
 });

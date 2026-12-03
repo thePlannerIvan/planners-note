@@ -1,6 +1,6 @@
 /**
  * 3-column container-width layout, TOC/Notes toggles, scroll frosted topbar,
- * and Aa font size stepper (15–21px).
+ * font size stepper (14–22px), serif/sans font switch, paper width, focus & typewriter modes.
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
@@ -12,11 +12,12 @@
   const LAYOUT_MEDIUM = 952;
   const SCROLL_THRESHOLD = 8;
 
-  const FONT_SIZE_MIN = 15;
-  const FONT_SIZE_MAX = 21;
-  const FONT_SIZE_DEFAULT = 16.5;
-  const FONT_SIZE_STEP = 0.5;
+  const FONT_SIZE_MIN = 14;
+  const FONT_SIZE_MAX = 22;
+  const FONT_SIZE_DEFAULT = 16;
+  const FONT_SIZE_STEP = 1;
   const FONT_SIZE_KEY = 'planners-md-font-size';
+  const PREFS_KEY = 'planners-md-view-prefs';
 
   function clampFontSize(value) {
     const num = Number(value);
@@ -29,14 +30,14 @@
     const below = (v) => v - 0.02;
     return `@container workbench (min-width: ${LAYOUT_WIDE}px) {
   .toc-panel { flex-basis: 232px; width: 232px; }
-  body.is-notes-collapsed .toc-panel { flex-basis: 288px; width: 288px; }
-  .doc { flex: 0 1 760px; width: 760px; min-width: 0; }
+  body.is-notes-collapsed .toc-panel { flex-basis: 268px; width: 268px; }
+  .doc { flex: 0 1 var(--paper-w, 760px); width: var(--paper-w, 760px); min-width: 0; }
   .notes-panel { flex-basis: 296px; width: 296px; }
 }
 @container workbench (max-width: ${below(LAYOUT_WIDE)}px) {
   .toc-panel { flex-basis: 192px; width: 192px; padding: 20px 8px 32px 16px; }
-  body.is-notes-collapsed .toc-panel { flex-basis: 248px; width: 248px; }
-  .doc { flex: 0 1 760px; width: auto; min-width: 0; }
+  body.is-notes-collapsed .toc-panel { flex-basis: 236px; width: 236px; }
+  .doc { flex: 0 1 var(--paper-w, 760px); width: auto; min-width: 0; }
   .notes-panel { flex-basis: 256px; width: 256px; }
 }
 @container workbench (max-width: ${below(LAYOUT_MEDIUM)}px) {
@@ -120,6 +121,71 @@
     };
 
     return { apply, set, bind, size: () => size };
+  }
+
+  function createViewPrefs({ document: doc, storage } = {}) {
+    const host = doc ?? (typeof document === 'undefined' ? null : document);
+    const body = host?.body ?? null;
+    const prefs = {
+      serif: false,
+      wide: false,
+      focus: false,
+      typewriter: false,
+    };
+
+    const getStore = () => {
+      if (storage !== undefined) return storage;
+      try { return globalThis.localStorage ?? null; } catch { return null; }
+    };
+
+    const apply = () => {
+      if (body?.classList) {
+        body.classList.toggle('is-serif-font', prefs.serif);
+        body.classList.toggle('is-wide-paper', prefs.wide);
+        body.classList.toggle('is-focus-mode', prefs.focus);
+        body.classList.toggle('is-typewriter-mode', prefs.typewriter);
+      }
+      const syncToggle = (id, active, labels) => {
+        const el = host?.getElementById?.(id);
+        if (!el) return;
+        el.classList.toggle('is-active', active);
+        el.setAttribute('aria-pressed', String(active));
+        if (labels) el.textContent = active ? labels[1] : labels[0];
+      };
+      syncToggle('prefFontToggle', prefs.serif, ['无衬线', '衬线体']);
+      syncToggle('prefWidthToggle', prefs.wide, ['标准宽', '宽屏']);
+      syncToggle('prefFocusToggle', prefs.focus);
+      syncToggle('prefTypewriterToggle', prefs.typewriter);
+    };
+
+    const save = () => {
+      try { getStore()?.setItem?.(PREFS_KEY, JSON.stringify(prefs)); } catch { /* opaque origin */ }
+    };
+
+    const toggle = (key) => {
+      if (!(key in prefs)) return false;
+      prefs[key] = !prefs[key];
+      apply();
+      save();
+      return prefs[key];
+    };
+
+    const bind = () => {
+      try {
+        const raw = getStore()?.getItem?.(PREFS_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') {
+            for (const k of Object.keys(prefs)) {
+              if (typeof parsed[k] === 'boolean') prefs[k] = parsed[k];
+            }
+          }
+        }
+      } catch { /* ignore */ }
+      apply();
+    };
+
+    return { prefs, toggle, apply, bind };
   }
 
   function createLayout({ document: doc, body } = {}) {
@@ -238,5 +304,5 @@
     return { state, apply, bind, measure, toggle, setAutoNotes, notesOpen };
   }
 
-  return { clampFontSize, createFontSize, createLayout, layoutMode };
+  return { clampFontSize, createFontSize, createViewPrefs, createLayout, layoutMode };
 });

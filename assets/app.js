@@ -1,44 +1,66 @@
 /**
- * Planners-md frontend orchestrator:
- *   - Bear Float Paper shell + 3-state connection pill + Aa menu + word count
- *   - CM6 editor + SSE live updates (zero 3s polling)
- *   - TOCTOU-safe adoptDisk()
- *   - Notes drawer + Version history dialog
- *   - Extension hooks on `globalThis.__plannersMdApp`
+ * Planners-md Frontend Orchestrator:
+ *   - Refined Bear Float Paper + Icon-First Zero-Decoration-Bar Chrome
+ *   - Unified `⌘K` & selection comment queue + bidirectional prose highlight
+ *   - Floating keyboard-driven Review Dock (`↑/↓`, `Alt+↵`, `Alt+⌫`, Accept All, Verify Flags)
+ *   - Dual-host transport (Local HTTP+SSE / DSH Sidebar ReviewBridge)
  */
 'use strict';
 
 (function () {
   const $ = (sel) => document.querySelector(sel);
 
+  const ICON = {
+    comment: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+    link: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>',
+    prev: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 10 4-4 4 4"/></svg>',
+    next: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>',
+    check: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg>',
+    cross: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg>',
+    checkAll: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 8.5 4.5 11 9.5 5M7 8.5 9.5 11 14.5 5"/></svg>',
+    search: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>',
+    undo: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6.5H10a3 3 0 0 1 0 6H7M6 4 3.5 6.5 6 9"/></svg>',
+    trash: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.2a1 1 0 0 0 1 .8h3.8a1 1 0 0 0 1-.8l.6-8.2"/></svg>',
+  };
+
   const TOOLBAR_HTML = `
-    <button type="button" class="sel-fmt-btn" data-inline="bold" title="加粗" aria-label="加粗"><strong>B</strong></button>
-    <button type="button" class="sel-fmt-btn" data-inline="italic" title="斜体" aria-label="斜体"><em>I</em></button>
-    <button type="button" class="sel-fmt-btn" data-inline="strike" title="删除线" aria-label="删除线"><s>S</s></button>
-    <button type="button" class="sel-fmt-btn" data-inline="code" title="行内代码" aria-label="行内代码"><code>&lt;/&gt;</code></button>
-    <button type="button" class="sel-fmt-btn" data-inline="link" title="链接" aria-label="链接"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></button>
+    <button type="button" class="sel-fmt-btn" data-inline="bold" title="加粗 (⌘B)" aria-label="加粗"><strong>B</strong></button>
+    <button type="button" class="sel-fmt-btn" data-inline="italic" title="斜体 (⌘I)" aria-label="斜体"><em>I</em></button>
+    <button type="button" class="sel-fmt-btn" data-inline="strike" title="删除线 (⌘⇧X)" aria-label="删除线"><s>S</s></button>
+    <button type="button" class="sel-fmt-btn" data-inline="code" title="行内代码 (⌘E)" aria-label="行内代码"><code>&lt;/&gt;</code></button>
+    <button type="button" class="sel-fmt-btn" data-inline="link" title="插入链接 (⌘⇧K)" aria-label="插入链接">${ICON.link}</button>
     <span class="sel-divider" aria-hidden="true"></span>
-    <button type="button" class="sel-annot-btn" data-cmdk-selection title="Cmd+K 即时改稿" aria-label="即时改稿"><span>Cmd+K</span></button>
-    <button type="button" class="sel-annot-btn" data-note-selection title="批注" aria-label="批注"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>批注</span></button>`;
+    <button type="button" class="sel-annot-btn" data-note-selection title="添加批注 (⌘K)" aria-label="添加批注">${ICON.comment}</button>`;
 
   let transport = null;
   let editor = null;
   let layout = null;
   let toc = null;
+  let viewPrefs = null;
   let unsubSse = null;
   let bindToken = null;
   let sessionId = null;
   let leaseSuperseded = false;
   let latestLease = null;
   let docMeta = { path: '', title: 'Planners-md', sha256: null };
+  const undoRedoInFlight = new Map();
+
+  function applyInFlightStatuses(list) {
+    if (!Array.isArray(list) || undoRedoInFlight.size === 0) return list;
+    return list.map((s) => (
+      undoRedoInFlight.has(s.id) ? { ...s, status: undoRedoInFlight.get(s.id) } : s
+    ));
+  }
   let notesState = [];
   let suggestionsState = [];
   let tasksState = [];
+  let activeSuggestionInfo = { total: 0, activeIndex: -1, activeId: null };
   let pendingDraft = null;
   let savingDraftPromise = null;
   let selectionPayload = null;
-  let activeCmdkAnchor = null;
   let toastTimer = null;
+  let latestWordCount = null;
+  let wordCountDetailed = false;
 
   function readBindTokenFromHash() {
     try {
@@ -51,7 +73,7 @@
     }
   }
 
-  function showToast(text, { failed = false, duration = 3000 } = {}) {
+  function showToast(text, { failed = false, duration = 2800 } = {}) {
     const toast = $('#toastBanner');
     if (!toast || !text) return;
     toast.textContent = text;
@@ -78,12 +100,16 @@
 
   function formatWordCount(wc) {
     if (!wc) return '0 字';
+    latestWordCount = wc;
+    const compact = `${wc.words.toLocaleString()} 字`;
+    const detailed = `中文 ${wc.cjk} 字 · 英文 ${wc.latin_words} 词 · 字符 ${wc.chars} · 行 ${wc.lines}`;
     const el = $('#wordCount');
     if (el) {
-      el.textContent = `${wc.words.toLocaleString()} 字`;
-      el.title = `中文 ${wc.cjk} 字 · 英文 ${wc.latin_words} 词 · 字符 ${wc.chars} · 行数 ${wc.lines}`;
+      el.style.cursor = 'pointer';
+      el.textContent = wordCountDetailed ? detailed : compact;
+      el.title = wordCountDetailed ? `${compact}（点击切换简略统计）` : `${detailed}（点击切换详细统计）`;
     }
-    return `${wc.words} 字`;
+    return compact;
   }
 
   function resolveClientLease(lease) {
@@ -125,7 +151,7 @@
       leaseSuperseded = true;
       editor?.setReadOnlySuperseded?.(true);
       if (badge) badge.className = 'status-pill is-superseded';
-      if (badgeText) badgeText.textContent = '已接管';
+      if (badgeText) { badgeText.hidden = false; badgeText.textContent = '已接管'; }
       if (banner) {
         banner.hidden = false;
         banner.textContent = `当前文档已被新对话（${effectiveLease.taken_by || '另一会话'}）接管，为防串台已禁用写回与提交。`;
@@ -134,7 +160,7 @@
       if (popSession) popSession.textContent = shortId || '—';
       if (popChannel) popChannel.textContent = '请切换到新会话窗口';
       renderSubmitState();
-      renderSuggestionsUi();
+      renderReviewDock();
       return;
     }
 
@@ -143,27 +169,26 @@
     if (banner) banner.hidden = true;
 
     if (busy) {
-      const hasCmdk = busyTasks.some((t) => t.kind === 'cmdk');
       if (badge) badge.className = 'status-pill is-busy';
-      if (badgeText) badgeText.textContent = hasCmdk ? '改稿中' : '处理中';
-      if (popTitle) popTitle.textContent = hasCmdk ? '即时指令处理中' : '模型正在处理任务';
+      if (badgeText) { badgeText.hidden = false; badgeText.textContent = '处理中'; }
+      if (popTitle) popTitle.textContent = '模型正在处理任务';
       if (popSession) popSession.textContent = sessionDisplay;
       if (popChannel) popChannel.textContent = '你可以继续自由编辑正文';
     } else if (Boolean(effectiveLease?.waiter_online) || isSidebar) {
       if (badge) badge.className = 'status-pill is-online';
-      if (badgeText) badgeText.textContent = '已连接';
+      if (badgeText) { badgeText.hidden = true; badgeText.textContent = ''; }
       if (popTitle) popTitle.textContent = '当前对话在线';
       if (popSession) popSession.textContent = sessionDisplay;
       if (popChannel) popChannel.textContent = isSidebar ? '提交后直接唤醒 DSH 对话' : '提交后即时唤醒当前对话';
     } else {
       if (badge) badge.className = 'status-pill is-offline';
-      if (badgeText) badgeText.textContent = '离线';
+      if (badgeText) { badgeText.hidden = true; badgeText.textContent = ''; }
       if (popTitle) popTitle.textContent = '对话暂不在线';
       if (popSession) popSession.textContent = shortId || '本地收件箱';
       if (popChannel) popChannel.textContent = '批注暂存本地，回到对话即可处理';
     }
     renderSubmitState();
-    renderSuggestionsUi();
+    renderReviewDock();
   }
 
   function withAuth(payload = {}) {
@@ -179,10 +204,6 @@
     return editor.flushSync();
   }
 
-  /**
-   * TOCTOU-safe adoptDisk():
-   * Checks dirty/composing BEFORE async open(), AND re-checks dirty/composing/changeCounter AFTER!
-   */
   async function adoptDisk() {
     if (!editor || !transport) return false;
     if (editor.isDirty() || editor.isComposing()) return false;
@@ -217,7 +238,7 @@
     return true;
   }
 
-  // ── Inline Suggestions UI (replace / flag / rationale popover / Cmd+K) ──
+  // ── Inline Suggestions Rationale Popover & Floating Review Dock ──
 
   function hideSuggestionPopover() {
     const pop = $('#suggestionPopover');
@@ -240,8 +261,92 @@
     pop.style.top = `${top}px`;
   }
 
+  function renderReviewDock() {
+    const dock = $('#reviewDock');
+    if (!dock) return;
+    const pendingReplaces = suggestionsState.filter(
+      (s) => s.kind === 'replace' && s.status === 'pending' && s.resolved?.status !== 'stale',
+    );
+    const checkedFlags = suggestionsState.filter((s) => s.kind === 'flag' && s.status === 'checked');
+
+    if (pendingReplaces.length === 0 && checkedFlags.length === 0) {
+      dock.hidden = true;
+      dock.replaceChildren();
+      return;
+    }
+
+    dock.hidden = false;
+    dock.replaceChildren();
+
+    const makeIconBtn = (svg, title, action, extraClass = '') => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `pm-icon-btn${extraClass ? ` ${extraClass}` : ''}`;
+      btn.dataset.reviewAction = action;
+      btn.title = title;
+      btn.setAttribute('aria-label', title);
+      btn.innerHTML = svg;
+      btn.disabled = leaseSuperseded;
+      return btn;
+    };
+
+    if (pendingReplaces.length > 0) {
+      const total = activeSuggestionInfo.total || pendingReplaces.length;
+      const curNum = activeSuggestionInfo.activeIndex >= 0
+        ? Math.min(total, activeSuggestionInfo.activeIndex + 1)
+        : 1;
+      const count = document.createElement('span');
+      count.className = 'review-dock-count';
+      count.textContent = `${curNum} / ${total}`;
+
+      const prevBtn = makeIconBtn(ICON.prev, '上一条 (Alt+↑)', 'prev');
+      prevBtn.addEventListener('click', () => { editor?.stepSuggestion?.(-1); });
+
+      const nextBtn = makeIconBtn(ICON.next, '下一条 (Alt+↓)', 'next');
+      nextBtn.addEventListener('click', () => { editor?.stepSuggestion?.(1); });
+
+      const sep = document.createElement('span');
+      sep.className = 'review-dock-sep';
+
+      const acceptBtn = makeIconBtn(ICON.check, '采纳当前 (Alt+↵)', 'accept', 'is-primary');
+      acceptBtn.addEventListener('click', () => {
+        const id = activeSuggestionInfo.activeId || pendingReplaces[0]?.id;
+        if (id) void handleAcceptSuggestion(id);
+      });
+
+      const rejectBtn = makeIconBtn(ICON.cross, '保留原文 (Alt+⌫)', 'reject', 'is-danger');
+      rejectBtn.addEventListener('click', () => {
+        const id = activeSuggestionInfo.activeId || pendingReplaces[0]?.id;
+        if (id) void handleRejectSuggestion(id);
+      });
+
+      const acceptAllBtn = makeIconBtn(ICON.checkAll, `全部采纳 (${pendingReplaces.length})`, 'accept-all', 'is-primary');
+      acceptAllBtn.id = 'acceptAllBtn';
+      acceptAllBtn.addEventListener('click', () => { void acceptAllPendingReplaces(); });
+
+      dock.append(count, prevBtn, nextBtn, sep, acceptBtn, rejectBtn, acceptAllBtn);
+    }
+
+    if (checkedFlags.length > 0) {
+      if (pendingReplaces.length > 0) {
+        const sep2 = document.createElement('span');
+        sep2.className = 'review-dock-sep';
+        dock.append(sep2);
+      }
+      const verifyBtn = document.createElement('button');
+      verifyBtn.type = 'button';
+      verifyBtn.id = 'verifyFlagsBtn';
+      verifyBtn.className = 'review-dock-verify';
+      verifyBtn.title = `查证已选存疑 (${checkedFlags.length})`;
+      verifyBtn.setAttribute('aria-label', `查证已选存疑 (${checkedFlags.length})`);
+      verifyBtn.disabled = leaseSuperseded;
+      verifyBtn.innerHTML = `${ICON.search}<span>${checkedFlags.length}</span>`;
+      verifyBtn.addEventListener('click', () => { void verifySelectedFlags(); });
+      dock.append(verifyBtn);
+    }
+  }
+
   function renderSuggestionsUi() {
-    const slot = $('#topbarExtSlot');
     const drawer = $('#suggestionsDrawer');
     const pendingReplaces = suggestionsState.filter(
       (s) => s.kind === 'replace' && s.status === 'pending' && s.resolved?.status !== 'stale',
@@ -249,91 +354,55 @@
     const activeFlags = suggestionsState.filter(
       (s) => s.kind === 'flag' && (s.status === 'pending' || s.status === 'checked'),
     );
-    const checkedFlags = activeFlags.filter((s) => s.status === 'checked');
     const staleItems = suggestionsState.filter((s) => s.status === 'stale');
 
-    if (slot) {
-      slot.replaceChildren();
-      if (pendingReplaces.length > 0) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.id = 'acceptAllBtn';
-        btn.className = 'topbar-action-btn is-accept-all';
-        btn.disabled = leaseSuperseded;
-        btn.textContent = `全部采纳 (${pendingReplaces.length})`;
-        btn.addEventListener('click', () => { void acceptAllPendingReplaces(); });
-        slot.append(btn);
-      }
-      if (checkedFlags.length > 0) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.id = 'verifyFlagsBtn';
-        btn.className = 'topbar-action-btn is-verify-flags';
-        btn.disabled = leaseSuperseded;
-        btn.textContent = `查证选中存疑 (${checkedFlags.length})`;
-        btn.addEventListener('click', () => { void verifySelectedFlags(); });
-        slot.append(btn);
-      }
-    }
+    renderReviewDock();
 
     if (drawer) {
       drawer.replaceChildren();
-      const hasAny = pendingReplaces.length > 0 || activeFlags.length > 0 || staleItems.length > 0;
-      drawer.hidden = !hasAny;
-      if (hasAny) {
-        const head = document.createElement('div');
-        head.className = 'suggestions-drawer-head';
-        const title = document.createElement('span');
-        title.textContent = `待审建议 (${pendingReplaces.length + activeFlags.length})`;
-        head.append(title);
-        if (pendingReplaces.length > 0) {
-          const allBtn = document.createElement('button');
-          allBtn.type = 'button';
-          allBtn.id = 'drawerAcceptAllBtn';
-          allBtn.className = 'drawer-mini-btn is-primary';
-          allBtn.disabled = leaseSuperseded;
-          allBtn.textContent = '全部采纳';
-          allBtn.addEventListener('click', () => { void acceptAllPendingReplaces(); });
-          head.append(allBtn);
-        }
-        drawer.append(head);
-
+      const hasDrawerItems = activeFlags.length > 0 || staleItems.length > 0;
+      drawer.hidden = !hasDrawerItems;
+      if (hasDrawerItems) {
         if (activeFlags.length > 0) {
+          const head = document.createElement('div');
+          head.className = 'suggestions-drawer-head';
+          head.textContent = `存疑核查 (${activeFlags.length})`;
+          drawer.append(head);
+
           const list = document.createElement('div');
           list.className = 'flag-check-list';
           list.id = 'flagChecklist';
           for (const f of activeFlags) {
-            const row = document.createElement('label');
+            const row = document.createElement('div');
             row.className = 'flag-check-row';
             const cb = document.createElement('input');
             cb.type = 'checkbox';
             cb.checked = f.status === 'checked';
             cb.disabled = leaseSuperseded;
+            cb.title = cb.checked ? '取消勾选' : '勾选待查证';
+            cb.setAttribute('aria-label', cb.checked ? '取消勾选存疑' : '勾选存疑查证');
             cb.addEventListener('change', () => { void handleToggleFlagSuggestion(f.id); });
             const body = document.createElement('div');
             body.className = 'flag-check-body';
             const q = document.createElement('span');
             q.className = 'flag-check-quote';
-            q.textContent = f.anchor?.exact || '存疑片段';
+            const dot = document.createElement('span');
+            dot.className = 'flag-check-dot';
+            dot.setAttribute('aria-hidden', 'true');
+            const qText = document.createElement('span');
+            qText.textContent = f.anchor?.exact || '存疑片段';
+            q.append(dot, qText);
             const meta = document.createElement('span');
             meta.className = 'flag-check-meta';
-            meta.textContent = f.verifyHint ? `${f.reason} · 核查：${f.verifyHint}` : (f.reason || '待核实');
+            meta.textContent = f.verifyHint ? `${f.reason} · ${f.verifyHint}` : (f.reason || '待核实');
             body.append(q, meta);
+            body.addEventListener('click', () => {
+              editor?.revealSuggestionAnchor?.(f);
+            });
             row.append(cb, body);
             list.append(row);
           }
           drawer.append(list);
-
-          const verifyBtn = document.createElement('button');
-          verifyBtn.type = 'button';
-          verifyBtn.id = 'drawerVerifyFlagsBtn';
-          verifyBtn.className = 'drawer-mini-btn is-primary';
-          verifyBtn.disabled = leaseSuperseded || checkedFlags.length === 0;
-          verifyBtn.textContent = checkedFlags.length > 0
-            ? `查证选中存疑 (${checkedFlags.length})`
-            : '勾选存疑项后点击查证';
-          verifyBtn.addEventListener('click', () => { void verifySelectedFlags(); });
-          drawer.append(verifyBtn);
         }
 
         if (staleItems.length > 0) {
@@ -347,8 +416,10 @@
             q.textContent = `原文已变动：${st.anchor?.exact || ''}`;
             const dismiss = document.createElement('button');
             dismiss.type = 'button';
-            dismiss.className = 'drawer-mini-btn';
-            dismiss.textContent = '忽略';
+            dismiss.className = 'pm-icon-btn';
+            dismiss.title = '忽略';
+            dismiss.setAttribute('aria-label', '忽略失效建议');
+            dismiss.innerHTML = ICON.cross;
             dismiss.addEventListener('click', () => { void handleRejectSuggestion(st.id); });
             row.append(q, dismiss);
             staleList.append(row);
@@ -444,7 +515,7 @@
       suggestionsState = res.suggestions;
       editor?.setSuggestions?.(suggestionsState);
       renderSuggestionsUi();
-      showToast(`已采纳 ${ids.length} 处修改（可 Cmd+Z 撤销）`);
+      showToast(`已采纳 ${ids.length} 处修改（可 ⌘Z 撤销）`);
     } else if (res?.code === 'session_superseded') {
       applyLeaseState({ status: 'superseded', taken_by: res.details?.taken_by });
     }
@@ -491,141 +562,57 @@
     if (res.task) {
       tasksState = [...tasksState.filter((t) => t.id !== res.task.id), res.task];
       applyLeaseState(null, tasksState);
-      renderTasksHistory();
     }
-    status(`已派发 ${checkedIds.length} 条存疑查证任务`, false, { toast: true });
+    status(`已派发 ${checkedIds.length} 条存疑查证`, false, { toast: true });
   }
 
   async function handleSuggestionUndoRedo(effects) {
     if (!Array.isArray(effects) || !effects.length) return;
-    const statusMap = new Map(effects.map((e) => [e.id, e.status]));
-    suggestionsState = suggestionsState.map((s) => (
-      statusMap.has(s.id) ? { ...s, status: statusMap.get(s.id) } : s
-    ));
-    renderSuggestionsUi();
-    await flushSaves();
     for (const { id, status: nextStatus } of effects) {
-      const decision = nextStatus === 'pending' ? 'reopen' : 'accept';
-      const res = await transport.decideSuggestion(withAuth({ id, decision, apply: false }));
-      if (res?.ok && Array.isArray(res.suggestions)) {
-        suggestionsState = res.suggestions;
-      }
+      undoRedoInFlight.set(id, nextStatus);
     }
-    editor?.setSuggestions?.(suggestionsState);
-    renderSuggestionsUi();
-  }
-
-  function closeCmdkPopover({ refocus = true } = {}) {
-    const slot = $('#cmdkSlot');
-    if (slot) {
-      slot.hidden = true;
-      slot.replaceChildren();
-    }
-    activeCmdkAnchor = null;
-    editor?.setFlashRange?.(null);
-    if (refocus) editor?.view?.focus?.();
-  }
-
-  function openCmdkPopover(anchor) {
-    const slot = $('#cmdkSlot');
-    if (!slot || !editor) return;
-    if (leaseSuperseded) {
-      status('当前会话已被接管，已禁止派发', true);
-      return;
-    }
-    activeCmdkAnchor = anchor;
-    editor.setFlashRange({ from: anchor.from, to: anchor.to });
-
-    slot.replaceChildren();
-    const targetRow = document.createElement('div');
-    targetRow.className = 'cmdk-target';
-    const quote = document.createElement('span');
-    quote.className = 'cmdk-quote';
-    const rawQuote = (anchor.exact || '').replace(/\s+/g, ' ').trim();
-    quote.textContent = rawQuote ? `针对「${rawQuote.slice(0, 48)}${rawQuote.length > 48 ? '…' : ''}」` : '针对当前段落';
-    const esc = document.createElement('span');
-    esc.className = 'cmdk-esc';
-    esc.textContent = 'Esc 取消';
-    targetRow.append(quote, esc);
-
-    const form = document.createElement('form');
-    form.className = 'cmdk-form';
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.className = 'cmdk-input';
-    input.placeholder = '输入即时改稿指令，回车派发给当前对话…';
-    input.setAttribute('aria-label', 'Cmd+K 即时改稿指令');
-    const submitBtn = document.createElement('button');
-    submitBtn.type = 'submit';
-    submitBtn.className = 'cmdk-submit';
-    submitBtn.textContent = '发送';
-    form.append(input, submitBtn);
-    slot.append(targetRow, form);
-
-    slot.hidden = false;
-    let coords = null;
-    try { coords = editor.view.coordsAtPos(anchor.from); } catch { coords = null; }
-    const w = slot.offsetWidth || 460;
-    const h = slot.offsetHeight || 78;
-    const left = coords
-      ? Math.max(12, Math.min(coords.left, window.innerWidth - w - 12))
-      : Math.max(12, Math.round((window.innerWidth - w) / 2));
-    const top = coords
-      ? Math.max(56, Math.min(coords.bottom + 8, window.innerHeight - h - 16))
-      : 96;
-    slot.style.left = `${left}px`;
-    slot.style.top = `${top}px`;
-
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        closeCmdkPopover({ refocus: true });
-      }
-    });
-
-    form.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const prompt = input.value.trim();
-      if (!prompt) {
-        input.focus();
-        return;
-      }
-      const targetAnchor = activeCmdkAnchor;
-      submitBtn.disabled = true;
-      closeCmdkPopover({ refocus: true });
+    try {
+      suggestionsState = applyInFlightStatuses(suggestionsState);
+      renderSuggestionsUi();
       await flushSaves();
-      const res = await transport.cmdk(withAuth({
-        prompt,
-        anchor: targetAnchor,
-        from: targetAnchor?.from,
-        to: targetAnchor?.to,
-      }));
-      if (!res?.ok) {
-        if (res?.code === 'session_superseded') applyLeaseState({ status: 'superseded', taken_by: res.details?.taken_by });
-        status(`即时指令派发失败 · ${res?.error ?? '未知错误'}`, true);
-        return;
+      for (const { id, status: nextStatus } of effects) {
+        const decision = nextStatus === 'pending' ? 'reopen' : 'accept';
+        const res = await transport.decideSuggestion(withAuth({ id, decision, apply: false }));
+        if (res?.ok && Array.isArray(res.suggestions)) {
+          undoRedoInFlight.delete(id);
+          suggestionsState = applyInFlightStatuses(res.suggestions);
+        }
       }
-      if (res.task) {
-        tasksState = [...tasksState.filter((t) => t.id !== res.task.id), res.task];
-        applyLeaseState(null, tasksState);
-        renderTasksHistory();
-      }
-      status('已派发即时指令，正在等待建议回流…', false, { toast: true });
-    });
-
-    input.focus();
+      editor?.setSuggestions?.(suggestionsState);
+      renderSuggestionsUi();
+    } finally {
+      for (const { id } of effects) undoRedoInFlight.delete(id);
+    }
   }
 
-  // ── Notes Drawer ──
+  // ── Unified Notes Drawer + Bidirectional Prose Linkage ──
 
   function renderSubmitState() {
+    const foot = $('#notesFoot');
     const submitBtn = $('#notesSubmit');
-    if (!submitBtn) return;
+    if (!submitBtn || !foot) return;
     const drafts = notesState.filter((n) => n.status === 'draft');
     const count = drafts.length + (pendingDraft?.text?.trim() ? 1 : 0);
+    foot.hidden = count === 0;
     submitBtn.hidden = count === 0;
     submitBtn.disabled = leaseSuperseded || count === 0;
-    submitBtn.textContent = count > 0 ? `提交模型（${count}）` : '提交模型';
+    submitBtn.textContent = count > 0 ? `提交模型 (${count})` : '提交模型';
+  }
+
+  function focusNoteInDrawer(noteId) {
+    if (!noteId) return;
+    if (layout && !layout.notesOpen()) layout.toggle('notes');
+    const row = $(`#notesList .note-row[data-note-id="${noteId}"]`);
+    if (row) {
+      row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      row.classList.add('is-highlighted');
+      setTimeout(() => row.classList.remove('is-highlighted'), 1400);
+    }
   }
 
   function renderNotes() {
@@ -634,25 +621,55 @@
     list.replaceChildren();
     const active = notesState.filter((n) => n.status === 'draft' || n.status === 'submitted');
     if (!active.length && !pendingDraft) {
-      const empty = document.createElement('p');
-      empty.className = 'notes-empty';
-      empty.textContent = '还没有批注。选中文字或点击行边批注图标即可添加。';
-      list.append(empty);
+      const wrap = document.createElement('div');
+      wrap.className = 'notes-empty-wrap';
+      wrap.innerHTML = `${ICON.comment.replace('viewBox="0 0 24 24"', 'viewBox="0 0 24 24" width="22" height="22"')}<span>暂无批注</span>`;
+      list.append(wrap);
     } else {
       const ul = document.createElement('ul');
       ul.className = 'note-list';
       if (pendingDraft) {
         const li = document.createElement('li');
         li.className = 'note-row note-draft';
+
+        const head = document.createElement('div');
+        head.className = 'note-row-head';
+        const tags = document.createElement('div');
+        tags.className = 'note-row-tags';
         const scope = document.createElement('span');
         scope.className = pendingDraft.scope === 'doc' ? 'note-scope' : 'note-quote';
-        scope.textContent = pendingDraft.scope === 'doc' ? '整篇文档' : (pendingDraft.anchor?.exact || '片段');
+        scope.textContent = pendingDraft.scope === 'doc' ? '整篇批注' : `“${pendingDraft.anchor?.exact || '片段'}”`;
+        tags.append(scope);
+
+        const acts = document.createElement('div');
+        acts.className = 'note-row-actions';
+        const discard = document.createElement('button');
+        discard.type = 'button';
+        discard.className = 'pm-icon-btn is-danger note-discard-btn';
+        discard.title = '取消批注';
+        discard.setAttribute('aria-label', '取消批注');
+        discard.innerHTML = ICON.cross;
+        discard.addEventListener('mousedown', (e) => { e.preventDefault(); });
+        discard.addEventListener('click', () => {
+          pendingDraft = null;
+          renderNotes();
+          editor?.view?.focus?.();
+        });
+        acts.append(discard);
+        head.append(tags, acts);
+
         const ta = document.createElement('textarea');
         ta.className = 'note-draft-text';
-        ta.placeholder = '输入批注要求，失焦自动暂存…';
+        ta.rows = 1;
+        ta.placeholder = '写下批注（⌘↵ 提交）…';
         ta.value = pendingDraft.text || '';
+        const autoGrow = () => {
+          ta.style.height = 'auto';
+          ta.style.height = `${Math.max(28, ta.scrollHeight)}px`;
+        };
         ta.addEventListener('input', () => {
           pendingDraft.text = ta.value;
+          autoGrow();
           renderSubmitState();
         });
         ta.addEventListener('blur', () => {
@@ -664,39 +681,46 @@
           if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
             e.preventDefault();
             void submitNotes();
+          } else if (e.key === 'Escape' && !(ta.value || '').trim()) {
+            e.preventDefault();
+            pendingDraft = null;
+            renderNotes();
+            editor?.view?.focus?.();
           }
         });
-        li.append(scope, ta);
+        li.append(head, ta);
         ul.append(li);
+        queueMicrotask(autoGrow);
       }
       for (const note of active) {
         const li = document.createElement('li');
         li.className = 'note-row';
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = note.scope === 'doc' ? 'note-jump is-static' : 'note-jump';
+        li.dataset.noteId = note.id;
+
+        const head = document.createElement('div');
+        head.className = 'note-row-head';
+        const tags = document.createElement('div');
+        tags.className = 'note-row-tags';
         const q = document.createElement('span');
         q.className = note.scope === 'doc' ? 'note-scope' : 'note-quote';
-        q.textContent = note.scope === 'doc' ? '整篇批注' : (note.anchor?.exact || '片段');
-        const txt = document.createElement('span');
-        txt.className = 'note-text';
-        txt.textContent = note.text;
-        btn.append(q, txt);
-        if (note.scope !== 'doc' && note.resolved?.status === 'resolved') {
-          btn.addEventListener('click', () => {
-            editor?.revealRange?.(note.resolved.from, note.resolved.to);
-          });
+        q.textContent = note.scope === 'doc' ? '整篇批注' : `“${note.anchor?.exact || '片段'}”`;
+        tags.append(q);
+        if (note.status === 'submitted') {
+          const st = document.createElement('span');
+          st.className = 'note-status-chip';
+          st.textContent = '已派发';
+          tags.append(st);
         }
-        const meta = document.createElement('div');
-        meta.className = 'note-meta';
-        const st = document.createElement('span');
-        st.textContent = note.status === 'submitted' ? '已派发' : '草稿';
-        meta.append(st);
+
+        const acts = document.createElement('div');
+        acts.className = 'note-row-actions';
         if (note.status === 'submitted') {
           const reopen = document.createElement('button');
           reopen.type = 'button';
-          reopen.className = 'note-reopen';
-          reopen.textContent = '撤回编辑';
+          reopen.className = 'pm-icon-btn';
+          reopen.title = '撤回编辑';
+          reopen.setAttribute('aria-label', '撤回编辑');
+          reopen.innerHTML = ICON.undo;
           reopen.addEventListener('click', async () => {
             const res = await transport.reopenNote(withAuth({ id: note.id }));
             if (res?.ok) {
@@ -704,12 +728,14 @@
               renderNotes();
             }
           });
-          meta.append(reopen);
+          acts.append(reopen);
         }
         const del = document.createElement('button');
         del.type = 'button';
-        del.className = 'note-delete';
-        del.textContent = '删除';
+        del.className = 'pm-icon-btn is-danger note-delete-btn';
+        del.title = '删除批注';
+        del.setAttribute('aria-label', '删除批注');
+        del.innerHTML = ICON.cross;
         del.addEventListener('click', async () => {
           const res = await transport.deleteNote(withAuth({ id: note.id }));
           if (res?.ok) {
@@ -717,56 +743,36 @@
             renderNotes();
           }
         });
-        meta.append(del);
-        li.append(btn, meta);
+        acts.append(del);
+        head.append(tags, acts);
+
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = note.scope === 'doc' ? 'note-jump is-static' : 'note-jump';
+        const txt = document.createElement('span');
+        txt.className = 'note-text';
+        txt.textContent = note.text;
+        btn.append(txt);
+        if (note.scope !== 'doc') {
+          btn.addEventListener('click', () => {
+            editor?.revealNoteAnchor?.(note);
+          });
+        }
+
+        li.append(head, btn);
         ul.append(li);
       }
       list.append(ul);
     }
 
+    editor?.setNotesTargets?.(notesState);
     renderSuggestionsUi();
-    renderTasksHistory();
     const hasSuggestionsOrNotes = active.length > 0
       || Boolean(pendingDraft)
-      || suggestionsState.some((s) => s.status === 'pending' || s.status === 'checked' || s.status === 'stale');
+      || suggestionsState.some((s) => s.kind === 'flag' && (s.status === 'pending' || s.status === 'checked'))
+      || suggestionsState.some((s) => s.status === 'stale');
     layout?.setAutoNotes?.(hasSuggestionsOrNotes);
     renderSubmitState();
-  }
-
-  function renderTasksHistory() {
-    const sec = $('#tasksHistorySection');
-    if (!sec) return;
-    sec.replaceChildren();
-    if (!tasksState.length) {
-      sec.hidden = true;
-      return;
-    }
-    sec.hidden = false;
-    const title = document.createElement('p');
-    title.className = 'tasks-history-title';
-    title.textContent = `任务快照 (${tasksState.length})`;
-    const ul = document.createElement('ul');
-    ul.className = 'tasks-history-list';
-    const recent = [...tasksState].slice(-6).reverse();
-    const KIND_ZH = { cmdk: '即时指令', notes: '批量批注', flag_verify: '存疑查证' };
-    const STATUS_ZH = { pending: '待处理', claimed: '处理中', completed: '已完成' };
-    for (const t of recent) {
-      const li = document.createElement('li');
-      li.className = 'task-history-row';
-      const meta = document.createElement('div');
-      meta.className = 'task-history-meta';
-      const k = document.createElement('span');
-      k.textContent = KIND_ZH[t.kind] || t.kind;
-      const s = document.createElement('span');
-      s.textContent = STATUS_ZH[t.status] || t.status;
-      meta.append(k, s);
-      const txt = document.createElement('p');
-      txt.className = 'task-history-text';
-      txt.textContent = t.summary || t.text || '';
-      li.append(meta, txt);
-      ul.append(li);
-    }
-    sec.append(title, ul);
   }
 
   async function savePendingDraft() {
@@ -829,7 +835,7 @@
       applyLeaseState(null, tasksState);
     }
     renderNotes();
-    status('已派发批注任务给当前对话', false, { toast: true });
+    status('已派发批注给当前对话', false, { toast: true });
   }
 
   // ── Inline Selection Toolbar ──
@@ -843,8 +849,12 @@
       return;
     }
     bar.hidden = false;
-    const w = bar.offsetWidth || 240;
-    const h = bar.offsetHeight || 36;
+    for (const btn of bar.querySelectorAll('[data-inline]')) {
+      const cmd = btn.dataset.inline;
+      btn.classList.toggle('is-active', Boolean(editor?.isFormatActive?.(cmd)));
+    }
+    const w = bar.offsetWidth || 200;
+    const h = bar.offsetHeight || 34;
     const left = Math.max(12, Math.min(info.startCoords.left, window.innerWidth - w - 12));
     const top = Math.max(56, info.startCoords.top + window.scrollY - h - 8);
     bar.style.left = `${left}px`;
@@ -859,13 +869,12 @@
     bar.addEventListener('click', (e) => {
       const fmt = e.target.closest?.('[data-inline]')?.dataset.inline;
       if (fmt) {
-        if (fmt === 'link') editor?.promptLink?.();
-        else editor?.toggleInlineFormat?.(fmt);
-        return;
-      }
-      if (e.target.closest?.('[data-cmdk-selection]') && selectionPayload?.anchor) {
-        bar.hidden = true;
-        openCmdkPopover(selectionPayload.anchor);
+        if (fmt === 'link') {
+          bar.hidden = true;
+          editor?.openLinkPopover?.();
+        } else {
+          editor?.toggleInlineFormat?.(fmt);
+        }
         return;
       }
       if (e.target.closest?.('[data-note-selection]') && selectionPayload?.anchor) {
@@ -875,7 +884,7 @@
     });
   }
 
-  // ── History Modal & Popovers ──
+  // ── History Modal & Doc Menu ──
 
   async function openHistory() {
     const panel = $('#historyPanel');
@@ -895,7 +904,7 @@
       note.textContent = '还没有版本历史：保存修改后会自动存档上一版。';
       return;
     }
-    note.textContent = `共 ${versions.length} 版 · 恢复将保留原文历史并作为新编辑写入。`;
+    note.textContent = `共 ${versions.length} 版 · 恢复将作为新编辑写入。`;
     for (const v of versions) {
       const li = document.createElement('li');
       li.className = 'history-item';
@@ -927,14 +936,21 @@
     }
   }
 
-  function wirePopovers() {
-    const typeToggle = $('#typeToggle');
-    const typePop = $('#typePopover');
-    typeToggle?.addEventListener('click', (e) => {
+  function wireMenusAndPopovers() {
+    const docMenuToggle = $('#docMenuToggle');
+    const docMenuPop = $('#docMenuPopover');
+    const closeDocMenu = () => {
+      if (docMenuPop && !docMenuPop.hidden) {
+        docMenuPop.hidden = true;
+        docMenuToggle?.setAttribute('aria-expanded', 'false');
+      }
+    };
+
+    docMenuToggle?.addEventListener('click', (e) => {
       e.stopPropagation();
-      const open = typePop.hidden;
-      typePop.hidden = !open;
-      typeToggle.setAttribute('aria-expanded', String(open));
+      const nextOpen = docMenuPop.hidden;
+      docMenuPop.hidden = !nextOpen;
+      docMenuToggle.setAttribute('aria-expanded', String(nextOpen));
     });
 
     const statusWrap = $('#statusTriggerWrap');
@@ -944,21 +960,72 @@
     });
 
     document.addEventListener('click', (e) => {
-      if (typePop && !typePop.hidden && !e.target.closest?.('#typeTriggerWrap')) {
-        typePop.hidden = true;
-        typeToggle?.setAttribute('aria-expanded', 'false');
+      if (docMenuPop && !docMenuPop.hidden && !e.target.closest?.('#docMenuWrap')) {
+        closeDocMenu();
       }
       if (statusWrap?.classList.contains('is-open') && !e.target.closest?.('#statusTriggerWrap')) {
         statusWrap.classList.remove('is-open');
       }
-      const cmdkSlot = $('#cmdkSlot');
-      if (cmdkSlot && !cmdkSlot.hidden && !e.target.closest?.('#cmdkSlot')) {
-        closeCmdkPopover({ refocus: false });
-      }
     });
 
-    $('#historyOpen')?.addEventListener('click', () => { void openHistory(); });
+    $('#prefFontToggle')?.addEventListener('click', () => viewPrefs?.toggle('serif'));
+    $('#prefWidthToggle')?.addEventListener('click', () => viewPrefs?.toggle('wide'));
+    $('#prefFocusToggle')?.addEventListener('click', () => {
+      viewPrefs?.toggle('focus');
+      editor?.refreshDecorations?.();
+    });
+    $('#prefTypewriterToggle')?.addEventListener('click', () => viewPrefs?.toggle('typewriter'));
+
+    const wordCountEl = $('#wordCount');
+    if (wordCountEl) {
+      wordCountEl.style.cursor = 'pointer';
+      wordCountEl.addEventListener('click', () => {
+        wordCountDetailed = !wordCountDetailed;
+        if (latestWordCount) formatWordCount(latestWordCount);
+      });
+    }
+
+    const syncSourceUi = (isSource) => {
+      const btn = $('#sourceModeToggle');
+      const menuItem = $('#menuSourceMode');
+      btn?.setAttribute('aria-pressed', String(Boolean(isSource)));
+      menuItem?.classList.toggle('is-active', Boolean(isSource));
+    };
+
+    $('#sourceModeToggle')?.addEventListener('click', () => {
+      const next = editor?.toggleSourceMode?.();
+      syncSourceUi(next);
+    });
+    $('#menuSourceMode')?.addEventListener('click', () => {
+      closeDocMenu();
+      const next = editor?.toggleSourceMode?.();
+      syncSourceUi(next);
+    });
+    $('#menuFindReplace')?.addEventListener('click', () => {
+      closeDocMenu();
+      editor?.openFindReplace?.(false);
+    });
+    $('#historyOpen')?.addEventListener('click', () => {
+      closeDocMenu();
+      void openHistory();
+    });
     $('#historyClose')?.addEventListener('click', () => { $('#historyPanel').hidden = true; });
+
+    $('#exportCopyRich')?.addEventListener('click', async () => {
+      closeDocMenu();
+      const ok = await editor?.copyRichHtml?.();
+      showToast(ok ? '已复制为富文本（可直接粘贴至公众号/飞书）' : '复制失败', { failed: !ok });
+    });
+    $('#exportHtmlBtn')?.addEventListener('click', () => {
+      closeDocMenu();
+      editor?.exportStandaloneHtml?.();
+      showToast('已导出独立 HTML 文件');
+    });
+    $('#exportPdfBtn')?.addEventListener('click', () => {
+      closeDocMenu();
+      editor?.printPdf?.();
+    });
+
     $('#notesOverallDoc')?.addEventListener('mousedown', (e) => e.preventDefault());
     $('#notesOverallDoc')?.addEventListener('click', () => { void startNoteDraft({ scope: 'doc' }); });
     $('#notesSubmit')?.addEventListener('mousedown', (e) => e.preventDefault());
@@ -984,8 +1051,10 @@
     layout = AppLayout.createLayout({ document });
     layout.bind();
     AppLayout.createFontSize({ document }).bind();
+    viewPrefs = AppLayout.createViewPrefs({ document });
+    viewPrefs.bind();
     wireInlineToolbar();
-    wirePopovers();
+    wireMenusAndPopovers();
 
     try {
       bindToken = readBindTokenFromHash();
@@ -1020,6 +1089,8 @@
 
       editor = globalThis.DocMdEditor.createEditor({
         parent: editorRoot,
+        searchBarEl: $('#searchBar'),
+        docKey: docMeta.path || docMeta.title,
         initialContent: doc.content ?? '',
         initialSha256: doc.sha256 ?? null,
         transport: {
@@ -1027,20 +1098,22 @@
           uploadAsset: (body) => transport.uploadAsset(withAuth(body)),
           imageUrl: transport.imageUrl,
         },
+        getDocumentTitle: () => docMeta.title,
         onStatus: status,
         onSyncResult: (receipt) => {
           docMeta.sha256 = receipt.sha256 ?? docMeta.sha256;
           if (Array.isArray(receipt.suggestions)) {
-            suggestionsState = receipt.suggestions;
+            suggestionsState = applyInFlightStatuses(receipt.suggestions);
             editor.setSuggestions(suggestionsState);
             renderSuggestionsUi();
           }
         },
-        onBlockNote: (anchor) => { void startNoteDraft({ scope: 'fragment', anchor }); },
         onSelectionChange: handleSelectionChange,
         onCursorChange: (hint) => toc.updateActive(hint),
         onWordCount: formatWordCount,
-        onCmdkShortcut: (anchor) => openCmdkPopover(anchor),
+        onOpenNoteShortcut: (anchor) => {
+          void startNoteDraft({ scope: anchor ? 'fragment' : 'doc', anchor });
+        },
         onOutlineChange: (nextOutline) => toc.render(nextOutline),
         onAcceptSuggestion: (id) => { void handleAcceptSuggestion(id); },
         onRejectSuggestion: (id) => { void handleRejectSuggestion(id); },
@@ -1048,20 +1121,28 @@
         onHoverSuggestion: showSuggestionPopover,
         onLeaveSuggestion: hideSuggestionPopover,
         onSuggestionUndoRedo: (effects) => { void handleSuggestionUndoRedo(effects); },
+        onClickNoteTarget: focusNoteInDrawer,
+        onActiveSuggestionChange: (info) => {
+          activeSuggestionInfo = info;
+          renderReviewDock();
+        },
+        onSourceModeChange: (isSource) => {
+          $('#sourceModeToggle')?.setAttribute('aria-pressed', String(Boolean(isSource)));
+          $('#menuSourceMode')?.classList.toggle('is-active', Boolean(isSource));
+        },
       });
 
       editor.setSuggestions(suggestionsState);
       applyLeaseState(doc.lease, doc.tasks);
       renderNotes();
 
-      // SSE event stream (local) or Bridge changed events (DSH) — zero 3s polling!
       unsubSse = transport.subscribe({
         file_changed: () => { void adoptDisk(); },
         suggestions_updated: async () => {
           const res = await transport.suggestions().catch(() => null);
           if (res?.ok && Array.isArray(res.suggestions)) {
             const prevPendingCount = suggestionsState.filter((s) => s.status === 'pending').length;
-            suggestionsState = res.suggestions;
+            suggestionsState = applyInFlightStatuses(res.suggestions);
             editor?.setSuggestions?.(suggestionsState);
             renderSuggestionsUi();
             const nextPendingCount = suggestionsState.filter((s) => s.status === 'pending').length;
@@ -1076,7 +1157,6 @@
           if (res?.ok) {
             tasksState = res.tasks ?? tasksState;
             applyLeaseState(null, tasksState);
-            renderTasksHistory();
           }
         },
         notes_updated: async () => {

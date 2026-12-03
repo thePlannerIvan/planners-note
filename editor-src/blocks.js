@@ -3,12 +3,13 @@
  * image line parser, heading subtree helper, and live word counter.
  */
 
-const FENCE_OPEN_RE = /^\s{0,3}(`{3,}|~{3,})(.*)$/;
-const ATX_HEADING_RE = /^\s{0,3}(#{1,6})(?:[ \t]+(.*)|[ \t]*)$/;
-const HR_RE = /^\s{0,3}(?:(\*[ \t]*){3,}|(-[ \t]*){3,}|(_[ \t]*){3,})\s*$/;
-const TABLE_SEP_RE = /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/;
-const IMAGE_LINE_RE = /^!\[([^\]]*)\]\(([^)\s]+)(?:\s+(?:"([^"]*)"|'([^']*)'))?\)\s*$/;
-const LIST_START_RE = /^\s{0,3}(?:[-+*]|\d{1,9}[.)])\s+/;
+export const FENCE_OPEN_RE = /^\s{0,3}(`{3,}|~{3,})(.*)$/;
+export const ATX_HEADING_RE = /^\s{0,3}(#{1,6})(?:[ \t]+(.*)|[ \t]*)$/;
+export const HR_RE = /^\s{0,3}(?:(\*[ \t]*){3,}|(-[ \t]*){3,}|(_[ \t]*){3,})\s*$/;
+export const TABLE_SEP_RE = /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/;
+export const IMAGE_LINE_RE = /^!\[([^\]]*)\]\(([^)\s]+)(?:\s+(?:"([^"]*)"|'([^']*)'))?\)\s*$/;
+export const LIST_START_RE = /^\s{0,3}(?:[-+*]|\d{1,9}[.)])\s+/;
+export const CALLOUT_FIRST_LINE_RE = /^\s{0,3}>\s*\[!([A-Za-z0-9_-]+)\]([+-])?(?:[ \t]+(.*))?$/;
 
 export function splitLinesWithOffsets(raw) {
   const text = typeof raw === 'string' ? raw : String(raw ?? '');
@@ -51,7 +52,7 @@ function cleanHeadingText(rawText) {
   return rawText.replace(/[ \t]+#+[ \t]*$/, '').trim();
 }
 
-function parseFrontmatterLines(lines) {
+export function parseFrontmatterLines(lines) {
   if (lines.length < 2 || lines[0].text.trim() !== '---') return null;
   for (let i = 1; i < lines.length; i += 1) {
     const t = lines[i].text.trim();
@@ -122,7 +123,7 @@ export function formatMarkdownTable(allRows, align = null) {
   const norm = (row) => {
     const out = [];
     for (let c = 0; c < colCount; c += 1) {
-      out.push(String(row[c] ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim());
+      out.push(String(row[c] ?? '').replace(/(^|[^\\])\|/g, '$1\\|').replace(/\r?\n/g, ' ').trim());
     }
     return `| ${out.join(' | ')} |`;
   };
@@ -234,15 +235,23 @@ export function parseImageLine(raw) {
   };
 }
 
-function isTableStart(lines, idx) {
+export function isTableStart(lines, idx) {
   if (idx + 1 >= lines.length) return false;
   return lines[idx].text.includes('|') && TABLE_SEP_RE.test(lines[idx + 1].text);
 }
 
 /**
- * Split pure Markdown text into contiguous block spans with exact `[from, to]` offsets.
+ * Shared top-level Markdown block scanner used by both `splitMarkdownBlocks` and `splitRawBlocks`.
  */
-export function splitMarkdownBlocks(rawInput, { allowFrontmatter = true } = {}) {
+export function scanMarkdownBlocks(
+  rawInput,
+  {
+    allowFrontmatter = true,
+    detectCallout = false,
+    includeHeadingText = true,
+    includeParsedTable = true,
+  } = {},
+) {
   const raw = typeof rawInput === 'string' ? rawInput : String(rawInput ?? '');
   const lines = splitLinesWithOffsets(raw);
   const blocks = [];
@@ -292,15 +301,17 @@ export function splitMarkdownBlocks(rawInput, { allowFrontmatter = true } = {}) 
     const hMatch = line.text.match(ATX_HEADING_RE);
     if (hMatch) {
       const level = hMatch[1].length;
-      const text = cleanHeadingText(hMatch[2] ?? '');
-      blocks.push({
+      const block = {
         type: 'heading',
         level,
-        text,
         raw: raw.slice(line.from, line.to),
         from: line.from,
         to: line.to,
-      });
+      };
+      if (includeHeadingText) {
+        block.text = cleanHeadingText(hMatch[2] ?? '');
+      }
+      blocks.push(block);
       idx += 1;
       continue;
     }
@@ -332,13 +343,16 @@ export function splitMarkdownBlocks(rawInput, { allowFrontmatter = true } = {}) 
       const from = lines[startIdx].from;
       const to = lines[endIdx].to;
       const slice = raw.slice(from, to);
-      blocks.push({
+      const block = {
         type: 'table',
-        table: parseTableBlock(slice),
         raw: slice,
         from,
         to,
-      });
+      };
+      if (includeParsedTable) {
+        block.table = parseTableBlock(slice);
+      }
+      blocks.push(block);
       continue;
     }
 
@@ -357,8 +371,9 @@ export function splitMarkdownBlocks(rawInput, { allowFrontmatter = true } = {}) 
       const endIdx = idx - 1;
       const from = lines[startIdx].from;
       const to = lines[endIdx].to;
+      const isCallout = detectCallout && CALLOUT_FIRST_LINE_RE.test(lines[startIdx].text);
       blocks.push({
-        type: 'quote',
+        type: isCallout ? 'callout' : 'quote',
         raw: raw.slice(from, to),
         from,
         to,
@@ -405,6 +420,18 @@ export function splitMarkdownBlocks(rawInput, { allowFrontmatter = true } = {}) 
   }
 
   return blocks;
+}
+
+/**
+ * Split pure Markdown text into contiguous block spans with exact `[from, to]` offsets.
+ */
+export function splitMarkdownBlocks(rawInput, { allowFrontmatter = true } = {}) {
+  return scanMarkdownBlocks(rawInput, {
+    allowFrontmatter,
+    detectCallout: false,
+    includeHeadingText: true,
+    includeParsedTable: true,
+  });
 }
 
 export function computeHeadingSubtreeRange(doc, spans, headingIdx) {

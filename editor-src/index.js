@@ -1,83 +1,74 @@
-import { EditorSelection, EditorState, Prec, Transaction } from '@codemirror/state';
-import { EditorView, keymap } from '@codemirror/view';
-import { defaultKeymap, history, historyKeymap, indentWithTab, insertNewline } from '@codemirror/commands';
-import { syntaxHighlighting, syntaxTree } from '@codemirror/language';
-import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
-import { GFM } from '@lezer/markdown';
-import { openSearchPanel, search, searchKeymap } from '@codemirror/search';
+/**
+ * `Planners-md` Document-Tree WYSIWYG Editor Entry (ProseMirror / TipTap).
+ * Exposes `globalThis.DocMdEditor` for both local HTTP+SSE and DSH offline self-contained surfaces.
+ */
+import { Editor, Extension } from '@tiptap/core';
+import Link from '@tiptap/extension-link';
+import Placeholder from '@tiptap/extension-placeholder';
+import TaskItem from '@tiptap/extension-task-item';
+import TaskList from '@tiptap/extension-task-list';
+import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
+import { Decoration, DecorationSet } from '@tiptap/pm/view';
+import StarterKit from '@tiptap/starter-kit';
 import {
-  computeHeadingSubtreeRange,
+  formatMarkdownTable,
   htmlTableToMarkdownTable,
-  splitMarkdownBlocks,
+  nodeFingerprint,
+  parseImageLine,
+  parseMarkdownFragmentToPmNodes,
+  parseMarkdownToPmDoc,
+  parseTableBlock,
+  serializeNodeToMarkdown,
+  serializePmDocDirty,
+  serializeSliceToMarkdown,
+  splitRawBlocks,
   tsvToMarkdownTable,
   wordCountOf,
-} from './blocks.js';
-import { CORE_LANGUAGES, bearHighlightStyle } from './languages.js';
-import { livePreviewPlugin } from './live-preview.js';
+} from './dirty-markdown.js';
+import { createClipboardHandlers } from './clipboard.js';
+import { copyRichHtml, exportStandaloneHtml, printPdf } from './export.js';
+import { createLinkPopover } from './link-popover.js';
 import {
-  assetVersionsAnnotation,
-  assetVersionsField,
-  blockSpansField,
-  flashRangeAnnotation,
-  flashRangeField,
-  groupConsecutiveQuoteSpans,
-  headingAtPos,
-  highlightMetaField,
-  notesTargetsAnnotation,
-  notesTargetsField,
-  outlineOf,
-  remoteSyncAnnotation,
-  setSuggestionStatusEffect,
-  suggestionsField,
-  suggestionsMetaAnnotation,
-} from './spans.js';
-import {
-  createSuggestionsExtension,
-  dispatchAcceptAllSuggestions,
-  dispatchAcceptSuggestion,
-  formatSuggestionRationale,
-} from './suggestion-view.js';
-import {
-  codeBlockCopyPlugin,
-  createWidgetsField,
-  expandedQuoteGroupsField,
-  getTableCursorInfo,
-  moveTableCell,
-  toggleQuoteGroupEffect,
-} from './widgets.js';
-import { createNoteGutter } from './gutter.js';
+  capturePmAnchor,
+  computeHeadingSubtreeIndices,
+  extractTopBlocks,
+  headingAtPmPos,
+  outlineOfPm,
+  resolveAnchorInPm,
+} from './pm-anchor.js';
+import { createSearchController, createSearchExtension } from './search-replace.js';
 import { createSlashMenuController } from './slash-menu.js';
+import {
+  createAiSuggestionsPlugin,
+  dispatchAcceptAllPmSuggestions,
+  dispatchAcceptPmSuggestion,
+  dispatchStepPmSuggestion,
+  getPendingReplaceList,
+  suggestionsPluginKey,
+} from './extensions/ai-suggestions.js';
+import { CalloutNode, createCollapsibleQuotePlugin } from './extensions/callout.js';
+import { createCodeMermaidExtension } from './extensions/code-mermaid.js';
+import { BlockUidExtension, createNaturalKeyboardExtension } from './extensions/core-nodes.js';
+import { createDocImageExtension } from './extensions/doc-image.js';
+import { FrontmatterNode } from './extensions/frontmatter.js';
+import { createHeadingFoldPlugin } from './extensions/heading-fold.js';
+import { createTableExtensions, createTableToolbarController } from './extensions/table-ux.js';
 
 export {
-  EditorState,
-  EditorView,
-  splitMarkdownBlocks,
-  computeHeadingSubtreeRange,
+  Editor,
+  splitRawBlocks,
+  parseMarkdownToPmDoc,
+  parseMarkdownFragmentToPmNodes,
+  serializePmDocDirty,
+  serializeNodeToMarkdown,
+  serializeSliceToMarkdown,
   wordCountOf,
-  blockSpansField,
-  outlineOf,
-  headingAtPos,
-  groupConsecutiveQuoteSpans,
-  remoteSyncAnnotation,
-  suggestionsField,
-  suggestionsMetaAnnotation,
-  notesTargetsAnnotation,
-  flashRangeAnnotation,
-  assetVersionsAnnotation,
-  toggleQuoteGroupEffect,
+  parseTableBlock,
+  formatMarkdownTable,
+  tsvToMarkdownTable,
+  htmlTableToMarkdownTable,
+  parseImageLine,
 };
-
-const LIST_LINE_RE = /^(\s*)(?:([-*+])(\s+\[[ xX]\])?|(\d+)([.)]))(?:[ \t]+(.*)|[ \t]*)$/;
-const CONTEXT_LEN = 48;
-
-function isInsideCodeBlock(state, pos) {
-  let node = syntaxTree(state).resolveInner(pos, -1);
-  while (node) {
-    if (node.name === 'FencedCode' || node.name === 'CodeBlock') return true;
-    node = node.parent;
-  }
-  return false;
-}
 
 function bytesToBase64(bytes) {
   let binary = '';
@@ -88,33 +79,41 @@ function bytesToBase64(bytes) {
   return btoa(binary);
 }
 
-const SEARCH_PHRASES = EditorState.phrases.of({
-  Find: '查找',
-  Replace: '替换',
-  next: '下一个',
-  previous: '上一个',
-  all: '全部',
-  'match case': '区分大小写',
-  'by word': '全字匹配',
-  regexp: '正则',
-  replace: '替换',
-  'replace all': '全部替换',
-  close: '关闭',
-});
+function createFocusActiveBlockPlugin() {
+  const key = new PluginKey('pmFocusActiveBlock');
+  return new Plugin({
+    key,
+    props: {
+      decorations(state) {
+        if (typeof document === 'undefined' || !document.body?.classList?.contains('is-focus-mode')) {
+          return DecorationSet.empty;
+        }
+        const { $from } = state.selection;
+        if ($from.depth < 1) return DecorationSet.empty;
+        const pos = $from.before(1);
+        const node = $from.node(1);
+        return DecorationSet.create(state.doc, [
+          Decoration.node(pos, pos + node.nodeSize, { class: 'is-focus-active' }),
+        ]);
+      },
+    },
+  });
+}
 
 export function createEditor({
   parent,
+  searchBarEl = null,
   initialContent = '',
   initialSha256 = null,
+  docKey = '',
   transport = null,
   autosaveMs = 350,
   onStatus = null,
   onSyncResult = null,
-  onBlockNote = null,
   onSelectionChange = null,
   onCursorChange = null,
   onWordCount = null,
-  onCmdkShortcut = null,
+  onOpenNoteShortcut = null,
   onOutlineChange = null,
   onAcceptSuggestion = null,
   onRejectSuggestion = null,
@@ -122,14 +121,30 @@ export function createEditor({
   onHoverSuggestion = null,
   onLeaveSuggestion = null,
   onSuggestionUndoRedo = null,
+  onClickNoteTarget = null,
+  onActiveSuggestionChange = null,
+  onSourceModeChange = null,
+  getDocumentTitle = null,
 } = {}) {
   if (!parent) throw Error('DocMdEditor.createEditor requires parent element');
 
   const host = document.createElement('div');
-  host.className = 'cm-doc-host';
+  host.className = 'pm-editor-host';
+
+  const wysiwygMount = document.createElement('div');
+  wysiwygMount.className = 'pm-wysiwyg-mount';
+
+  const sourceTextarea = document.createElement('textarea');
+  sourceTextarea.className = 'pm-source-textarea';
+  sourceTextarea.spellcheck = false;
+  sourceTextarea.setAttribute('aria-label', 'Markdown 源码模式');
+  sourceTextarea.hidden = true;
+
+  host.append(wysiwygMount, sourceTextarea);
   parent.append(host);
 
   let destroyed = false;
+  let sourceMode = false;
   let saveTimer = null;
   let wcTimer = null;
   let flashTimer = null;
@@ -138,99 +153,147 @@ export function createEditor({
   let lastSyncedSha256 = initialSha256 ?? null;
   let pendingRemoteUpdate = null;
   let localChangeCounter = 0;
+  let localRevision = 0;
+  let lastSyncedRevision = 0;
+  let cachedSerializedText = lastSyncedText;
+  let cachedSerializedRevision = 0;
   let readOnlySuperseded = false;
+  const assetVersions = new Map();
+
+  const initialParsed = parseMarkdownToPmDoc(lastSyncedText);
+  let snapshotStore = initialParsed.snapshotStore;
 
   const isDirty = () => {
     if (destroyed) return false;
-    return view.state.doc.toString() !== lastSyncedText;
+    return localRevision !== lastSyncedRevision;
   };
 
-  const shouldDeferAutosave = (state) => {
-    if (view.composing) return true;
-    const head = state.selection.main.head;
-    const lineText = state.doc.lineAt(head).text;
-    // Don't autosave mid-slash command or right after typing lone prefix
-    if (view.hasFocus && lineText.trim() === '/') return true;
-    return false;
-  };
-
-  const computeSelectionAnchor = (state, from, to) => {
-    const doc = state.doc;
-    const start = Math.max(0, Math.min(from, doc.length));
-    const end = Math.max(start, Math.min(to, doc.length));
-    const { spans } = state.field(blockSpansField);
-    const headingPath = [];
-    for (const s of spans) {
-      if (s.from > start) break;
-      if (s.type === 'heading') {
-        const lvl = s.level ?? 1;
-        while (headingPath.length > 0 && headingPath[headingPath.length - 1].level >= lvl) {
-          headingPath.pop();
-        }
-        headingPath.push({ level: lvl, text: s.text ?? '' });
-      }
+  const getSerializedContent = () => {
+    if (sourceMode) {
+      return sourceTextarea.value;
     }
-    return {
-      from: start,
-      to: end,
-      headingPath: headingPath.map((h) => h.text),
-      exact: doc.sliceString(start, end),
-      prefix: doc.sliceString(Math.max(0, start - CONTEXT_LEN), start),
-      suffix: doc.sliceString(end, Math.min(doc.length, end + CONTEXT_LEN)),
-    };
+    if (cachedSerializedRevision === localRevision) {
+      return cachedSerializedText;
+    }
+    cachedSerializedText = serializePmDocDirty(editor.getJSON(), snapshotStore);
+    cachedSerializedRevision = localRevision;
+    return cachedSerializedText;
+  };
+
+  const emitActiveSuggestionState = () => {
+    if (typeof onActiveSuggestionChange !== 'function' || !editor || editor.isDestroyed) return;
+    const { list, activeIndex } = getPendingReplaceList(editor.state);
+    onActiveSuggestionChange({
+      total: list.length,
+      activeIndex: list.length > 0 ? activeIndex : -1,
+      activeId: list[activeIndex]?.id ?? null,
+    });
   };
 
   const applyRemoteContent = (nextText, nextSha256, { force = false } = {}) => {
     if (destroyed || typeof nextText !== 'string') return false;
-    if (view.composing) {
+    if (!sourceMode && editor?.view?.composing) {
       pendingRemoteUpdate = { nextText, nextSha256, force };
       return false;
     }
     pendingRemoteUpdate = null;
-    const currentText = view.state.doc.toString();
-    lastSyncedText = nextText;
-    if (nextSha256) lastSyncedSha256 = nextSha256;
 
-    if (currentText === nextText) {
+    if (sourceMode) {
+      lastSyncedText = nextText;
+      if (nextSha256) lastSyncedSha256 = nextSha256;
+      cachedSerializedText = nextText;
+      lastSyncedRevision = localRevision;
+      cachedSerializedRevision = localRevision;
+      if (sourceTextarea.value !== nextText) {
+        const s = sourceTextarea.selectionStart;
+        const e = sourceTextarea.selectionEnd;
+        sourceTextarea.value = nextText;
+        sourceTextarea.setSelectionRange(Math.min(s, nextText.length), Math.min(e, nextText.length));
+        resizeSourceTextarea();
+      }
+      onWordCount?.(wordCountOf(nextText));
       return true;
     }
 
-    // Minimal prefix/suffix diff so selection & viewport stay rock-steady
-    let p = 0;
-    const minLen = Math.min(currentText.length, nextText.length);
-    while (p < minLen && currentText.charCodeAt(p) === nextText.charCodeAt(p)) p += 1;
-    let s = 0;
-    while (
-      s < minLen - p
-      && currentText.charCodeAt(currentText.length - 1 - s) === nextText.charCodeAt(nextText.length - 1 - s)
-    ) {
-      s += 1;
+    const curText = getSerializedContent();
+    lastSyncedText = nextText;
+    if (nextSha256) lastSyncedSha256 = nextSha256;
+    cachedSerializedText = nextText;
+    lastSyncedRevision = localRevision;
+    cachedSerializedRevision = localRevision;
+
+    if (curText === nextText) {
+      return true;
     }
 
-    const change = {
-      from: p,
-      to: currentText.length - s,
-      insert: nextText.slice(p, nextText.length - s),
-    };
-
-    view.dispatch({
-      changes: change,
-      annotations: [
-        remoteSyncAnnotation.of({ docSha256: nextSha256 ?? lastSyncedSha256 }),
-        ...(force ? [] : [Transaction.addToHistory.of(false)]),
-      ],
-    });
+    const parsed = parseMarkdownToPmDoc(nextText);
+    snapshotStore = parsed.snapshotStore;
+    const pmDoc = editor.schema.nodeFromJSON(parsed.doc);
+    const prevSel = editor.state.selection;
+    const tr = editor.state.tr.replaceWith(0, editor.state.doc.content.size, pmDoc.content);
+    const maxPos = tr.doc.content.size;
+    try {
+      const clampedFrom = Math.max(0, Math.min(prevSel.from, maxPos));
+      tr.setSelection(TextSelection.near(tr.doc.resolve(clampedFrom)));
+    } catch { /* ignore */ }
+    if (!force) tr.setMeta('addToHistory', false);
+    tr.setMeta('remoteSync', true);
+    editor.view.dispatch(tr);
+    lastSyncedRevision = localRevision;
+    cachedSerializedText = nextText;
+    cachedSerializedRevision = localRevision;
     return true;
+  };
+
+  const refreshSnapshotStoreFromSynced = (returnedContent) => {
+    if (sourceMode || !editor || editor.isDestroyed) return;
+    const { doc: nextParsedDoc, snapshotStore: nextStore } = parseMarkdownToPmDoc(returnedContent);
+    const remapped = new Map();
+    const usedUids = new Set();
+    const parsedNodes = nextParsedDoc.content ?? [];
+    const tr = editor.state.tr;
+    let stampedAny = false;
+
+    // Preserve existing blockUids on matched blocks so untouched blocks & heading-fold keys stay stable
+    editor.state.doc.forEach((pmNode, pos, index) => {
+      const parsedNode = parsedNodes[index];
+      const parsedUid = parsedNode?.attrs?.blockUid;
+      const parsedSnap = parsedUid ? nextStore.snapshots.get(parsedUid) : null;
+      if (!parsedSnap || nodeFingerprint(pmNode.toJSON()) !== parsedSnap.fingerprint) return;
+
+      const curUid = pmNode.attrs?.blockUid;
+      const targetUid = curUid && !usedUids.has(curUid) ? curUid : parsedUid;
+      if (usedUids.has(targetUid)) return;
+      usedUids.add(targetUid);
+      remapped.set(targetUid, { ...parsedSnap, uid: targetUid });
+
+      if (curUid !== targetUid) {
+        tr.setNodeMarkup(pos, undefined, { ...pmNode.attrs, blockUid: targetUid });
+        stampedAny = true;
+      }
+    });
+
+    snapshotStore = {
+      leadingWs: nextStore.leadingWs,
+      trailingWs: nextStore.trailingWs,
+      lastOrigIndex: nextStore.lastOrigIndex,
+      snapshots: remapped,
+    };
+    if (stampedAny) {
+      tr.setMeta('remoteSync', true).setMeta('addToHistory', false);
+      editor.view.dispatch(tr);
+    }
   };
 
   const runSyncNow = async () => {
     if (destroyed || readOnlySuperseded || !transport || typeof transport.sync !== 'function') {
       return { ok: true, skipped: true };
     }
-    if (view.composing) return { ok: true, deferred: 'composing' };
+    if (!sourceMode && editor?.view?.composing) return { ok: true, deferred: 'composing' };
     if (!isDirty()) return { ok: true, changed: false };
 
-    const contentToSave = view.state.doc.toString();
+    const syncRev = localRevision;
+    const contentToSave = getSerializedContent();
     const baseSha = lastSyncedSha256;
     onStatus?.('保存中', false);
 
@@ -254,13 +317,20 @@ export function createEditor({
     const returnedSha = receipt.sha256 ?? lastSyncedSha256;
     lastSyncedText = returnedContent;
     lastSyncedSha256 = returnedSha;
+    if (localRevision === syncRev) {
+      lastSyncedRevision = syncRev;
+    }
 
     if (!destroyed) {
-      // If user didn't edit further while sync was in flight and server merged disk edits, adopt cleanly
-      if (receipt.merged && view.state.doc.toString() === contentToSave && returnedContent !== contentToSave) {
+      if (receipt.merged && localRevision === syncRev && returnedContent !== contentToSave) {
         applyRemoteContent(returnedContent, returnedSha);
         onStatus?.('已自动合并外部改动', false, { toast: true });
       } else {
+        if (!receipt.merged && localRevision === syncRev) {
+          cachedSerializedText = returnedContent;
+          cachedSerializedRevision = syncRev;
+          refreshSnapshotStoreFromSynced(returnedContent);
+        }
         onStatus?.('已自动保存', false);
       }
       onSyncResult?.(receipt);
@@ -276,49 +346,62 @@ export function createEditor({
 
   const scheduleAutosave = () => {
     if (destroyed || !transport || readOnlySuperseded) return;
+    if (!sourceMode && editor?.view?.composing) return;
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
       saveTimer = null;
-      if (!shouldDeferAutosave(view.state)) void enqueueSync();
+      void enqueueSync();
     }, autosaveMs);
   };
 
-  const scheduleWordCount = (docText) => {
+  const scheduleWordCount = (text) => {
     if (typeof onWordCount !== 'function') return;
     clearTimeout(wcTimer);
     wcTimer = setTimeout(() => {
       wcTimer = null;
-      if (!destroyed) onWordCount(wordCountOf(docText));
-    }, 60);
+      if (!destroyed) onWordCount(wordCountOf(text));
+    }, 80);
   };
 
-  const notifyCursorAndSelection = (state, outlineChanged = false) => {
-    const { spans } = state.field(blockSpansField);
-    const outline = outlineOf(state.doc, spans);
+  const notifyCursorAndSelection = (outlineChanged = false) => {
+    if (!editor || editor.isDestroyed) return;
+    const state = editor.state;
+    const outline = outlineOfPm(state.doc);
     if (outlineChanged) onOutlineChange?.(outline);
 
-    const main = state.selection.main;
+    const { from, to, empty } = state.selection;
     if (onCursorChange) {
-      const activeHeading = headingAtPos(outline, main.head);
+      const activeHeading = headingAtPmPos(outline, from);
       onCursorChange({
-        head: main.head,
+        head: from,
         activeHeadingFrom: activeHeading?.from ?? null,
         activeHeadingIndex: activeHeading ? outline.indexOf(activeHeading) : -1,
       });
     }
 
+    if (typeof document !== 'undefined' && document.body?.classList?.contains('is-typewriter-mode') && editor.isFocused) {
+      try {
+        const coords = editor.view.coordsAtPos(from);
+        const targetY = window.innerHeight * 0.45;
+        const delta = coords.top - targetY;
+        if (Math.abs(delta) > 28) {
+          window.scrollBy({ top: delta, behavior: 'auto' });
+        }
+      } catch { /* ignore */ }
+    }
+
     if (!onSelectionChange) return;
-    if (main.empty) {
-      onSelectionChange({ empty: true, quote: '', startCoords: null, endCoords: null, from: main.from, to: main.to });
+    if (empty || sourceMode) {
+      onSelectionChange({ empty: true, quote: '', startCoords: null, endCoords: null, from, to });
       return;
     }
-    const anchor = computeSelectionAnchor(state, main.from, main.to);
+    const anchor = capturePmAnchor(state, from, to, getSerializedContent());
     const quote = anchor.exact.replace(/\s+/g, ' ').trim().slice(0, 120);
     let startCoords = null;
     let endCoords = null;
     try {
-      startCoords = view.coordsAtPos(main.from);
-      endCoords = view.coordsAtPos(main.to);
+      startCoords = editor.view.coordsAtPos(from);
+      endCoords = editor.view.coordsAtPos(to);
     } catch { /* ignore */ }
     onSelectionChange({
       empty: false,
@@ -326,637 +409,401 @@ export function createEditor({
       anchor,
       startCoords,
       endCoords,
-      from: main.from,
-      to: main.to,
+      from,
+      to,
     });
   };
 
-  const updateListener = EditorView.updateListener.of((update) => {
-    const isRemote = update.transactions.some((tr) => tr.annotation(remoteSyncAnnotation));
-    let outlineChanged = false;
-    for (const tr of update.transactions) {
-      if (tr.isUserEvent('undo') || tr.isUserEvent('redo')) {
-        const syncedEffects = [];
-        for (const eff of tr.effects) {
-          if (eff.is(setSuggestionStatusEffect) && eff.value?.id) {
-            syncedEffects.push({ id: eff.value.id, status: eff.value.status });
-          }
-        }
-        if (syncedEffects.length > 0) {
-          onSuggestionUndoRedo?.(syncedEffects);
-        }
-      }
-    }
-    if (update.docChanged) {
-      if (!isRemote) localChangeCounter += 1;
-      const prevSpans = update.startState.field(blockSpansField).spans;
-      const nextSpans = update.state.field(blockSpansField).spans;
-      outlineChanged = prevSpans.filter((s) => s.type === 'heading').length !== nextSpans.filter((s) => s.type === 'heading').length
-        || prevSpans.some((s, idx) => s.type === 'heading' && (nextSpans[idx]?.text !== s.text || nextSpans[idx]?.level !== s.level));
-
-      if (!isRemote && !view.composing && !shouldDeferAutosave(update.state)) {
-        scheduleAutosave();
-      } else if (!isRemote && shouldDeferAutosave(update.state)) {
-        clearTimeout(saveTimer);
-        saveTimer = null;
-      }
-      scheduleWordCount(update.state.doc.toString());
-    }
-    if (update.docChanged || update.selectionSet) {
-      notifyCursorAndSelection(update.state, outlineChanged);
-      slashMenu.handleUpdate(update);
-    }
-  });
-
-  // ── Paste & Drop: zero-prompt image upload + TSV/HTML table conversion ──
-
-  const uploadAndInsertImage = async (fileOrPayload, insertPos = null) => {
+  const uploadAndInsertImages = async (files, insertPos = null) => {
     if (readOnlySuperseded) {
       onStatus?.('当前会话已被接管，无法插入图片', true);
       return false;
     }
     if (!transport || typeof transport.uploadAsset !== 'function') return false;
-    onStatus?.('正在保存图片…');
-    let payload;
-    try {
-      if (fileOrPayload instanceof File) {
-        if (typeof fileOrPayload.path === 'string' && fileOrPayload.path.startsWith('/')) {
-          payload = { source_path: fileOrPayload.path, filename: fileOrPayload.name };
+
+    for (const fileOrPayload of files) {
+      onStatus?.('正在保存图片…');
+      let payload;
+      try {
+        if (fileOrPayload instanceof File) {
+          if (typeof fileOrPayload.path === 'string' && fileOrPayload.path.startsWith('/')) {
+            payload = { source_path: fileOrPayload.path, filename: fileOrPayload.name };
+          } else {
+            const buf = await fileOrPayload.arrayBuffer();
+            payload = {
+              filename: fileOrPayload.name || 'pasted.png',
+              bytes_base64: bytesToBase64(new Uint8Array(buf)),
+            };
+          }
         } else {
-          const buf = await fileOrPayload.arrayBuffer();
-          payload = {
-            filename: fileOrPayload.name || 'pasted.png',
-            bytes_base64: bytesToBase64(new Uint8Array(buf)),
-          };
+          payload = fileOrPayload;
         }
-      } else {
-        payload = fileOrPayload;
+        const receipt = await transport.uploadAsset(payload);
+        if (!receipt?.ok || !receipt.path) {
+          onStatus?.(`插图失败 · ${receipt?.error ?? '上传失败'}`, true);
+          continue;
+        }
+        const imgNode = {
+          type: 'docImage',
+          attrs: { src: receipt.path, alt: '', title: '', width: null },
+        };
+        if (sourceMode) {
+          const s = sourceTextarea.selectionStart;
+          const e = sourceTextarea.selectionEnd;
+          const ins = `\n\n![](${receipt.path})\n\n`;
+          sourceTextarea.setRangeText(ins, s, e, 'end');
+          localChangeCounter += 1;
+          localRevision += 1;
+          scheduleAutosave();
+        } else if (typeof insertPos === 'number') {
+          const inserted = editor.chain().focus().insertContentAt(insertPos, imgNode).run();
+          if (!inserted) editor.chain().focus('end').insertContent(imgNode).run();
+        } else {
+          editor.chain().focus().insertContent(imgNode).run();
+        }
+        onStatus?.(receipt.reused ? `已复用同目录图片 · ${receipt.path}` : `已插入图片 · ${receipt.path}`, false, { toast: true });
+      } catch (error) {
+        onStatus?.(`插图失败 · ${error?.message ?? error}`, true);
       }
-      const receipt = await transport.uploadAsset(payload);
-      if (!receipt?.ok || !receipt.path) {
-        onStatus?.(`插图失败 · ${receipt?.error ?? '上传失败'}`, true);
-        return false;
-      }
-      const pos = insertPos !== null ? insertPos : view.state.selection.main.to;
-      const doc = view.state.doc;
-      const line = doc.lineAt(Math.min(pos, doc.length));
-      const prefix = line.text.trim() === '' ? '' : '\n\n';
-      const suffix = pos < doc.length && doc.sliceString(pos, pos + 1) !== '\n' ? '\n\n' : '';
-      const mdImg = `${prefix}![](${receipt.path})${suffix}`;
-      view.focus();
-      view.dispatch({
-        changes: { from: pos, to: pos, insert: mdImg },
-        selection: { anchor: pos + mdImg.length },
-        scrollIntoView: true,
-      });
-      onStatus?.(receipt.reused ? `已复用同目录图片 · ${receipt.path}` : `已插入图片 · ${receipt.path}`, false, { toast: true });
-      return true;
-    } catch (error) {
-      onStatus?.(`插图失败 · ${error?.message ?? error}`, true);
-      return false;
     }
-  };
-
-  const domHandlers = EditorView.domEventHandlers({
-    paste: (event) => {
-      const cd = event.clipboardData;
-      if (!cd) return false;
-
-      // 1. Clipboard image files
-      const imageFiles = [];
-      for (const item of cd.items ?? []) {
-        if (item.kind === 'file' && item.type.startsWith('image/')) {
-          const f = item.getAsFile();
-          if (f) imageFiles.push(f);
-        }
-      }
-      if (!imageFiles.length && cd.files?.length) {
-        for (const f of cd.files) {
-          if (f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(f.name)) {
-            imageFiles.push(f);
-          }
-        }
-      }
-      if (imageFiles.length > 0) {
-        event.preventDefault();
-        void (async () => {
-          for (const f of imageFiles) {
-            await uploadAndInsertImage(f);
-          }
-        })();
-        return true;
-      }
-
-      // 2. HTML <table> or TSV spreadsheet paste -> formatted GFM Markdown table
-      const sel = view.state.selection.main;
-      if (!isInsideCodeBlock(view.state, sel.head)) {
-        const htmlData = cd.getData('text/html');
-        const plainData = cd.getData('text/plain');
-        const mdTable = (htmlData && htmlTableToMarkdownTable(htmlData))
-          || (plainData && tsvToMarkdownTable(plainData));
-        if (mdTable) {
-          event.preventDefault();
-          view.dispatch({
-            changes: { from: sel.from, to: sel.to, insert: mdTable },
-            selection: { anchor: sel.from + mdTable.length },
-            scrollIntoView: true,
-          });
-          onStatus?.('已转换为 Markdown 表格', false, { toast: true });
-          return true;
-        }
-      }
-      return false;
-    },
-    drop: (event) => {
-      const dt = event.dataTransfer;
-      if (!dt) return false;
-
-      const dropCoords = view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? view.state.selection.main.to;
-      const imageFiles = [...(dt.files ?? [])].filter(
-        (f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(f.name),
-      );
-
-      if (imageFiles.length > 0) {
-        event.preventDefault();
-        void (async () => {
-          for (const f of imageFiles) {
-            await uploadAndInsertImage(f, dropCoords);
-          }
-        })();
-        return true;
-      }
-
-      const uriList = dt.getData('text/uri-list');
-      if (uriList && /^file:\/\/.*\.(png|jpe?g|webp|gif|avif|svg)(?:$|\s)/im.test(uriList)) {
-        const firstUri = uriList.split(/\r?\n/).find((l) => l.trim() && !l.startsWith('#'));
-        if (firstUri) {
-          event.preventDefault();
-          const localPath = decodeURIComponent(firstUri.replace(/^file:\/\//i, ''));
-          void uploadAndInsertImage({ source_path: localPath }, dropCoords);
-          return true;
-        }
-      }
-      return false;
-    },
-    compositionend: () => {
-      if (destroyed) return false;
-      if (pendingRemoteUpdate) {
-        const { nextText, nextSha256, force } = pendingRemoteUpdate;
-        pendingRemoteUpdate = null;
-        setTimeout(() => applyRemoteContent(nextText, nextSha256, { force }), 0);
-      }
-      if (isDirty() && !shouldDeferAutosave(view.state)) scheduleAutosave();
-      return false;
-    },
-    blur: () => {
-      slashMenu.close();
-      if (!destroyed && isDirty()) {
-        clearTimeout(saveTimer);
-        saveTimer = null;
-        void enqueueSync();
-      }
-      return false;
-    },
-  });
-
-  // ── Keyboard & Formatting Commands ──
-
-  const handleListEnter = (targetView) => {
-    const state = targetView.state;
-    const main = state.selection.main;
-    if (!main.empty || isInsideCodeBlock(state, main.head)) return false;
-    const line = state.doc.lineAt(main.head);
-    const match = line.text.match(LIST_LINE_RE);
-    if (!match) return false;
-
-    const indent = match[1] ?? '';
-    const bullet = match[2];
-    const taskBox = match[3];
-    const numStr = match[4];
-    const numSep = match[5];
-    const body = match[6] ?? '';
-    const prefixEnd = line.from + line.text.length - body.length;
-    if (main.head < prefixEnd) return false;
-
-    if (!body.trim()) {
-      targetView.dispatch({
-        changes: { from: line.from, to: line.to, insert: '' },
-        selection: { anchor: line.from },
-      });
-      return true;
-    }
-
-    const nextPrefix = bullet
-      ? `${indent}${bullet}${taskBox ? ' [ ]' : ''} `
-      : `${indent}${Number(numStr) + 1}${numSep} `;
-
-    const before = state.doc.sliceString(line.from, main.head);
-    const after = state.doc.sliceString(main.head, line.to);
-    const insert = `${before}\n${nextPrefix}${after}`;
-    const caret = line.from + before.length + 1 + nextPrefix.length;
-    targetView.dispatch({
-      changes: { from: line.from, to: line.to, insert },
-      selection: { anchor: caret },
-      scrollIntoView: true,
-    });
     return true;
   };
 
-  const handleListIndent = (targetView, delta) => {
-    const state = targetView.state;
-    const main = state.selection.main;
-    if (isInsideCodeBlock(state, main.head)) return false;
-    const line = state.doc.lineAt(main.head);
-    const match = line.text.match(LIST_LINE_RE);
-    if (!match) return false;
+  const linkPopover = createLinkPopover({ getEditor: () => editor });
+  const slashMenu = createSlashMenuController({ getEditor: () => editor });
+  const tableToolbar = createTableToolbarController({ getEditor: () => editor });
+  const searchCtrl = createSearchController({ barEl: searchBarEl, getEditor: () => editor });
 
-    if (delta > 0) {
-      targetView.dispatch({
-        changes: { from: line.from, to: line.from, insert: '  ' },
-        selection: { anchor: main.from + 2, head: main.to + 2 },
-      });
-      return true;
+  const openNoteFromEditor = () => {
+    if (typeof onOpenNoteShortcut !== 'function') return;
+    if (sourceMode) {
+      onOpenNoteShortcut(null);
+      return;
     }
+    const { from, to, empty } = editor.state.selection;
+    let targetFrom = from;
+    let targetTo = to;
+    if (empty) {
+      const $from = editor.state.selection.$from;
+      if ($from.depth >= 1) {
+        targetFrom = $from.start(1);
+        targetTo = $from.end(1);
+      }
+    }
+    onOpenNoteShortcut(capturePmAnchor(editor.state, targetFrom, targetTo, getSerializedContent()));
+  };
 
-    const currentIndent = match[1] ?? '';
-    if (!currentIndent.length) return true;
-    const removeCount = currentIndent.startsWith('\t') ? 1 : Math.min(2, currentIndent.length);
-    targetView.dispatch({
-      changes: { from: line.from, to: line.from + removeCount, insert: '' },
-      selection: {
-        anchor: Math.max(line.from, main.from - removeCount),
-        head: Math.max(line.from, main.to - removeCount),
+  const resizeSourceTextarea = () => {
+    sourceTextarea.style.height = 'auto';
+    sourceTextarea.style.height = `${Math.max(360, sourceTextarea.scrollHeight + 16)}px`;
+  };
+
+  const toggleSourceMode = (next) => {
+    const targetMode = typeof next === 'boolean' ? next : !sourceMode;
+    if (targetMode === sourceMode) return sourceMode;
+    slashMenu.close();
+    linkPopover.close({ refocus: false });
+    tableToolbar.hide();
+
+    if (targetMode) {
+      const md = getSerializedContent();
+      sourceMode = true;
+      wysiwygMount.hidden = true;
+      sourceTextarea.hidden = false;
+      sourceTextarea.value = md;
+      resizeSourceTextarea();
+      sourceTextarea.focus();
+    } else {
+      const md = sourceTextarea.value;
+      sourceMode = false;
+      sourceTextarea.hidden = true;
+      wysiwygMount.hidden = false;
+      const parsed = parseMarkdownToPmDoc(md);
+      snapshotStore = parsed.snapshotStore;
+      const pmDoc = editor.schema.nodeFromJSON(parsed.doc);
+      const tr = editor.state.tr.replaceWith(0, editor.state.doc.content.size, pmDoc.content);
+      tr.setMeta('addToHistory', false);
+      tr.setMeta('remoteSync', true);
+      editor.view.dispatch(tr);
+      cachedSerializedText = md;
+      cachedSerializedRevision = localRevision;
+      editor.commands.focus();
+      notifyCursorAndSelection(true);
+    }
+    onSourceModeChange?.(sourceMode);
+    return sourceMode;
+  };
+
+  sourceTextarea.addEventListener('input', () => {
+    resizeSourceTextarea();
+    localChangeCounter += 1;
+    localRevision += 1;
+    scheduleAutosave();
+    scheduleWordCount(sourceTextarea.value);
+  });
+  sourceTextarea.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === '/') {
+      e.preventDefault();
+      toggleSourceMode(false);
+    } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      openNoteFromEditor();
+    }
+  });
+  sourceTextarea.addEventListener('blur', () => {
+    if (!destroyed && isDirty()) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+      void enqueueSync();
+    }
+  });
+
+  const PlannersPluginsExtension = Extension.create({
+    name: 'plannersPmPlugins',
+
+    addKeyboardShortcuts() {
+      return {
+        'Mod-f': () => {
+          searchCtrl.open(false);
+          return true;
+        },
+        'Mod-h': () => {
+          searchCtrl.open(true);
+          return true;
+        },
+        'Alt-ArrowDown': () => {
+          const hit = dispatchStepPmSuggestion(this.editor.view, 1);
+          if (!hit) return false;
+          emitActiveSuggestionState();
+          return true;
+        },
+        'Alt-ArrowUp': () => {
+          const hit = dispatchStepPmSuggestion(this.editor.view, -1);
+          if (!hit) return false;
+          emitActiveSuggestionState();
+          return true;
+        },
+        'Alt-Enter': () => {
+          const { list, activeIndex } = getPendingReplaceList(this.editor.state);
+          const target = list[activeIndex];
+          if (!target) return false;
+          if (typeof onAcceptSuggestion === 'function') onAcceptSuggestion(target.id);
+          else dispatchAcceptPmSuggestion(this.editor.view, target.id);
+          return true;
+        },
+        'Alt-Backspace': () => {
+          const { list, activeIndex } = getPendingReplaceList(this.editor.state);
+          const target = list[activeIndex];
+          if (!target) return false;
+          if (typeof onRejectSuggestion === 'function') onRejectSuggestion(target.id);
+          else rejectSuggestionLocal(target.id);
+          return true;
+        },
+      };
+    },
+
+    addProseMirrorPlugins() {
+      return [
+        createCollapsibleQuotePlugin(),
+        createHeadingFoldPlugin({ storageKey: docKey ? `planners-md-fold:${docKey}` : null }),
+        createSearchExtension(),
+        createFocusActiveBlockPlugin(),
+        createAiSuggestionsPlugin({
+          onAcceptSuggestion: (id) => {
+            if (typeof onAcceptSuggestion === 'function') onAcceptSuggestion(id);
+            else acceptSuggestionLocal(id);
+          },
+          onRejectSuggestion: (id) => {
+            if (typeof onRejectSuggestion === 'function') onRejectSuggestion(id);
+            else rejectSuggestionLocal(id);
+          },
+          onToggleFlag: (id) => onToggleFlagSuggestion?.(id),
+          onHoverSuggestion,
+          onLeaveSuggestion,
+          onSuggestionUndoRedo,
+          onClickNoteTarget,
+        }),
+      ];
+    },
+  });
+
+  const clipboardHandlers = createClipboardHandlers({
+    getEditor: () => editor,
+    onUploadFiles: (files, dropPos) => { void uploadAndInsertImages(files, dropPos); },
+  });
+
+  let prevOutlineSignature = '';
+
+  const editor = new Editor({
+    element: wysiwygMount,
+    content: initialParsed.doc,
+    extensions: [
+      StarterKit.configure({
+        codeBlock: false,
+        heading: { levels: [1, 2, 3, 4, 5, 6] },
+        dropcursor: { color: 'var(--accent)', width: 2 },
+      }),
+      TaskList,
+      TaskItem.configure({ nested: true }),
+      Link.configure({
+        openOnClick: false,
+        autolink: true,
+        linkOnPaste: true,
+        HTMLAttributes: { target: '_blank', rel: 'noopener noreferrer nofollow' },
+      }),
+      Placeholder.configure({
+        placeholder: '输入内容，或键入 / 插入块…',
+      }),
+      ...createTableExtensions(),
+      createDocImageExtension({
+        resolveImageUrl: typeof transport?.imageUrl === 'function' ? transport.imageUrl : null,
+        getAssetVersion: (path) => assetVersions.get(path) ?? '',
+        storageKey: docKey ? `planners-md-imgw:${docKey}` : null,
+      }),
+      createCodeMermaidExtension(),
+      CalloutNode,
+      FrontmatterNode,
+      BlockUidExtension,
+      createNaturalKeyboardExtension({
+        onOpenLinkPopover: () => linkPopover.open(),
+        onOpenNoteShortcut: openNoteFromEditor,
+        onToggleSourceMode: () => toggleSourceMode(),
+      }),
+      PlannersPluginsExtension,
+    ],
+    editorProps: {
+      handleKeyDown: (_view, event) => slashMenu.handleKeyDown(event),
+      ...clipboardHandlers,
+      handleDOMEvents: {
+        compositionend: () => {
+          if (destroyed) return false;
+          if (pendingRemoteUpdate) {
+            const { nextText, nextSha256, force } = pendingRemoteUpdate;
+            pendingRemoteUpdate = null;
+            setTimeout(() => applyRemoteContent(nextText, nextSha256, { force }), 0);
+          }
+          if (isDirty()) scheduleAutosave();
+          return false;
+        },
+        blur: () => {
+          slashMenu.close();
+          if (!destroyed && isDirty()) {
+            clearTimeout(saveTimer);
+            saveTimer = null;
+            void enqueueSync();
+          }
+          return false;
+        },
       },
-    });
-    return true;
-  };
-
-  const handleTab = (targetView, delta) => {
-    if (getTableCursorInfo(targetView.state)) {
-      return moveTableCell(targetView, delta > 0 ? 'next' : 'prev');
-    }
-    return handleListIndent(targetView, delta);
-  };
-
-  const handleEnter = (targetView) => {
-    if (getTableCursorInfo(targetView.state)) {
-      return moveTableCell(targetView, 'down');
-    }
-    return handleListEnter(targetView);
-  };
-
-  const handleAltMove = (direction) => {
-    const state = view.state;
-    const { spans } = state.field(blockSpansField);
-    const head = state.selection.main.head;
-    const idx = spans.findIndex((s) => head >= s.from && head <= s.to);
-    if (idx < 0) return false;
-
-    const span = spans[idx];
-    if (span.type === 'heading') {
-      const range = computeHeadingSubtreeRange(state.doc, spans, idx);
-      if (!range) return false;
-      const level = span.level ?? 1;
-      if (direction === 'up') {
-        let prevHeadIdx = -1;
-        for (let k = idx - 1; k >= 0; k -= 1) {
-          if (spans[k].type === 'heading' && (spans[k].level ?? 6) <= level) {
-            prevHeadIdx = k;
-            break;
-          }
-        }
-        if (prevHeadIdx < 0) return true;
-        return moveRangeBefore(range.from, range.to, spans[prevHeadIdx].from);
+    },
+    onUpdate: ({ transaction }) => {
+      const isRemote = Boolean(transaction.getMeta('remoteSync'));
+      if (!isRemote && transaction.docChanged) {
+        localChangeCounter += 1;
+        localRevision += 1;
+        scheduleAutosave();
       }
-      // direction === 'down': find next heading <= level
-      const nextHeadIdx = range.endIdx + 1;
-      if (nextHeadIdx >= spans.length) return true;
-      const nextTarget = spans[nextHeadIdx].type === 'heading'
-        ? computeHeadingSubtreeRange(state.doc, spans, nextHeadIdx)
-        : { from: spans[nextHeadIdx].from, to: spans[nextHeadIdx].to };
-      return moveRangeAfter(range.from, range.to, nextTarget.to);
-    }
+      const nextOutline = outlineOfPm(editor.state.doc);
+      const nextSig = nextOutline.map((h) => `${h.level}:${h.text}`).join('|');
+      const outlineChanged = nextSig !== prevOutlineSignature;
+      prevOutlineSignature = nextSig;
 
-    const neighborIdx = idx + (direction === 'up' ? -1 : 1);
-    if (neighborIdx < 0 || neighborIdx >= spans.length) return true;
-    const neighbor = spans[neighborIdx];
-    return direction === 'up'
-      ? moveRangeBefore(span.from, span.to, neighbor.from)
-      : moveRangeAfter(span.from, span.to, neighbor.to);
-  };
-
-  const moveRangeBefore = (srcFrom, srcTo, destFrom) => {
-    if (destFrom >= srcFrom) return false;
-    const doc = view.state.doc;
-    const srcText = doc.sliceString(srcFrom, srcTo);
-    const beforeDest = doc.sliceString(0, destFrom);
-    const middle = doc.sliceString(destFrom, srcFrom);
-    const tail = doc.sliceString(srcTo, doc.length);
-    const cleanedMiddle = middle.replace(/\n+$/, '');
-    const cleanedTail = tail.replace(/^\n+/, '');
-    const joined = [
-      beforeDest,
-      srcText,
-      cleanedMiddle ? `\n\n${cleanedMiddle}` : '',
-      cleanedTail ? `\n\n${cleanedTail}` : '',
-    ].join('');
-    view.dispatch({
-      changes: { from: 0, to: doc.length, insert: joined },
-      selection: { anchor: destFrom },
-      scrollIntoView: true,
-    });
-    return true;
-  };
-
-  const moveRangeAfter = (srcFrom, srcTo, destTo) => {
-    if (destTo <= srcTo) return false;
-    const doc = view.state.doc;
-    const srcText = doc.sliceString(srcFrom, srcTo);
-    const lead = doc.sliceString(0, srcFrom).replace(/\n+$/, '');
-    const middle = doc.sliceString(srcTo, destTo).replace(/^\n+/, '').replace(/\n+$/, '');
-    const tail = doc.sliceString(destTo, doc.length).replace(/^\n+/, '');
-    const parts = [lead, middle, srcText, tail].filter((p) => p !== '');
-    const joined = parts.join('\n\n') + (doc.sliceString(doc.length - 1) === '\n' ? '\n' : '');
-    const newPos = [lead, middle].filter((p) => p !== '').join('\n\n').length + (lead || middle ? 2 : 0);
-    view.dispatch({
-      changes: { from: 0, to: doc.length, insert: joined },
-      selection: { anchor: Math.min(newPos, joined.length) },
-      scrollIntoView: true,
-    });
-    return true;
-  };
-
-  const toggleInlineFormat = (command, url = null) => {
-    if (destroyed) return false;
-    const main = view.state.selection.main;
-    if (command === 'link') {
-      if (!url) return false;
-      if (main.empty) {
-        const insert = `[链接](${url})`;
-        view.focus();
-        view.dispatch({
-          changes: { from: main.from, to: main.to, insert },
-          selection: { anchor: main.from + 1, head: main.from + 3 },
-        });
-        return true;
-      }
-      const selected = view.state.doc.sliceString(main.from, main.to);
-      const insert = `[${selected}](${url})`;
-      view.focus();
-      view.dispatch({
-        changes: { from: main.from, to: main.to, insert },
-        selection: { anchor: main.from + 1, head: main.from + 1 + selected.length },
-      });
-      return true;
-    }
-
-    const wrappers = {
-      bold: '**',
-      italic: '*',
-      code: '`',
-      strike: '~~',
-    };
-    const mark = wrappers[command];
-    if (!mark) return false;
-    const selected = view.state.doc.sliceString(main.from, main.to);
-    view.focus();
-    if (main.empty) {
-      const insert = `${mark}${mark}`;
-      view.dispatch({
-        changes: { from: main.from, to: main.to, insert },
-        selection: { anchor: main.from + mark.length },
-      });
-      return true;
-    }
-    if (selected.startsWith(mark) && selected.endsWith(mark) && selected.length >= mark.length * 2) {
-      const inner = selected.slice(mark.length, selected.length - mark.length);
-      view.dispatch({
-        changes: { from: main.from, to: main.to, insert: inner },
-        selection: { anchor: main.from, head: main.from + inner.length },
-      });
-      return true;
-    }
-    const insert = `${mark}${selected}${mark}`;
-    view.dispatch({
-      changes: { from: main.from, to: main.to, insert },
-      selection: { anchor: main.from + mark.length, head: main.from + mark.length + selected.length },
-    });
-    return true;
-  };
-
-  const promptLink = () => {
-    const url = typeof window !== 'undefined' ? window.prompt('输入链接地址', 'https://') : null;
-    if (!url || !url.trim()) return true;
-    return toggleInlineFormat('link', url.trim());
-  };
-
-  const openFindReplace = (focusReplace = false) => {
-    openSearchPanel(view);
-    if (focusReplace) {
-      requestAnimationFrame(() => {
-        const replaceInput = view.dom.querySelector('.cm-panel.cm-search input[name="replace"]');
-        if (replaceInput) replaceInput.focus();
-      });
-    }
-    return true;
-  };
-
-  const widgetsField = createWidgetsField({
-    resolveImageUrl: typeof transport?.imageUrl === 'function'
-      ? (path, version) => transport.imageUrl(path, version)
-      : null,
+      notifyCursorAndSelection(outlineChanged);
+      slashMenu.handleUpdate(editor);
+      tableToolbar.update();
+      searchCtrl.syncCount();
+      emitActiveSuggestionState();
+      scheduleWordCount(getSerializedContent());
+    },
+    onSelectionUpdate: () => {
+      notifyCursorAndSelection(false);
+      slashMenu.handleUpdate(editor);
+      tableToolbar.update();
+      emitActiveSuggestionState();
+    },
   });
+
+  // Click below paper content focuses end of document
+  const paperContainer = parent.closest?.('.doc') ?? parent;
+  const onPaperMouseDown = (event) => {
+    if (sourceMode || destroyed) return;
+    if (event.target !== paperContainer && event.target !== parent && event.target !== host && event.target !== wysiwygMount) {
+      return;
+    }
+    const pmDom = editor.view.dom;
+    const pmRect = pmDom.getBoundingClientRect();
+    if (event.clientY > pmRect.bottom) {
+      event.preventDefault();
+      const lastChild = editor.state.doc.lastChild;
+      if (lastChild && lastChild.type.name !== 'paragraph') {
+        const endPos = editor.state.doc.content.size;
+        editor.chain().insertContentAt(endPos, { type: 'paragraph' }).setTextSelection(endPos + 1).focus().run();
+      } else {
+        editor.commands.focus('end');
+      }
+    }
+  };
+  paperContainer?.addEventListener?.('mousedown', onPaperMouseDown);
+
+  // Initial emits
+  const initialOutline = outlineOfPm(editor.state.doc);
+  prevOutlineSignature = initialOutline.map((h) => `${h.level}:${h.text}`).join('|');
+  notifyCursorAndSelection(true);
+  onWordCount?.(wordCountOf(lastSyncedText));
 
   const acceptSuggestionLocal = (id) => {
-    if (destroyed || readOnlySuperseded) return false;
-    return dispatchAcceptSuggestion(view, id);
+    if (destroyed || readOnlySuperseded || sourceMode) return false;
+    const ok = dispatchAcceptPmSuggestion(editor.view, id);
+    if (ok) emitActiveSuggestionState();
+    return ok;
   };
 
   const acceptAllSuggestionsLocal = (ids = null) => {
-    if (destroyed || readOnlySuperseded) return [];
-    return dispatchAcceptAllSuggestions(view, ids);
+    if (destroyed || readOnlySuperseded || sourceMode) return [];
+    const accepted = dispatchAcceptAllPmSuggestions(editor.view, ids);
+    if (accepted.length) emitActiveSuggestionState();
+    return accepted;
   };
 
   const rejectSuggestionLocal = (id) => {
-    if (destroyed || readOnlySuperseded) return false;
-    const s = view.state.field(suggestionsField).find((item) => item.id === id && item.status === 'pending');
-    if (!s) return false;
-    view.dispatch({
-      effects: setSuggestionStatusEffect.of({ id, status: 'rejected', prevStatus: 'pending' }),
-      annotations: [Transaction.addToHistory.of(false)],
-    });
+    if (destroyed || readOnlySuperseded || sourceMode) return false;
+    const tr = editor.state.tr
+      .setMeta(suggestionsPluginKey, { statusPatch: { id, status: 'rejected' } })
+      .setMeta('addToHistory', false);
+    editor.view.dispatch(tr);
+    emitActiveSuggestionState();
     return true;
   };
 
-  const nearestPendingReplaceId = () => {
-    const head = view.state.selection.main.head;
-    const hit = view.state.field(suggestionsField).find(
-      (s) => s.kind === 'replace' && s.status === 'pending' && Number.isInteger(s.from) && head >= s.from - 1 && head <= s.to + 1,
-    );
-    return hit?.id ?? null;
-  };
-
-  const suggestionExtensions = createSuggestionsExtension({
-    onAcceptSuggestion: (id) => {
-      if (typeof onAcceptSuggestion === 'function') {
-        onAcceptSuggestion(id);
-      } else {
-        acceptSuggestionLocal(id);
-      }
-    },
-    onRejectSuggestion: (id) => {
-      if (typeof onRejectSuggestion === 'function') {
-        onRejectSuggestion(id);
-      } else {
-        rejectSuggestionLocal(id);
-      }
-    },
-    onToggleFlag: (id) => {
-      onToggleFlagSuggestion?.(id);
-    },
-    onHoverSuggestion: (suggestion, anchorEl) => {
-      onHoverSuggestion?.(suggestion, anchorEl, formatSuggestionRationale(suggestion));
-    },
-    onLeaveSuggestion: (suggestion) => {
-      onLeaveSuggestion?.(suggestion);
-    },
-  });
-
-  const slashMenu = createSlashMenuController({
-    getView: () => view,
-    isInsideCodeBlock,
-  });
-
-  const state = EditorState.create({
-    doc: lastSyncedText,
-    extensions: [
-      SEARCH_PHRASES,
-      blockSpansField,
-      assetVersionsField,
-      suggestionsField,
-      notesTargetsField,
-      flashRangeField,
-      expandedQuoteGroupsField,
-      highlightMetaField,
-      widgetsField,
-      ...suggestionExtensions,
-      createNoteGutter((range) => {
-        const anchor = computeSelectionAnchor(view.state, range.from, range.to);
-        onBlockNote?.(anchor);
-      }),
-      markdown({ base: markdownLanguage, codeLanguages: CORE_LANGUAGES, extensions: GFM }),
-      syntaxHighlighting(bearHighlightStyle),
-      livePreviewPlugin,
-      codeBlockCopyPlugin,
-      history({ newGroupDelay: 300 }),
-      search({ top: true }),
-      Prec.high(keymap.of([
-        ...slashMenu.keymap,
-        { key: 'Mod-f', preventDefault: true, run: () => openFindReplace(false) },
-        { key: 'Mod-h', preventDefault: true, run: () => openFindReplace(true) },
-        {
-          key: 'Alt-Enter',
-          run: () => {
-            const id = nearestPendingReplaceId();
-            if (!id) return false;
-            if (typeof onAcceptSuggestion === 'function') onAcceptSuggestion(id);
-            else acceptSuggestionLocal(id);
-            return true;
-          },
-        },
-        {
-          key: 'Alt-Backspace',
-          run: () => {
-            const id = nearestPendingReplaceId();
-            if (!id) return false;
-            if (typeof onRejectSuggestion === 'function') onRejectSuggestion(id);
-            else rejectSuggestionLocal(id);
-            return true;
-          },
-        },
-        {
-          key: 'Mod-k',
-          preventDefault: true,
-          run: () => {
-            if (typeof onCmdkShortcut === 'function') {
-              const main = view.state.selection.main;
-              const range = main.empty
-                ? (() => {
-                  const line = view.state.doc.lineAt(main.head);
-                  return { from: line.from, to: line.to };
-                })()
-                : { from: main.from, to: main.to };
-              onCmdkShortcut(computeSelectionAnchor(view.state, range.from, range.to));
-              return true;
-            }
-            return promptLink();
-          },
-        },
-        { key: 'Mod-Shift-k', preventDefault: true, run: () => promptLink() },
-        { key: 'Alt-ArrowUp', run: () => handleAltMove('up') },
-        { key: 'Alt-ArrowDown', run: () => handleAltMove('down') },
-        { key: 'Shift-Enter', run: insertNewline },
-        { key: 'Enter', run: (targetView) => handleEnter(targetView) },
-        { key: 'Tab', run: (targetView) => handleTab(targetView, 1) },
-        { key: 'Shift-Tab', run: (targetView) => handleTab(targetView, -1) },
-        { key: 'Mod-b', run: () => toggleInlineFormat('bold') },
-        { key: 'Mod-i', run: () => toggleInlineFormat('italic') },
-        { key: 'Mod-e', run: () => toggleInlineFormat('code') },
-        { key: 'Mod-Shift-x', run: () => toggleInlineFormat('strike') },
-      ])),
-      keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab]),
-      EditorView.lineWrapping,
-      updateListener,
-      domHandlers,
-    ],
-  });
-
-  const view = new EditorView({ state, parent: host });
-
-  // Emit initial outline & word count
-  notifyCursorAndSelection(view.state, true);
-  onWordCount?.(wordCountOf(lastSyncedText));
-
-  const revealRange = (from, to = from, { focus = true, flash = true } = {}) => {
+  const revealPmRange = (pmFrom, pmTo = pmFrom, { focus = true, flash = true } = {}) => {
     if (destroyed) return false;
-    const pos = Math.max(0, Math.min(Number(from) || 0, view.state.doc.length));
-    const endPos = Math.max(pos, Math.min(Number(to) || pos, view.state.doc.length));
-    const { spans } = view.state.field(blockSpansField);
-    const quoteGroup = groupConsecutiveQuoteSpans(view.state.doc, spans).find((g) => pos >= g.from && pos <= g.to);
-    if (quoteGroup) {
-      view.dispatch({
-        effects: toggleQuoteGroupEffect.of({ groupKey: quoteGroup.key, expand: true }),
-      });
-    }
+    if (sourceMode) toggleSourceMode(false);
+    const maxPos = editor.state.doc.content.size;
+    const from = Math.max(0, Math.min(Number(pmFrom) || 0, maxPos));
+    const to = Math.max(from, Math.min(Number(pmTo) || from, maxPos));
     if (focus) {
-      view.focus();
-      view.dispatch({ selection: { anchor: pos } });
+      editor.chain().focus().setTextSelection(from).run();
     }
     try {
-      const lb = view.lineBlockAt(pos);
-      const editorTop = view.dom.getBoundingClientRect().top + window.scrollY;
+      const coords = editor.view.coordsAtPos(from);
       const bar = document.querySelector('.topbar');
       const offset = (bar?.getBoundingClientRect().height ?? 48) + 28;
-      window.scrollTo({ top: Math.max(0, editorTop + lb.top - offset), behavior: 'smooth' });
-    } catch {
-      view.dispatch({ effects: EditorView.scrollIntoView(pos, { y: 'center' }) });
-    }
+      window.scrollTo({ top: Math.max(0, window.scrollY + coords.top - offset), behavior: 'smooth' });
+    } catch { /* ignore */ }
     if (flash) {
       clearTimeout(flashTimer);
-      view.dispatch({
-        annotations: [
-          flashRangeAnnotation.of({ from: pos, to: endPos }),
-          Transaction.addToHistory.of(false),
-        ],
-      });
+      editor.view.dispatch(
+        editor.state.tr
+          .setMeta(suggestionsPluginKey, { flashRange: { pmFrom: from, pmTo: to > from ? to : Math.min(maxPos, from + 1) } })
+          .setMeta('addToHistory', false),
+      );
       flashTimer = setTimeout(() => {
-        if (!destroyed) {
-          view.dispatch({
-            annotations: [
-              flashRangeAnnotation.of(null),
-              Transaction.addToHistory.of(false),
-            ],
-          });
+        if (!destroyed && !editor.isDestroyed) {
+          editor.view.dispatch(
+            editor.state.tr
+              .setMeta(suggestionsPluginKey, { flashRange: null })
+              .setMeta('addToHistory', false),
+          );
         }
       }, 1200);
     }
@@ -964,75 +811,159 @@ export function createEditor({
   };
 
   return {
-    view,
-    getContent: () => view.state.doc.toString(),
+    get view() { return editor.view; },
+    get pmEditor() { return editor; },
+    getContent: getSerializedContent,
     getDocSha256: () => lastSyncedSha256,
-    getSpans: () => view.state.field(blockSpansField).spans,
-    getOutline: () => outlineOf(view.state.doc, view.state.field(blockSpansField).spans),
+    getSpans: () => extractTopBlocks(editor.state.doc),
+    getOutline: () => outlineOfPm(editor.state.doc),
     getChangeCounter: () => localChangeCounter,
-    isComposing: () => view.composing,
+    isComposing: () => Boolean(!sourceMode && editor.view.composing),
     isDirty,
-    getWordCount: () => wordCountOf(view.state.doc.toString()),
-    lineTopAt: (pos) => {
-      const safePos = Math.max(0, Math.min(Number(pos) || 0, view.state.doc.length));
-      return view.lineBlockAt(safePos).top;
+    getWordCount: () => wordCountOf(getSerializedContent()),
+    isSourceMode: () => sourceMode,
+    toggleSourceMode,
+    lineTopAt: (pmPos) => {
+      try {
+        const safePos = Math.max(0, Math.min(Number(pmPos) || 0, editor.state.doc.content.size));
+        const coords = editor.view.coordsAtPos(safePos);
+        const editorTop = editor.view.dom.getBoundingClientRect().top;
+        return coords.top - editorTop;
+      } catch {
+        return 0;
+      }
     },
     getSelectionAnchor: () => {
-      const main = view.state.selection.main;
-      return computeSelectionAnchor(view.state, main.from, main.to);
+      if (sourceMode) return null;
+      const { from, to } = editor.state.selection;
+      return capturePmAnchor(editor.state, from, to, getSerializedContent());
     },
     flushSync: () => enqueueSync(),
     applyRemoteContent,
     setReadOnlySuperseded: (val) => {
       readOnlySuperseded = Boolean(val);
+      sourceTextarea.readOnly = readOnlySuperseded;
+      const nextEditable = !readOnlySuperseded;
+      if (editor.isEditable !== nextEditable) {
+        editor.setEditable(nextEditable, false);
+      }
     },
-    setNotesTargets: (ranges) => {
+    setNotesTargets: (notesOrRanges) => {
       if (destroyed) return;
-      view.dispatch({
-        annotations: [
-          notesTargetsAnnotation.of(Array.isArray(ranges) ? ranges : []),
-          Transaction.addToHistory.of(false),
-        ],
-      });
+      const rawNotes = Array.isArray(notesOrRanges) ? notesOrRanges : [];
+      editor.view.dispatch(
+        editor.state.tr
+          .setMeta(suggestionsPluginKey, { rawNotes })
+          .setMeta('addToHistory', false),
+      );
     },
     setSuggestions: (suggestions) => {
       if (destroyed) return;
-      view.dispatch({
-        annotations: [
-          suggestionsMetaAnnotation.of(Array.isArray(suggestions) ? suggestions : []),
-          Transaction.addToHistory.of(false),
-        ],
-      });
+      const list = Array.isArray(suggestions) ? suggestions : [];
+      editor.view.dispatch(
+        editor.state.tr
+          .setMeta(suggestionsPluginKey, { suggestions: list })
+          .setMeta('addToHistory', false),
+      );
+      emitActiveSuggestionState();
+    },
+    refreshDecorations: () => {
+      if (!destroyed && !editor.isDestroyed) {
+        editor.view.dispatch(editor.state.tr.setMeta('addToHistory', false));
+      }
     },
     acceptSuggestion: acceptSuggestionLocal,
     acceptAllSuggestions: acceptAllSuggestionsLocal,
     rejectSuggestion: rejectSuggestionLocal,
+    stepSuggestion: (delta) => {
+      if (destroyed || sourceMode) return null;
+      const hit = dispatchStepPmSuggestion(editor.view, delta);
+      emitActiveSuggestionState();
+      return hit;
+    },
+    getActiveSuggestionState: () => {
+      const { list, activeIndex } = getPendingReplaceList(editor.state);
+      return { total: list.length, activeIndex, activeId: list[activeIndex]?.id ?? null };
+    },
     setFlashRange: (range) => {
       if (destroyed) return;
-      view.dispatch({
-        annotations: [
-          flashRangeAnnotation.of(range && Number.isInteger(range.from) ? range : null),
-          Transaction.addToHistory.of(false),
-        ],
-      });
+      const pmRange = range && Number.isInteger(range.pmFrom)
+        ? { pmFrom: range.pmFrom, pmTo: range.pmTo }
+        : null;
+      editor.view.dispatch(
+        editor.state.tr
+          .setMeta(suggestionsPluginKey, { flashRange: pmRange })
+          .setMeta('addToHistory', false),
+      );
     },
-    toggleInlineFormat,
-    promptLink,
-    openFindReplace,
-    revealRange,
-    moveHeadingSubtree: (srcFrom, srcTo, destPos) => {
-      if (destPos < srcFrom) return moveRangeBefore(srcFrom, srcTo, destPos);
-      if (destPos > srcTo) return moveRangeAfter(srcFrom, srcTo, destPos);
+    toggleInlineFormat: (command) => {
+      if (destroyed || sourceMode) return false;
+      if (command === 'link') return linkPopover.open();
+      if (command === 'bold') return editor.chain().focus().toggleBold().run();
+      if (command === 'italic') return editor.chain().focus().toggleItalic().run();
+      if (command === 'code') return editor.chain().focus().toggleCode().run();
+      if (command === 'strike') return editor.chain().focus().toggleStrike().run();
       return false;
     },
+    isFormatActive: (command) => !sourceMode && editor.isActive(command),
+    openLinkPopover: () => !sourceMode && linkPopover.open(),
+    openFindReplace: (showReplace = false) => {
+      if (sourceMode) toggleSourceMode(false);
+      searchCtrl.open(showReplace);
+      return true;
+    },
+    revealRange: (from, to = from, opts = {}) => revealPmRange(from, to, opts),
+    revealPmRange,
+    revealSuggestionAnchor: (suggestion) => {
+      if (destroyed || editor.isDestroyed || !suggestion) return false;
+      if (sourceMode) toggleSourceMode(false);
+      const st = suggestionsPluginKey.getState(editor.state);
+      const matched = st?.suggestions?.find((s) => s.id === suggestion?.id && s.pmResolved);
+      const hit = matched?.pmResolved ?? resolveAnchorInPm(editor.state.doc, suggestion);
+      if (hit && Number.isInteger(hit.pmFrom)) {
+        return revealPmRange(hit.pmFrom, hit.pmTo ?? hit.pmFrom, { focus: false, flash: true });
+      }
+      return false;
+    },
+    revealNoteAnchor: (note) => {
+      if (destroyed || editor.isDestroyed || !note) return false;
+      if (sourceMode) toggleSourceMode(false);
+      const st = suggestionsPluginKey.getState(editor.state);
+      const nt = st?.notesTargets?.find((n) => n.id === note?.id);
+      if (nt) return revealPmRange(nt.pmFrom, nt.pmTo, { focus: true, flash: true });
+      const hit = resolveAnchorInPm(editor.state.doc, note);
+      if (hit) return revealPmRange(hit.pmFrom, hit.pmTo, { focus: true, flash: true });
+      return false;
+    },
+    computeHeadingSubtreeIndices: (blockIdx) => computeHeadingSubtreeIndices(editor.state.doc, blockIdx),
+    moveHeadingSubtree: (srcIdx, endIdx, destBlockIdx) => {
+      if (destroyed || sourceMode) return false;
+      const docJSON = editor.getJSON();
+      const children = [...(docJSON.content ?? [])];
+      if (srcIdx < 0 || endIdx >= children.length || srcIdx > endIdx) return false;
+      const slice = children.splice(srcIdx, endIdx - srcIdx + 1);
+      const adjustedDest = destBlockIdx > srcIdx ? Math.max(0, destBlockIdx - slice.length) : destBlockIdx;
+      children.splice(Math.max(0, Math.min(children.length, adjustedDest)), 0, ...slice);
+      const nextPmDoc = editor.schema.nodeFromJSON({ type: 'doc', content: children });
+      const tr = editor.state.tr.replaceWith(0, editor.state.doc.content.size, nextPmDoc.content);
+      editor.view.dispatch(tr);
+      return true;
+    },
+    copyRichHtml: () => copyRichHtml(editor, snapshotStore),
+    exportStandaloneHtml: () => exportStandaloneHtml(getDocumentTitle?.() || 'Document', editor),
+    printPdf,
     destroy: () => {
       if (destroyed) return;
       destroyed = true;
       clearTimeout(saveTimer);
       clearTimeout(wcTimer);
       clearTimeout(flashTimer);
+      paperContainer?.removeEventListener?.('mousedown', onPaperMouseDown);
       slashMenu.destroy();
-      view.destroy();
+      linkPopover.destroy();
+      tableToolbar.destroy();
+      searchCtrl.destroy();
+      editor.destroy();
       host.remove();
     },
   };
