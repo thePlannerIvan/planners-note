@@ -1,13 +1,13 @@
 ---
-name: planners-md
+name: planners-note
 description: 用纯净无锚点 Markdown 编辑器打开任意文档进行人机协同改稿与实时审阅（支持 Cmd+K 即时指令、行内红绿修订建议与淡黄存疑标记）。当需要以实时预览编辑 Markdown、挂入 DSH 审阅侧栏、派发或处理文本修订任务时使用。
 ---
 
-# Planners-md
+# Planners-note
 
 > 来源：阿祖不看 TVC · [demyth.info](https://demyth.info) · `Lawyif@163.com`。保留 Skill 的来源识别；最终客户交付物的署名按项目约定处理。
 
-独立、协议无关的通用 Markdown 人机协作编辑器。术语与核心裁决见 [GLOSSARY.md](GLOSSARY.md)，运行时契约见 [contracts/planners-md.md](contracts/planners-md.md)。
+独立、协议无关的通用 Markdown 人机协作编辑器。术语与核心裁决见 [GLOSSARY.md](GLOSSARY.md)，运行时契约见 [contracts/planners-note.md](contracts/planners-note.md)。
 
 ## 目标与判据（OKR）
 
@@ -19,23 +19,23 @@ description: 用纯净无锚点 Markdown 编辑器打开任意文档进行人机
 
 ## 工具（Tools）
 
-`<P>` 为本 Skill 根目录，`scripts/planners-md.mjs` 为单一深模块 CLI 入口，具体命令行参数以 `--help` 为准。
+`<P>` 为本 Skill 根目录，`scripts/planners-note.mjs` 为单一深模块 CLI 入口，具体命令行参数以 `--help` 为准。
 
 | 工具 | 用途与输入 | 调用时机（Seam） | 结果消费 |
 |---|---|---|---|
-| `node "<P>/scripts/planners-md.mjs" open <doc.md>` | 启动本地 HTTP + SSE 编辑器服务并绑定可选会话租约 | 无 DSH 侧栏时在本地浏览器打开任意 `.md` | 从 stdout JSON 读取 `url` / `port` / `session_id`，标签页关闭后自动退出 |
-| `node "<P>/scripts/planners-md.mjs" surface <doc.md>` | 生成 DSH 侧栏审阅面契约与自包含入口 | 在 DSH 宿主环境挂入侧栏时 | 将生成的 `review-surface.json` 路径交给 `review_open` |
-| `node "<P>/scripts/planners-md.mjs" wait <doc.md>` | 事件驱动后台监听任务到达或会话接管 | 本地模式等待用户派发 `Cmd+K` / 批注 / 存疑查证时 | 收到 `event: task` 后处理任务；收到 `event: superseded` 时体面退让 |
-| `node "<P>/scripts/planners-md.mjs" tasks <doc.md\|surface>` | 列出、领取或完结旁路队列任务 | 收到唤醒或重入检查待办任务时 | 读取 `kind`（`cmdk` / `notes` / `flag_verify`）与上下文锚点，完成后标为 `completed` |
-| `node "<P>/scripts/planners-md.mjs" suggest <doc.md>` | 向旁路队列推送 `replace` 或 `flag` 建议 | 生成改写、修订或存疑结果后 | 确认返回的 `added` 与重定位状态，由页面实时推送给创作者点选 |
-| `node "<P>/scripts/planners-md.mjs" validate-assets <doc.md>` | 校验 `doc-assets/1` 图资产清单与正文、磁盘一致 | 下游交接或需核验图资产指纹时 | 消费 JSON `valid` / `errors`（退出码 `0` 表示三边一致） |
-| `node "<P>/scripts/planners-md.mjs" command` | 执行命令后端请求或常驻 stdio worker | DSH 侧栏宿主的 `review_command` 通道调用 | 仅作为侧栏通信接口使用，模型侧优先调用 `tasks` 与 `suggest` |
+| `node "<P>/scripts/planners-note.mjs" open <doc.md>` | 启动本地 HTTP + SSE 编辑器服务并绑定可选会话租约 | 无 DSH 侧栏时在本地浏览器打开任意 `.md` | 从 stdout JSON 读取 `url` / `port` / `session_id`，标签页关闭后自动退出 |
+| `node "<P>/scripts/planners-note.mjs" surface <doc.md>` | 生成 DSH 侧栏审阅面契约与自包含入口 | 在 DSH 宿主环境挂入侧栏时 | 将生成的 `review-surface.json` 路径交给 `review_open` |
+| `node "<P>/scripts/planners-note.mjs" wait <doc.md>` | 事件驱动后台监听任务到达或会话接管 | 本地模式等待用户派发 `Cmd+K` / 批注 / 存疑查证时 | 收到 `event: task` 后处理任务；收到 `event: superseded` 时体面退让 |
+| `node "<P>/scripts/planners-note.mjs" tasks <doc.md\|surface>` | 列出、领取或完结旁路队列任务 | 收到唤醒或重入检查待办任务时 | 读取 `kind`（`cmdk` / `notes` / `flag_verify`）与上下文锚点，完成后标为 `completed` |
+| `node "<P>/scripts/planners-note.mjs" suggest <doc.md>` | 向旁路队列推送 `replace` 或 `flag` 建议 | 生成改写、修订或存疑结果后 | 确认返回的 `added` 与重定位状态，由页面实时推送给创作者点选 |
+| `node "<P>/scripts/planners-note.mjs" validate-assets <doc.md>` | 校验 `doc-assets/1` 图资产清单与正文、磁盘一致 | 下游交接或需核验图资产指纹时 | 消费 JSON `valid` / `errors`（退出码 `0` 表示三边一致） |
+| `node "<P>/scripts/planners-note.mjs" command` | 执行命令后端请求或常驻 stdio worker | DSH 侧栏宿主的 `review_command` 通道调用 | 仅作为侧栏通信接口使用，模型侧优先调用 `tasks` 与 `suggest` |
 
 ## 执行路线（Playbook）
 
 ### 中途重入（Mid-stream resumption）
 
-切入已有文档前先查看 `<doc-dir>/.planners-md/` 与当前宿主环境，直接从对应阶段续接：
+切入已有文档前先查看 `<doc-dir>/.planners-note/` 与当前宿主环境，直接从对应阶段续接：
 - 已有 `pending` 或 `claimed` 任务（`tasks` 非空）→ 直接进入步骤 2 领取并处理；
 - 已有 `review-surface.json` 且仅需在 DSH 打开 → 复用或刷新 `surface` 后继续；
 - 仅给出纯净 `.md` 路径 → 从步骤 1 起步。

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Single Deep-Module CLI for `Planners-md` (`planners-md/1`):
+ * Single Deep-Module CLI for `Planners-note` (`planners-note/1`):
  *   open | surface | wait | suggest | tasks | command | --help
  */
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
@@ -36,8 +36,8 @@ import {
 import { startServer } from './lib/server.mjs';
 import { waitForTask } from './lib/wait.mjs';
 
-export const COMMAND_BACKEND = 'planners-md/1';
-export const SURFACE_BINDING_CONTRACT = 'planners-md-surface/1';
+export const COMMAND_BACKEND = 'planners-note/1';
+export const SURFACE_BINDING_CONTRACT = 'planners-note-surface/1';
 export const MODEL_ONLY_ROUTES = new Set(['claim', 'complete', 'suggest']);
 
 const HERE = fileURLToPath(new URL('..', import.meta.url));
@@ -51,21 +51,21 @@ const fail = (code, message, details = null) => {
   throw err;
 };
 
-export const USAGE = `Planners-md CLI (planners-md/1)
+export const USAGE = `Planners-note CLI (planners-note/1)
 
 Usage:
-  planners-md open <doc.md> [--port 0] [--host 127.0.0.1] [--session <id>] [--bind-token <tok>] [--runtime <local|antigravity>] [--open]
-  planners-md surface <doc.md> [--json]
-  planners-md wait <doc.md> [--session <id>] [--token <tok>] [--timeout <ms>] [--ttl <ms>] [--fallback <ms>] [--runtime <name>]
-  planners-md suggest <doc.md> [--json-stdin | --file <json>]
-  planners-md tasks <doc.md|review-surface.json> [--status <pending|claimed|completed>] [--take] [--claim <id>] [--complete <id>] [--summary <text>]
-  planners-md validate-assets <doc.md> [--manifest <path>] [--text]
-  planners-md command (--command-json | --worker-stdio) [--browser] [--root <dir>]
-  planners-md --help
+  planners-note open <doc.md> [--port 0] [--host 127.0.0.1] [--session <id>] [--bind-token <tok>] [--runtime <local|antigravity>] [--open]
+  planners-note surface <doc.md> [--json]
+  planners-note wait <doc.md> [--session <id>] [--token <tok>] [--timeout <ms>] [--ttl <ms>] [--fallback <ms>] [--runtime <name>]
+  planners-note suggest <doc.md> [--json-stdin | --file <json>]
+  planners-note tasks <doc.md|review-surface.json> [--status <pending|claimed|completed>] [--take] [--claim <id>] [--complete <id>] [--summary <text>]
+  planners-note validate-assets <doc.md> [--manifest <path>] [--text]
+  planners-note command (--command-json | --worker-stdio) [--browser] [--root <dir>]
+  planners-note --help
 
 Subcommands:
   open             Start local HTTP + SSE server for a pure Markdown document
-  surface          Generate .planners-md/<bucket>/review-surface.json, binding.json, and hash-skipped index.html
+  surface          Generate .planners-note/<bucket>/review-surface.json, binding.json, and hash-skipped index.html
   wait             Event-driven waiter (fs.watch + 5s fallback) returning task or superseded event
   suggest          Push replace/flag suggestions into sidecar review queue (never mutates .md directly)
   tasks            List, take, claim, or complete unified tasks from tasks.json
@@ -74,20 +74,20 @@ Subcommands:
 `;
 
 export const SUBCOMMAND_USAGE = {
-  open: `Usage: planners-md open <doc.md> [--port 0] [--host 127.0.0.1] [--session <id>] [--bind-token <tok>] [--runtime <local|antigravity>] [--open]
+  open: `Usage: planners-note open <doc.md> [--port 0] [--host 127.0.0.1] [--session <id>] [--bind-token <tok>] [--runtime <local|antigravity>] [--open]
 
 Start local HTTP + SSE server for a pure Markdown file and print connection JSON ({ ok, url, base_url, port, path, session_id }).
 Page close drains after a short grace window unless active SSE clients remain connected.
 `,
-  surface: `Usage: planners-md surface <doc.md> [--json]
+  surface: `Usage: planners-note surface <doc.md> [--json]
 
-Create .planners-md/<bucket>/{review-surface.json, binding.json, index.html} for DSH sidebar hosting (review-surface/2.0.0).
+Create .planners-note/<bucket>/{review-surface.json, binding.json, index.html} for DSH sidebar hosting (review-surface/2.0.0).
 `,
-  wait: `Usage: planners-md wait <doc.md> [--session <id>] [--token <tok>] [--timeout <ms>] [--ttl <ms>] [--fallback <ms>] [--runtime <name>]
+  wait: `Usage: planners-note wait <doc.md> [--session <id>] [--token <tok>] [--timeout <ms>] [--ttl <ms>] [--fallback <ms>] [--runtime <name>]
 
 Block via fs.watch (+5s fallback) until a pending task arrives (event: "task") or another session takes over (event: "superseded").
 `,
-  suggest: `Usage: planners-md suggest <doc.md> [--json-stdin | --file <json>]
+  suggest: `Usage: planners-note suggest <doc.md> [--json-stdin | --file <json>]
 
 Push inline replace or flag suggestions into sidecar suggestions.json without modifying <doc.md> on disk.
 
@@ -113,15 +113,15 @@ Expected JSON shape (array of suggestions or { "suggestions": [...] }):
     ]
   }
 `,
-  tasks: `Usage: planners-md tasks <doc.md|review-surface.json> [--status <pending|claimed|completed>] [--take] [--claim <id>] [--complete <id>] [--summary <text>]
+  tasks: `Usage: planners-note tasks <doc.md|review-surface.json> [--status <pending|claimed|completed>] [--take] [--claim <id>] [--complete <id>] [--summary <text>]
 
 Inspect, atomically claim (--take or --claim <id>), or finish (--complete <id>) tasks in sidecar tasks.json (cmdk / notes / flag_verify).
 `,
-  'validate-assets': `Usage: planners-md validate-assets <doc.md> [--manifest <path>] [--text]
+  'validate-assets': `Usage: planners-note validate-assets <doc.md> [--manifest <path>] [--text]
 
 Validate doc-assets/1 manifest (<doc>.assets.json by default) against Markdown image refs and files on disk (enforces anchors: []).
 `,
-  command: `Usage: planners-md command (--command-json | --worker-stdio) [--browser] [--root <dir>]
+  command: `Usage: planners-note command (--command-json | --worker-stdio) [--browser] [--root <dir>]
 
 Run review-backend/1 command transport using PLANNERS_SURFACE_FILE / PLANNERS_SURFACE_BASE (or verified msg.surface in worker mode).
 `,
@@ -182,18 +182,18 @@ export async function buildSurface({ docPath } = {}) {
     doc: `../../${basename(file)}`,
   }, null, 2)}\n`, 0o600);
 
-  const surfaceId = `planners-md/${bucket}`;
+  const surfaceId = `planners-note/${bucket}`;
   const surface = {
     contract_version: 'review-surface/2.0.0',
     id: surfaceId,
-    title: `${titleBase} · Planners-md`,
+    title: `${titleBase} · Planners-note`,
     description: `Markdown 协作：${basename(file)}`,
     project_root: '../..',
     dir: '../..',
-    entry: `.planners-md/${bucket}/index.html`,
+    entry: `.planners-note/${bucket}/index.html`,
     wake: {
       mode: 'steer',
-      text: 'Planners-md 派发了一条审阅任务（{unit}）：请读取任务并用 suggest 推送修订建议，勿直接覆写原文。',
+      text: 'Planners-note 派发了一条审阅任务（{unit}）：请读取任务并用 suggest 推送修订建议，勿直接覆写原文。',
     },
     command_backend: COMMAND_BACKEND,
     capabilities: ['command'],
@@ -224,7 +224,7 @@ export async function buildSurface({ docPath } = {}) {
 
 export function docBindingOf(surface) {
   const base = surface?.base ?? (surface?.file ? dirname(surface.file) : null);
-  if (!base) fail('doc_binding_missing', 'planners-md/1 requires surface base directory');
+  if (!base) fail('doc_binding_missing', 'planners-note/1 requires surface base directory');
   const bindingPath = join(base, 'binding.json');
   if (!existsSync(bindingPath) || !statSync(bindingPath).isFile()) {
     fail('doc_binding_missing', `Binding file not found: ${bindingPath}`);
@@ -520,7 +520,7 @@ export async function runCommand(surface, payload, { browser = true } = {}) {
   } catch (err) {
     return {
       ok: false,
-      code: err?.code ?? 'planners_md_command',
+      code: err?.code ?? 'planners_note_command',
       error: err?.message ?? String(err),
       ...(err?.details ? { details: err.details } : {}),
     };
@@ -560,7 +560,7 @@ function parseFlagList(args, valueFlags = []) {
 async function cmdOpen(args) {
   const { opts, positional } = parseFlagList(args, ['port', 'host', 'session', 'bind-token', 'token', 'runtime', 'grace']);
   const docArg = positional[0];
-  if (!docArg) fail('cli_args', 'Usage: planners-md open <doc.md> [--port 0] [--session <id>] [--open]');
+  if (!docArg) fail('cli_args', 'Usage: planners-note open <doc.md> [--port 0] [--session <id>] [--open]');
   const runtime = opts.runtime || 'local';
   const sessionId = opts.session || (runtime === 'antigravity' ? (process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null : null);
   const srv = await startServer({
@@ -592,7 +592,7 @@ async function cmdOpen(args) {
 async function cmdSurface(args) {
   const { opts, positional } = parseFlagList(args, []);
   const docArg = positional[0];
-  if (!docArg) fail('cli_args', 'Usage: planners-md surface <doc.md> [--json]');
+  if (!docArg) fail('cli_args', 'Usage: planners-note surface <doc.md> [--json]');
   const out = await buildSurface({ docPath: docArg });
   if (opts.json) {
     process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
@@ -604,7 +604,7 @@ async function cmdSurface(args) {
 async function cmdWait(args) {
   const { opts, positional } = parseFlagList(args, ['session', 'token', 'bind-token', 'timeout', 'ttl', 'fallback', 'runtime']);
   const docArg = positional[0];
-  if (!docArg) fail('cli_args', 'Usage: planners-md wait <doc.md> [--session <id>] [--timeout <ms>]');
+  if (!docArg) fail('cli_args', 'Usage: planners-note wait <doc.md> [--session <id>] [--timeout <ms>]');
   const out = await waitForTask({
     docPath: docArg,
     sessionId: opts.session || null,
@@ -620,7 +620,7 @@ async function cmdWait(args) {
 async function cmdSuggest(args) {
   const { opts, positional } = parseFlagList(args, ['file']);
   const docArg = positional[0];
-  if (!docArg) fail('cli_args', 'Usage: planners-md suggest <doc.md> [--json-stdin | --file <json>]');
+  if (!docArg) fail('cli_args', 'Usage: planners-note suggest <doc.md> [--json-stdin | --file <json>]');
   let rawJson;
   if (opts.file) {
     rawJson = readFileSync(resolve(opts.file), 'utf8');
@@ -640,7 +640,7 @@ async function cmdSuggest(args) {
 async function cmdTasks(args) {
   const { opts, positional } = parseFlagList(args, ['status', 'claim', 'complete', 'summary']);
   const target = positional[0];
-  if (!target) fail('cli_args', 'Usage: planners-md tasks <doc.md|review-surface.json> [--take|--claim <id>|--complete <id>]');
+  if (!target) fail('cli_args', 'Usage: planners-note tasks <doc.md|review-surface.json> [--take|--claim <id>|--complete <id>]');
   const docPath = resolveDocTarget(target);
   let out;
   if (opts.take) out = await takeNextTask(docPath);
@@ -654,7 +654,7 @@ async function cmdValidateAssets(args) {
   const { opts, positional } = parseFlagList(args, ['manifest']);
   const docArg = positional[0];
   if (!docArg || positional.length > 1) {
-    fail('cli_args', 'Usage: planners-md validate-assets <doc.md> [--manifest <path>] [--text]');
+    fail('cli_args', 'Usage: planners-note validate-assets <doc.md> [--manifest <path>] [--text]');
   }
   const docPath = resolve(docArg);
   if (!existsSync(docPath) || !statSync(docPath).isFile()) {
@@ -728,7 +728,7 @@ async function cmdCommand(args) {
       } catch (err) {
         receipt = {
           ok: false,
-          code: err?.code ?? 'planners_md_command',
+          code: err?.code ?? 'planners_note_command',
           error: err?.message ?? String(err),
           ...(err?.details ? { details: err.details } : {}),
         };
@@ -754,7 +754,7 @@ async function cmdCommand(args) {
     } catch (err) {
       receipt = {
         ok: false,
-        code: err?.code ?? 'planners_md_command',
+        code: err?.code ?? 'planners_note_command',
         error: err?.message ?? String(err),
         ...(err?.details ? { details: err.details } : {}),
       };

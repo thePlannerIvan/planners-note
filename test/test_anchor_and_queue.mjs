@@ -25,7 +25,7 @@ import {
 } from '../scripts/lib/review-queue.mjs';
 
 function makeTempDoc(content) {
-  const dir = mkdtempSync(join(tmpdir(), 'planners-md-queue-'));
+  const dir = mkdtempSync(join(tmpdir(), 'planners-note-queue-'));
   const docPath = join(dir, 'draft.md');
   writeFileSync(docPath, content, 'utf8');
   return { dir, docPath };

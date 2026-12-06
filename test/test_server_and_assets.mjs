@@ -14,7 +14,7 @@ const VALID_PNG = Buffer.from([
 ]);
 
 function makeTempDoc(content = '# Server Test\n\nAlpha paragraph.\n') {
-  const dir = mkdtempSync(join(tmpdir(), 'planners-md-srv-'));
+  const dir = mkdtempSync(join(tmpdir(), 'planners-note-srv-'));
   const docPath = join(dir, 'doc.md');
   writeFileSync(docPath, content, 'utf8');
   return { dir, docPath };

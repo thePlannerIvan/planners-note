@@ -10,14 +10,46 @@
 
   const LAYOUT_WIDE = 1316;
   const LAYOUT_MEDIUM = 952;
+  const LAYOUT_COMPACT = 640;
   const SCROLL_THRESHOLD = 8;
+
+  function preserveScrollAnchor(host, fn) {
+    const win = host?.defaultView;
+    const blocks = host?.querySelectorAll?.('#blocks .ProseMirror > *');
+    let anchor = null;
+    let beforeTop = 0;
+    if (win && blocks?.length) {
+      for (const el of blocks) {
+        const rect = el.getBoundingClientRect?.();
+        if (rect && rect.bottom > 56) {
+          anchor = el;
+          beforeTop = rect.top;
+          break;
+        }
+      }
+    }
+    const result = fn();
+    if (anchor && typeof win?.scrollBy === 'function') {
+      const adjust = () => {
+        if (!anchor.isConnected) return;
+        const afterTop = anchor.getBoundingClientRect?.().top;
+        if (Number.isFinite(afterTop)) {
+          const delta = afterTop - beforeTop;
+          if (Math.abs(delta) > 1) win.scrollBy(0, delta);
+        }
+      };
+      if (typeof win.requestAnimationFrame === 'function') win.requestAnimationFrame(adjust);
+      else adjust();
+    }
+    return result;
+  }
 
   const FONT_SIZE_MIN = 14;
   const FONT_SIZE_MAX = 22;
   const FONT_SIZE_DEFAULT = 16;
   const FONT_SIZE_STEP = 1;
-  const FONT_SIZE_KEY = 'planners-md-font-size';
-  const PREFS_KEY = 'planners-md-view-prefs';
+  const FONT_SIZE_KEY = 'planners-note-font-size';
+  const PREFS_KEY = 'planners-note-view-prefs';
 
   function clampFontSize(value) {
     const num = Number(value);
@@ -29,24 +61,22 @@
   function containerCSS() {
     const below = (v) => v - 0.02;
     return `@container workbench (min-width: ${LAYOUT_WIDE}px) {
-  .toc-panel { flex-basis: 232px; width: 232px; }
-  body.is-notes-collapsed .toc-panel { flex-basis: 268px; width: 268px; }
+  .toc-panel { flex-basis: 252px; width: 252px; }
   .doc { flex: 0 1 var(--paper-w, 760px); width: var(--paper-w, 760px); min-width: 0; }
-  .notes-panel { flex-basis: 296px; width: 296px; }
+  .notes-panel { flex-basis: 272px; width: 272px; }
 }
 @container workbench (max-width: ${below(LAYOUT_WIDE)}px) {
-  .toc-panel { flex-basis: 192px; width: 192px; padding: 20px 8px 32px 16px; }
-  body.is-notes-collapsed .toc-panel { flex-basis: 236px; width: 236px; }
+  .toc-panel { flex-basis: 212px; width: 212px; padding: 26px 10px 32px; }
   .doc { flex: 0 1 var(--paper-w, 760px); width: auto; min-width: 0; }
-  .notes-panel { flex-basis: 256px; width: 256px; }
+  .notes-panel { flex-basis: 248px; width: 248px; }
 }
 @container workbench (max-width: ${below(LAYOUT_MEDIUM)}px) {
   .notes-panel:not(.is-overlay) { display: none; }
   .doc { flex: 1 1 auto; width: auto; min-width: 0; }
 }
-@container workbench (max-width: 640px) {
-  .toc-panel { display: none; }
-  .doc { padding: 32px 20px 90px; }
+@container workbench (max-width: ${LAYOUT_COMPACT}px) {
+  .toc-panel:not(.is-overlay) { display: none; }
+  .doc { padding: 28px 20px 90px; }
 }
 `;
   }
@@ -164,10 +194,13 @@
 
     const toggle = (key) => {
       if (!(key in prefs)) return false;
-      prefs[key] = !prefs[key];
-      apply();
-      save();
-      return prefs[key];
+      const run = () => {
+        prefs[key] = !prefs[key];
+        apply();
+        save();
+        return prefs[key];
+      };
+      return key === 'wide' ? preserveScrollAnchor(host, run) : run();
     };
 
     const bind = () => {
@@ -193,14 +226,41 @@
     const root = body ?? host?.body ?? null;
     const state = {
       mode: 'wide',
+      width: LAYOUT_WIDE,
       tocCollapsed: false,
+      tocCompactOpen: false,
       notesIntent: null,
       notesAutoOpen: false,
       scrolled: false,
     };
 
+    const isTocOverlay = () => state.width > 0 && state.width < LAYOUT_COMPACT;
+    const tocOpen = () => (isTocOverlay() ? state.tocCompactOpen : !state.tocCollapsed);
     const notesOpen = () => state.notesIntent ?? (state.notesAutoOpen && state.mode !== 'narrow');
     let notesHome = null;
+    let tocHome = null;
+
+    function placeToc() {
+      const panel = host?.getElementById?.('tocPanel');
+      if (!panel || !root) return;
+      const overlay = isTocOverlay();
+      const inBody = panel.parentElement === root;
+      if (overlay) {
+        if (!inBody) {
+          tocHome = tocHome ?? { parent: panel.parentElement, next: panel.nextSibling ?? null };
+          if (panel.parentElement && typeof root.append === 'function') root.append(panel);
+        }
+        panel.classList?.add('is-overlay');
+        panel.setAttribute?.('role', 'dialog');
+      } else {
+        if (tocHome?.parent) {
+          tocHome.parent.insertBefore?.(panel, tocHome.next);
+          tocHome = null;
+        }
+        panel.classList?.remove('is-overlay');
+        panel.removeAttribute?.('role');
+      }
+    }
 
     function placeNotes() {
       const panel = host?.getElementById?.('notesPanel');
@@ -225,34 +285,49 @@
     }
 
     function apply() {
+      const tocOverlay = isTocOverlay();
       if (root) {
-        root.classList.toggle('is-toc-collapsed', state.tocCollapsed);
+        root.classList.toggle('is-toc-collapsed', !tocOverlay && state.tocCollapsed);
+        root.classList.toggle('is-toc-open', tocOverlay && state.tocCompactOpen);
         root.classList.toggle('is-notes-open', notesOpen());
         root.classList.toggle('is-notes-collapsed', !notesOpen());
         root.classList.toggle('is-scrolled', state.scrolled);
         if (root.dataset) root.dataset.layout = state.mode;
       }
+      placeToc();
       placeNotes();
       for (const btn of host?.querySelectorAll?.('[data-collapse]') ?? []) {
         const panel = btn.dataset.collapse;
-        const open = panel === 'toc' ? !state.tocCollapsed : notesOpen();
+        const open = panel === 'toc' ? tocOpen() : notesOpen();
         btn.setAttribute('aria-expanded', String(open));
         const label = panel === 'toc' ? (open ? '收起目录' : '展开目录') : (open ? '收起批注' : '展开批注');
         btn.setAttribute('aria-label', label);
-        btn.setAttribute('title', label);
+        if (btn.dataset?.wbTooltipActive === '1') {
+          btn.dataset.wbOrigTitle = label;
+        } else {
+          btn.setAttribute('title', label);
+        }
       }
       return state;
     }
 
     function measure(width) {
+      const numeric = Number(width);
+      state.width = Number.isFinite(numeric) && numeric > 0 ? numeric : LAYOUT_WIDE;
       state.mode = layoutMode(width);
       return apply();
     }
 
     function toggle(panel) {
-      if (panel === 'toc') state.tocCollapsed = !state.tocCollapsed;
-      else if (panel === 'notes') state.notesIntent = !notesOpen();
-      return apply();
+      return preserveScrollAnchor(host, () => {
+        if (panel === 'toc') {
+          if (isTocOverlay()) state.tocCompactOpen = !state.tocCompactOpen;
+          else state.tocCollapsed = !state.tocCollapsed;
+        } else if (panel === 'notes') {
+          state.notesIntent = !notesOpen();
+        }
+        return apply();
+      });
     }
 
     function setAutoNotes(open) {
@@ -301,7 +376,7 @@
       };
     }
 
-    return { state, apply, bind, measure, toggle, setAutoNotes, notesOpen };
+    return { state, apply, bind, measure, toggle, setAutoNotes, tocOpen, notesOpen, isTocOverlay };
   }
 
   return { clampFontSize, createFontSize, createViewPrefs, createLayout, layoutMode };

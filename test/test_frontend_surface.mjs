@@ -1,14 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-import { buildSurface } from '../scripts/planners-md.mjs';
+import { buildSurface } from '../scripts/planners-note.mjs';
 import { startServer } from '../scripts/lib/server.mjs';
 
+const HERE = dirname(fileURLToPath(import.meta.url));
+const ASSETS_DIR = resolve(HERE, '../assets');
+const CANONICAL_TOKENS_PATH = resolve(HERE, '../../../docs/workbench-design/workbench-tokens.css');
+
 test('HTTP server serves bundled ProseMirror + Mermaid static assets and blocks traversal', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'planners-md-fe-'));
+  const dir = mkdtempSync(join(tmpdir(), 'planners-note-fe-'));
   const docPath = join(dir, 'doc.md');
   writeFileSync(docPath, '# Hello\n\nBody.\n', 'utf8');
   const srv = await startServer({ docPath, port: 0, idleExitGraceMs: 0 });
@@ -24,6 +30,7 @@ test('HTTP server serves bundled ProseMirror + Mermaid static assets and blocks 
     assert.ok(html.includes('id="sourceModeToggle"'));
 
     for (const [assetPath, expectedMime] of [
+      ['/workbench-tokens.css', 'text/css'],
       ['/app.css', 'text/css'],
       ['/editor.css', 'text/css'],
       ['/editor.bundle.js', 'text/javascript'],
@@ -45,13 +52,15 @@ test('HTTP server serves bundled ProseMirror + Mermaid static assets and blocks 
 });
 
 test('buildSurface produces self-contained Bear UI HTML without legacy CM6, cmdkSlot, block-feedback, marked, or 3s polling', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'planners-md-surf-'));
+  const dir = mkdtempSync(join(tmpdir(), 'planners-note-surf-'));
   const docPath = join(dir, 'note.md');
   writeFileSync(docPath, '# Surface Test\n\nParagraph.\n', 'utf8');
   try {
     const out = await buildSurface({ docPath });
     const html = readFileSync(out.entry_path, 'utf8');
     assert.ok(html.includes('{{REVIEW_BRIDGE}}'));
+    assert.ok(html.includes('--wb-bottom'));
+    assert.ok(html.includes('--wb-brand-seal'));
     assert.ok(html.includes('DocMdEditor'));
     assert.ok(html.includes('PlannersMermaid'));
     assert.ok(html.includes('id="wordCount"'));
@@ -64,5 +73,68 @@ test('buildSurface produces self-contained Bear UI HTML without legacy CM6, cmdk
     assert.ok(!html.includes('setInterval(syncTasks'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function extractWbTokens(blockText) {
+  return [...blockText.matchAll(/(--wb-[a-z0-9-]+)\s*:/g)].map((m) => m[1]).sort();
+}
+
+function extractBraceSection(css, startPattern) {
+  const idx = css.search(startPattern);
+  assert.ok(idx !== -1, `Missing CSS section matching ${startPattern}`);
+  const open = css.indexOf('{', idx);
+  let depth = 0;
+  for (let i = open; i < css.length; i += 1) {
+    if (css[i] === '{') depth += 1;
+    else if (css[i] === '}') {
+      depth -= 1;
+      if (depth === 0) return css.slice(open + 1, i);
+    }
+  }
+  throw Error(`Unclosed CSS block for ${startPattern}`);
+}
+
+test('workbench design guardrails: canonical token hash, light/dark parity, no native modals/manual save, no colored border-left strips', () => {
+  const localTokensPath = join(ASSETS_DIR, 'workbench-tokens.css');
+  assert.ok(existsSync(localTokensPath), 'Missing assets/workbench-tokens.css');
+  const localTokens = readFileSync(localTokensPath, 'utf8');
+
+  // 1. Canonical token byte-hash parity (when inside monorepo)
+  if (existsSync(CANONICAL_TOKENS_PATH)) {
+    const canonicalHash = createHash('sha256').update(readFileSync(CANONICAL_TOKENS_PATH)).digest('hex');
+    const localHash = createHash('sha256').update(readFileSync(localTokensPath)).digest('hex');
+    assert.equal(localHash, canonicalHash, 'assets/workbench-tokens.css drifted from docs/workbench-design/workbench-tokens.css');
+  }
+
+  // 2. Light / dual-host dark token parity
+  const lightBlock = extractBraceSection(localTokens, /:root,\s*\nbody\s*\{/);
+  const dshDarkBlock = extractBraceSection(localTokens, /body\[data-ds-dark-theme\]\s*\{/);
+  const mediaDarkWrapper = extractBraceSection(localTokens, /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{/);
+  const mediaDarkBlock = extractBraceSection(mediaDarkWrapper, /body:not\(\[data-ds-light-theme\]\)\s*\{/);
+
+  const lightKeys = new Set(extractWbTokens(lightBlock));
+  const dshDarkKeys = extractWbTokens(dshDarkBlock);
+  const mediaDarkKeys = extractWbTokens(mediaDarkBlock);
+  assert.deepEqual(dshDarkKeys, mediaDarkKeys, 'DSH dark and system dark blocks must override identical --wb-* tokens');
+  for (const required of ['--wb-canvas', '--wb-rail', '--wb-bottom', '--wb-paper', '--wb-trough', '--wb-ink', '--wb-prose-ink', '--wb-accent', '--wb-focus-ring']) {
+    assert.ok(lightKeys.has(required), `Light tokens missing ${required}`);
+    assert.ok(dshDarkKeys.includes(required), `Dark tokens missing ${required}`);
+  }
+
+  // 3. No native window.confirm/prompt/alert or manual save button regressions
+  const html = readFileSync(join(ASSETS_DIR, 'index.html'), 'utf8');
+  assert.equal(/保存主稿|保存文档/.test(html), false, 'index.html must never reintroduce manual save buttons');
+  for (const jsName of ['app.js', 'app-layout.js', 'app-toc.js', 'app-images.js', 'app-transport.js']) {
+    const js = readFileSync(join(ASSETS_DIR, jsName), 'utf8');
+    assert.equal(/\bwindow\.(?:prompt|confirm|alert)\s*\(/.test(js), false, `${jsName} must not call window.prompt/confirm/alert`);
+    assert.equal(/保存主稿|保存文档/.test(js), false, `${jsName} must not reintroduce manual save labels`);
+  }
+
+  // 4. No decorative colored border-left strips in authored CSS
+  for (const cssName of ['app.css', 'editor.css']) {
+    const css = readFileSync(join(ASSETS_DIR, cssName), 'utf8');
+    const decorativeStrip = /border-left\s*:\s*[2-9]\d*(?:\.\d+)?px\s+solid\s+(?!var\(--line)/i;
+    assert.equal(decorativeStrip.test(css), false, `${cssName} must not contain decorative colored border-left strips`);
   }
 });

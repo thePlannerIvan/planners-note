@@ -1,5 +1,5 @@
 /**
- * Strict single-document active session lease (`planners-md-lease/1`).
+ * Strict single-document active session lease (`planners-note-lease/1`).
  * ALL reads, acquisitions, verifications, heartbeats, and releases execute inside `withDocLock`
  * so heartbeat renewals can never overwrite a concurrent session takeover.
  */
@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { readJsonSafe, stateDirFor, withDocLock, writeJsonAtomic } from './doc-io.mjs';
 
-export const LEASE_CONTRACT = 'planners-md-lease/1';
+export const LEASE_CONTRACT = 'planners-note-lease/1';
 export const LEASE_RUNTIMES = ['antigravity', 'dsh', 'local'];
 export const DEFAULT_HEARTBEAT_MS = 3000;
 export const DEFAULT_LEASE_TTL_MS = 5000;

@@ -1,4 +1,4 @@
-# Planners-md
+# Planners-note
 
 [![Node](https://img.shields.io/badge/node-%3E%3D20-339933)](https://nodejs.org)
 [![Backend](https://img.shields.io/badge/backend-planners--md%2F1-2F6F4F)](review-backend.json)
@@ -23,25 +23,25 @@
 
 ```bash
 # 查看完整参数
-node scripts/planners-md.mjs --help
+node scripts/planners-note.mjs --help
 
 # 本地打开任意 Markdown 文档
-node scripts/planners-md.mjs open path/to/doc.md --open
+node scripts/planners-note.mjs open path/to/doc.md --open
 
 # 生成 DSH 侧栏审阅面
-node scripts/planners-md.mjs surface path/to/doc.md --json
+node scripts/planners-note.mjs surface path/to/doc.md --json
 
 # 推送内联建议（不改磁盘 .md）
-node scripts/planners-md.mjs suggest path/to/doc.md --file suggestions.json
+node scripts/planners-note.mjs suggest path/to/doc.md --file suggestions.json
 
 # 读取或完结旁路任务
-node scripts/planners-md.mjs tasks path/to/doc.md --take
+node scripts/planners-note.mjs tasks path/to/doc.md --take
 
 # 校验同级 doc-assets/1 图资产清单
-node scripts/planners-md.mjs validate-assets path/to/doc.md
+node scripts/planners-note.mjs validate-assets path/to/doc.md
 ```
 
-运行时与旁路状态契约见 [contracts/planners-md.md](contracts/planners-md.md)。
+运行时与旁路状态契约见 [contracts/planners-note.md](contracts/planners-note.md)。
 
 ## 测试与构建
 

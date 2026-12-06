@@ -1,5 +1,5 @@
 /**
- * Dual-host transport for `Planners-md`:
+ * Dual-host transport for `Planners-note`:
  *   - Local HTTP + SSE (`/api/*` + `EventSource('/api/events')`) — ZERO polling!
  *   - DSH Sidebar (`ReviewBridge` `review.command(...)` + `review.on('changed', ...)` + `review.wake(...)`)
  */

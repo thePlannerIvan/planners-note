@@ -1,6 +1,6 @@
-# `planners-md/1` 运行时与旁路状态契约
+# `planners-note/1` 运行时与旁路状态契约
 
-单源权威契约，由 `scripts/planners-md.mjs`、`scripts/lib/server.mjs` 与 `review-backend.json` 共同落实，并由 `test/test_contract_sync.mjs` 保持同步校验。
+单源权威契约，由 `scripts/planners-note.mjs`、`scripts/lib/server.mjs` 与 `review-backend.json` 共同落实，并由 `test/test_contract_sync.mjs` 保持同步校验。
 
 ## 1. 核心不变量（Invariants）
 
@@ -9,30 +9,30 @@
 - **单文档单活跃租约**：`lease.json` 绑定唯一活跃 `session_id` + `bind_token`，新会话接管时将旧会话记入 `lease-history.json`；所有写操作在 `write.lock/`（`mkdirSync` + `owner.json`）互斥下先校验租约。
 - **三路合并与有限历史**：外部修改磁盘 `.md` 时，基于 `baseline.json` 快照按段落执行三路合并，仅同一段落双方冲突时生成 `source: "external"` 的 `replace` 建议；每次落盘写前向 `history/` 归档（上限 50 份）。
 
-## 2. 旁路目录布局（`<doc-dir>/.planners-md/<bucket>/`）
+## 2. 旁路目录布局（`<doc-dir>/.planners-note/<bucket>/`）
 
 `<bucket>` 为 `<slug>-<sha256(canonicalDocPath).slice(0, 6)>`：
 
 | 路径 | 契约标识 | 职责 |
 |---|---|---|
-| `binding.json` | `planners-md-surface/1` | `{ contract, doc }`，将 `review-surface.json` 绑定到 `../../<doc>` |
-| `review-surface.json` | `review-surface/2.0.0` | DSH 侧栏审阅面声明（`command_backend: "planners-md/1"`） |
+| `binding.json` | `planners-note-surface/1` | `{ contract, doc }`，将 `review-surface.json` 绑定到 `../../<doc>` |
+| `review-surface.json` | `review-surface/2.0.0` | DSH 侧栏审阅面声明（`command_backend: "planners-note/1"`） |
 | `index.html` | — | 自包含 Bear 浮纸编辑前端（按内容哈希跳过重复写入） |
-| `baseline.json` | `planners-md-baseline/1` | 最多 16 份同步基线快照，供三路合并使用 |
-| `suggestions.json` | `planners-md-suggestions/1` | 旁路审阅队列（`replace` / `flag` 建议与三层模糊锚定信息） |
-| `notes.json` | `planners-md-notes/1` | 批注抽屉草稿、已提交及重开记录 |
-| `tasks.json` | `planners-md-tasks/1` | 统一待办任务队列（`cmdk` / `notes` / `flag_verify`） |
-| `lease.json` | `planners-md-lease/1` | 当前唯一活跃会话租约与 `waiter` 在线状态 |
-| `lease-history.json` | `planners-md-lease/1` | 已失效（`superseded`）会话审计记录（上限 64 条） |
-| `history/` | `planners-md-history/1` | 落盘前全文版本快照目录（上限 50 份） |
+| `baseline.json` | `planners-note-baseline/1` | 最多 16 份同步基线快照，供三路合并使用 |
+| `suggestions.json` | `planners-note-suggestions/1` | 旁路审阅队列（`replace` / `flag` 建议与三层模糊锚定信息） |
+| `notes.json` | `planners-note-notes/1` | 批注抽屉草稿、已提交及重开记录 |
+| `tasks.json` | `planners-note-tasks/1` | 统一待办任务队列（`cmdk` / `notes` / `flag_verify`） |
+| `lease.json` | `planners-note-lease/1` | 当前唯一活跃会话租约与 `waiter` 在线状态 |
+| `lease-history.json` | `planners-note-lease/1` | 已失效（`superseded`）会话审计记录（上限 64 条） |
+| `history/` | `planners-note-history/1` | 落盘前全文版本快照目录（上限 50 份） |
 | `write.lock/` | — | 跨进程目录互斥写锁（内含 `owner.json`） |
 
-## 3. CLI 单入口（`scripts/planners-md.mjs`）
+## 3. CLI 单入口（`scripts/planners-note.mjs`）
 
 | 子命令 | 用途 |
 |---|---|
 | `open` | 启动本地 HTTP + SSE 编辑服务（标签页断连宽限后自动退出） |
-| `surface` | 生成 `.planners-md/<bucket>/` 下的 `review-surface.json`、`binding.json` 与 `index.html` |
+| `surface` | 生成 `.planners-note/<bucket>/` 下的 `review-surface.json`、`binding.json` 与 `index.html` |
 | `wait` | 事件驱动等待任务到达或租约被接管（`fs.watch` + 5s 兜底） |
 | `suggest` | 向 `suggestions.json` 推送 `replace` / `flag` 建议（不改磁盘 `.md`） |
 | `tasks` | 列出、领取（`--take` / `--claim`）或完结（`--complete`）`tasks.json` 任务 |
@@ -41,7 +41,7 @@
 
 ## 4. 命令后端与模型隔离（`review-backend.json`）
 
-`review-backend.json` 声明 `backend_id: "planners-md/1"`、`worker_stdio: true` 与 `model_only_routes: ["claim", "complete", "suggest"]`。
+`review-backend.json` 声明 `backend_id: "planners-note/1"`、`worker_stdio: true` 与 `model_only_routes: ["claim", "complete", "suggest"]`。
 
 - **浏览器可用路由**：`open`、`doc`、`lease`、`heartbeat`、`sync`、`suggestions`、`suggest_decide`、`decide`、`suggest_accept_all`、`accept_all`、`cmdk`、`flags_verify`、`notes`、`note_add`、`note_delete`、`note_reopen`、`note_submit`、`tasks`、`history`、`restore`、`asset_upload`。
 - **仅限模型路由（`--browser` 拒绝）**：`claim`、`complete`、`suggest`。

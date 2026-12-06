@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Offline single-file build script for `Planners-md` ProseMirror/TipTap frontend:
+ * Offline single-file build script for `Planners-note` ProseMirror/TipTap frontend:
  *   - `assets/editor.bundle.js` (IIFE, `globalThis.DocMdEditor`)
  *   - `assets/editor.css`
  *   - `assets/mermaid.bundle.js` (IIFE, `globalThis.PlannersMermaid`)
@@ -27,7 +27,7 @@ function resolveBuildNodeModules() {
   if (existsSync(join(localModules, 'esbuild'))) {
     return { nodeModules: localModules, cleanup: () => {} };
   }
-  const tempDir = mkdtempSync(join(tmpdir(), 'planners-md-pm-'));
+  const tempDir = mkdtempSync(join(tmpdir(), 'planners-note-pm-'));
   copyFileSync(join(SRC_DIR, 'package.json'), join(tempDir, 'package.json'));
   const res = spawnSync('npm', ['install', '--no-audit', '--no-fund'], {
     cwd: tempDir,

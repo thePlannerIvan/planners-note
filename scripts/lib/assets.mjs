@@ -1,5 +1,5 @@
 /**
- * Safe image asset upload, containment check, and cached serving for `Planners-md`.
+ * Safe image asset upload, containment check, and cached serving for `Planners-note`.
  * - Magic-byte validation on upload (PNG, JPEG, GIF, WebP, AVIF, SVG)
  * - Zero-prompt upload to `<doc-dir>/assets/<YYYYMMDD-HHmmss>-<4hex>.<ext>`
  * - Reuses existing relative path when dropping an image already inside `<doc-dir>`

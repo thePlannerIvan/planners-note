@@ -9,29 +9,29 @@ import { fileURLToPath } from 'node:url';
 import { runBrowserCommand, resolveBackendManifest, shutdownWorkers } from '../../planners-review-core/scripts/lib/review-command.mjs';
 import { acquireLease } from '../scripts/lib/lease.mjs';
 import { startServer } from '../scripts/lib/server.mjs';
-import { buildSurface, runCommand } from '../scripts/planners-md.mjs';
+import { buildSurface, runCommand } from '../scripts/planners-note.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const CLI = join(ROOT, 'scripts', 'planners-md.mjs');
+const CLI = join(ROOT, 'scripts', 'planners-note.mjs');
 
 function makeTempDoc(name = 'storyline.md', content = '') {
-  const dir = mkdtempSync(join(tmpdir(), 'planners-md-inv-'));
+  const dir = mkdtempSync(join(tmpdir(), 'planners-note-inv-'));
   const docPath = join(dir, name);
   writeFileSync(docPath, content, 'utf8');
   return { dir, docPath };
 }
 
-test('planners-review-core discovers planners-md/1 and executes runBrowserCommand on surface', async () => {
-  const manifest = resolveBackendManifest('planners-md/1');
-  assert.ok(manifest, 'planners-md/1 should be discovered by planners-review-core');
-  assert.equal(manifest.backend_id, 'planners-md/1');
+test('planners-review-core discovers planners-note/1 and executes runBrowserCommand on surface', async () => {
+  const manifest = resolveBackendManifest('planners-note/1');
+  assert.ok(manifest, 'planners-note/1 should be discovered by planners-review-core');
+  assert.equal(manifest.backend_id, 'planners-note/1');
 
   const { dir, docPath } = makeTempDoc('article.md', '# Article\n\nFirst paragraph.\n');
   try {
     const built = await buildSurface({ docPath });
     const surface = {
       file: built.surface_path,
-      base: join(dir, '.planners-md', built.surface.id.split('/')[1]),
+      base: join(dir, '.planners-note', built.surface.id.split('/')[1]),
       dir,
       projectRoot: dir,
       host: 'dsh',
@@ -218,7 +218,7 @@ test('runCommand rejects superseded session across all mutating routes', async (
     const built = await buildSurface({ docPath });
     const surface = {
       file: built.surface_path,
-      base: join(dir, '.planners-md', built.surface.id.split('/')[1]),
+      base: join(dir, '.planners-note', built.surface.id.split('/')[1]),
       dir,
       projectRoot: dir,
       host: 'dsh',

@@ -1,5 +1,5 @@
 /**
- * Unified sidecar review queue under `.planners-md/<bucket>/`:
+ * Unified sidecar review queue under `.planners-note/<bucket>/`:
  *   - `suggestions.json` (`replace` / `flag`)
  *   - `notes.json` (draft / submitted / archived annotations)
  *   - `tasks.json` (single unified store for `notes`, `cmdk`, `flag_verify`)
@@ -16,10 +16,10 @@ import { archiveVersion, readVersion } from './history.mjs';
 import { parseDocument, wordCountOf } from './markdown.mjs';
 import { captureAnchor, resolveAnchor } from './sidecar-anchor.mjs';
 
-export const SUGGESTIONS_CONTRACT = 'planners-md-suggestions/1';
-export const NOTES_CONTRACT = 'planners-md-notes/1';
-export const TASKS_CONTRACT = 'planners-md-tasks/1';
-export const BASELINE_CONTRACT = 'planners-md-baseline/1';
+export const SUGGESTIONS_CONTRACT = 'planners-note-suggestions/1';
+export const NOTES_CONTRACT = 'planners-note-notes/1';
+export const TASKS_CONTRACT = 'planners-note-tasks/1';
+export const BASELINE_CONTRACT = 'planners-note-baseline/1';
 
 const VALID_KINDS = new Set(['replace', 'flag']);
 const VALID_SOURCES = new Set(['agent', 'cmdk', 'editor', 'protocol', 'external']);

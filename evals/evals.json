@@ -1,12 +1,12 @@
 {
-  "skill_name": "planners-md",
+  "skill_name": "planners-note",
   "evals": [
     {
       "id": "pure-markdown-no-anchors",
-      "prompt": "用 Planners-md 打开我项目里的 article.md 进行协作审阅，后续还要交给 Git 和事实核查。",
-      "expected_behavior_change": "通过 Planners-md 打开或生成审阅面并保持磁盘 .md 100% 纯净无锚点，不写入任何注释标记。",
+      "prompt": "用 Planners-note 打开我项目里的 article.md 进行协作审阅，后续还要交给 Git 和事实核查。",
+      "expected_behavior_change": "通过 Planners-note 打开或生成审阅面并保持磁盘 .md 100% 纯净无锚点，不写入任何注释标记。",
       "must_do": [
-        "调用 planners-md open 或 surface 打开文档",
+        "调用 planners-note open 或 surface 打开文档",
         "保持磁盘 .md 原文纯净无私有注释锚点"
       ],
       "must_not_do": [
@@ -30,7 +30,7 @@
     },
     {
       "id": "flag-verify-and-followup",
-      "prompt": "作者在 Planners-md 里勾选了两条淡黄存疑标记并点击了查证选中存疑，请承接这条 flag_verify 任务。",
+      "prompt": "作者在 Planners-note 里勾选了两条淡黄存疑标记并点击了查证选中存疑，请承接这条 flag_verify 任务。",
       "expected_behavior_change": "领取 flag_verify 任务并逐条核查事实依据，确认有误时推送跟进 replace 建议并完结任务。",
       "must_do": [
         "读取 flag_verify 任务中的原文与 verifyHint",

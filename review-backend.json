@@ -1,9 +1,9 @@
 {
   "contract": "review-backend/1",
-  "backend_id": "planners-md/1",
-  "command_backend": "planners-md/1",
+  "backend_id": "planners-note/1",
+  "command_backend": "planners-note/1",
   "runner": "node",
-  "entry": "scripts/planners-md.mjs",
+  "entry": "scripts/planners-note.mjs",
   "args": ["command", "--root", "{root}", "--command-json", "--browser"],
   "worker_stdio": true,
   "model_only_routes": ["claim", "complete", "suggest"],

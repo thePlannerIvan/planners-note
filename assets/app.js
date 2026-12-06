@@ -1,5 +1,5 @@
 /**
- * Planners-md Frontend Orchestrator:
+ * Planners-note Frontend Orchestrator:
  *   - Refined Bear Float Paper + Icon-First Zero-Decoration-Bar Chrome
  *   - Unified `⌘K` & selection comment queue + bidirectional prose highlight
  *   - Floating keyboard-driven Review Dock (`↑/↓`, `Alt+↵`, `Alt+⌫`, Accept All, Verify Flags)
@@ -42,7 +42,7 @@
   let sessionId = null;
   let leaseSuperseded = false;
   let latestLease = null;
-  let docMeta = { path: '', title: 'Planners-md', sha256: null };
+  let docMeta = { path: '', title: 'Planners-note', sha256: null };
   const undoRedoInFlight = new Map();
 
   function applyInFlightStatuses(list) {
@@ -59,8 +59,11 @@
   let savingDraftPromise = null;
   let selectionPayload = null;
   let toastTimer = null;
+  let toastHideTimer = null;
+  let toastGen = 0;
   let latestWordCount = null;
   let wordCountDetailed = false;
+  const pendingNoteDeletes = new Map();
 
   function readBindTokenFromHash() {
     try {
@@ -73,17 +76,52 @@
     }
   }
 
-  function showToast(text, { failed = false, duration = 2800 } = {}) {
+  function hideToast() {
+    const toast = $('#toastBanner');
+    clearTimeout(toastTimer);
+    clearTimeout(toastHideTimer);
+    if (!toast) return;
+    const gen = toastGen;
+    toast.classList.remove('is-visible');
+    toastHideTimer = setTimeout(() => {
+      if (gen !== toastGen) return;
+      toast.hidden = true;
+      toast.classList.remove('has-action');
+      toast.replaceChildren();
+    }, 180);
+  }
+
+  function showToast(text, { failed = false, duration = 2800, actionLabel = '', onAction = null } = {}) {
     const toast = $('#toastBanner');
     if (!toast || !text) return;
-    toast.textContent = text;
+    toastGen += 1;
+    const gen = toastGen;
+    clearTimeout(toastTimer);
+    clearTimeout(toastHideTimer);
+    toast.replaceChildren();
+    const span = document.createElement('span');
+    span.textContent = text;
+    toast.append(span);
+    const hasAction = Boolean(actionLabel && typeof onAction === 'function');
+    if (hasAction) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'toast-action';
+      btn.textContent = actionLabel;
+      btn.addEventListener('click', () => {
+        hideToast();
+        onAction();
+      });
+      toast.append(btn);
+    }
     toast.hidden = false;
     toast.classList.toggle('is-error', Boolean(failed));
+    toast.classList.toggle('has-action', hasAction);
+    toast.classList.remove('is-visible');
+    void toast.offsetWidth;
     toast.classList.add('is-visible');
-    clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
-      toast.classList.remove('is-visible');
-      toast.hidden = true;
+      if (gen === toastGen) hideToast();
     }, duration);
   }
 
@@ -386,12 +424,7 @@
             body.className = 'flag-check-body';
             const q = document.createElement('span');
             q.className = 'flag-check-quote';
-            const dot = document.createElement('span');
-            dot.className = 'flag-check-dot';
-            dot.setAttribute('aria-hidden', 'true');
-            const qText = document.createElement('span');
-            qText.textContent = f.anchor?.exact || '存疑片段';
-            q.append(dot, qText);
+            q.textContent = f.anchor?.exact || '存疑片段';
             const meta = document.createElement('span');
             meta.className = 'flag-check-meta';
             meta.textContent = f.verifyHint ? `${f.reason} · ${f.verifyHint}` : (f.reason || '待核实');
@@ -619,7 +652,7 @@
     const list = $('#notesList');
     if (!list) return;
     list.replaceChildren();
-    const active = notesState.filter((n) => n.status === 'draft' || n.status === 'submitted');
+    const active = notesState.filter((n) => (n.status === 'draft' || n.status === 'submitted') && !pendingNoteDeletes.has(n.id));
     if (!active.length && !pendingDraft) {
       const wrap = document.createElement('div');
       wrap.className = 'notes-empty-wrap';
@@ -678,6 +711,7 @@
           }
         });
         ta.addEventListener('keydown', (e) => {
+          if (e.isComposing || e.keyCode === 229) return;
           if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
             e.preventDefault();
             void submitNotes();
@@ -736,12 +770,8 @@
         del.title = '删除批注';
         del.setAttribute('aria-label', '删除批注');
         del.innerHTML = ICON.cross;
-        del.addEventListener('click', async () => {
-          const res = await transport.deleteNote(withAuth({ id: note.id }));
-          if (res?.ok) {
-            notesState = res.notes ?? [];
-            renderNotes();
-          }
+        del.addEventListener('click', () => {
+          scheduleNoteDelete(note);
         });
         acts.append(del);
         head.append(tags, acts);
@@ -816,11 +846,78 @@
     $('#notesList .note-draft-text')?.focus();
   }
 
+  async function commitPendingNoteDelete(noteId, { keepalive = false } = {}) {
+    const pending = pendingNoteDeletes.get(noteId);
+    if (!pending) return { ok: true };
+    clearTimeout(pending.timer);
+    pendingNoteDeletes.delete(noteId);
+    if (keepalive && transport?.mode === 'local' && typeof fetch === 'function') {
+      try {
+        await fetch('/api/note/delete', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(withAuth({ id: noteId })),
+          keepalive: true,
+        });
+      } catch {
+        // page is unloading
+      }
+      return { ok: true };
+    }
+    const res = await transport.deleteNote(withAuth({ id: noteId }));
+    if (res?.ok) {
+      notesState = (res.notes ?? []).filter((n) => !pendingNoteDeletes.has(n.id));
+      renderNotes();
+    } else {
+      const insertAt = Math.min(pending.index, notesState.length);
+      notesState = [...notesState.slice(0, insertAt), pending.note, ...notesState.slice(insertAt)];
+      renderNotes();
+      status(`删除批注失败 · ${res?.error ?? '未知错误'}`, true);
+    }
+    return res;
+  }
+
+  async function flushPendingNoteDeletes({ keepalive = false } = {}) {
+    const ids = [...pendingNoteDeletes.keys()];
+    if (!ids.length) return;
+    await Promise.all(ids.map((id) => commitPendingNoteDelete(id, { keepalive })));
+  }
+
+  function scheduleNoteDelete(note) {
+    if (!note?.id || pendingNoteDeletes.has(note.id)) return;
+    for (const prevId of [...pendingNoteDeletes.keys()]) {
+      void commitPendingNoteDelete(prevId);
+    }
+    const index = notesState.findIndex((n) => n.id === note.id);
+    if (index === -1) return;
+    notesState = notesState.filter((n) => n.id !== note.id);
+    renderNotes();
+    const timer = setTimeout(() => {
+      void commitPendingNoteDelete(note.id);
+    }, 5000);
+    pendingNoteDeletes.set(note.id, { note, index, timer });
+    showToast('已删除批注', {
+      duration: 5000,
+      actionLabel: '撤销',
+      onAction: () => {
+        const entry = pendingNoteDeletes.get(note.id);
+        if (!entry) return;
+        clearTimeout(entry.timer);
+        pendingNoteDeletes.delete(note.id);
+        const restoreAt = Math.min(entry.index, notesState.length);
+        notesState = [...notesState.slice(0, restoreAt), entry.note, ...notesState.slice(restoreAt)];
+        renderNotes();
+        showToast('已撤销删除', { duration: 1600 });
+      },
+    });
+  }
+
   async function submitNotes() {
     if (leaseSuperseded) {
       status('当前会话已被接管，已禁止提交', true);
       return;
     }
+    await flushPendingNoteDeletes();
     await savePendingDraft();
     await flushSaves();
     const res = await transport.submitNotes(withAuth());
@@ -936,35 +1033,237 @@
     }
   }
 
+  function wireFastTooltips() {
+    const tip = $('#wbTooltip');
+    if (!tip) return;
+    const SELECTOR = '.topbar-toggle, .status-pill, .foot-source-btn, .pm-icon-btn, .inline-toolbar button, .review-dock button';
+    let activeTarget = null;
+    let showTimer = null;
+    let lastClosedAt = 0;
+    let recentPointerDownAt = 0;
+
+    const restoreTitle = (el) => {
+      if (!el) return;
+      if (el.dataset?.wbOrigTitle !== undefined) {
+        el.setAttribute('title', el.dataset.wbOrigTitle);
+      }
+      if (el.dataset) delete el.dataset.wbTooltipActive;
+    };
+
+    const hideTip = () => {
+      clearTimeout(showTimer);
+      showTimer = null;
+      if (activeTarget) {
+        restoreTitle(activeTarget);
+        activeTarget = null;
+        lastClosedAt = Date.now();
+      }
+      tip.classList.remove('is-visible');
+      tip.hidden = true;
+    };
+
+    const parseTooltipContent = (el) => {
+      const raw = (el.dataset?.wbOrigTitle || el.getAttribute('title') || el.getAttribute('aria-label') || '').trim();
+      const explicitShortcut = (el.dataset?.shortcut || '').trim();
+      if (!raw) return null;
+      if (explicitShortcut) return { label: raw, shortcut: explicitShortcut };
+      const match = raw.match(/^(.*?)\s*\(([^()]+)\)$/);
+      if (match) return { label: match[1].trim(), shortcut: match[2].trim() };
+      return { label: raw, shortcut: '' };
+    };
+
+    const positionTip = (el) => {
+      const rect = el.getBoundingClientRect();
+      const tw = tip.offsetWidth || 80;
+      const th = tip.offsetHeight || 26;
+      const left = Math.max(8, Math.min(rect.left + rect.width / 2 - tw / 2, window.innerWidth - tw - 8));
+      const below = rect.bottom + 7;
+      const top = below + th <= window.innerHeight - 8 ? below : Math.max(8, rect.top - th - 7);
+      tip.style.left = `${Math.round(left)}px`;
+      tip.style.top = `${Math.round(top)}px`;
+    };
+
+    const scheduleTip = (el) => {
+      if (!el || el === activeTarget) return;
+      hideTip();
+      if (el.hasAttribute('title')) {
+        el.dataset.wbOrigTitle = el.getAttribute('title') || '';
+        el.removeAttribute('title');
+      }
+      el.dataset.wbTooltipActive = '1';
+      const parsed = parseTooltipContent(el);
+      if (!parsed) {
+        restoreTitle(el);
+        return;
+      }
+      activeTarget = el;
+      const delay = Date.now() - lastClosedAt < 350 ? 40 : 180;
+      showTimer = setTimeout(() => {
+        if (activeTarget !== el || !el.isConnected) return;
+        tip.replaceChildren();
+        const labelEl = document.createElement('span');
+        labelEl.textContent = parsed.label;
+        tip.append(labelEl);
+        if (parsed.shortcut) {
+          const kbd = document.createElement('kbd');
+          kbd.textContent = parsed.shortcut;
+          tip.append(kbd);
+        }
+        tip.hidden = false;
+        positionTip(el);
+        tip.classList.add('is-visible');
+      }, delay);
+    };
+
+    document.addEventListener('pointerdown', () => {
+      recentPointerDownAt = Date.now();
+      hideTip();
+    }, true);
+    document.addEventListener('pointerover', (e) => {
+      const el = e.target?.closest?.(SELECTOR);
+      if (el) scheduleTip(el);
+    });
+    document.addEventListener('pointerout', (e) => {
+      if (!activeTarget) return;
+      const rel = e.relatedTarget;
+      if (!rel || !activeTarget.contains(rel)) hideTip();
+    });
+    document.addEventListener('focusin', (e) => {
+      if (Date.now() - recentPointerDownAt < 250) return;
+      const el = e.target?.closest?.(SELECTOR);
+      if (el) scheduleTip(el);
+    });
+    document.addEventListener('focusout', (e) => {
+      if (!activeTarget) return;
+      const rel = e.relatedTarget;
+      if (!rel || !activeTarget.contains(rel)) hideTip();
+    });
+    window.addEventListener('scroll', hideTip, { passive: true });
+    window.addEventListener('blur', hideTip);
+  }
+
   function wireMenusAndPopovers() {
     const docMenuToggle = $('#docMenuToggle');
     const docMenuPop = $('#docMenuPopover');
-    const closeDocMenu = () => {
+    const shortcutSheet = $('#shortcutSheet');
+    const historyPanel = $('#historyPanel');
+    let shortcutReturnFocus = null;
+    let historyReturnFocus = null;
+
+    const closeDocMenu = ({ restoreFocus = false } = {}) => {
       if (docMenuPop && !docMenuPop.hidden) {
         docMenuPop.hidden = true;
         docMenuToggle?.setAttribute('aria-expanded', 'false');
+        if (restoreFocus) docMenuToggle?.focus?.();
       }
+    };
+
+    const closeShortcutSheet = ({ restoreFocus = false } = {}) => {
+      if (shortcutSheet && !shortcutSheet.hidden) {
+        shortcutSheet.hidden = true;
+        if (restoreFocus) shortcutReturnFocus?.focus?.();
+      }
+    };
+
+    const openShortcutSheet = (opener = null) => {
+      if (!shortcutSheet) return;
+      shortcutReturnFocus = opener || document.activeElement;
+      closeDocMenu();
+      shortcutSheet.hidden = false;
+      $('#shortcutClose')?.focus?.();
+    };
+
+    const toggleShortcutSheet = () => {
+      if (!shortcutSheet) return;
+      if (shortcutSheet.hidden) openShortcutSheet(document.activeElement);
+      else closeShortcutSheet({ restoreFocus: true });
     };
 
     docMenuToggle?.addEventListener('click', (e) => {
       e.stopPropagation();
       const nextOpen = docMenuPop.hidden;
+      if (nextOpen) closeShortcutSheet();
       docMenuPop.hidden = !nextOpen;
       docMenuToggle.setAttribute('aria-expanded', String(nextOpen));
     });
 
     const statusWrap = $('#statusTriggerWrap');
-    $('#sessionState')?.addEventListener('click', (e) => {
+    const statusPill = $('#sessionState');
+    let statusHoverTimer = null;
+    statusWrap?.addEventListener('pointerenter', () => {
+      clearTimeout(statusHoverTimer);
+      statusWrap.classList.add('is-hover-open');
+    });
+    statusWrap?.addEventListener('pointerleave', () => {
+      clearTimeout(statusHoverTimer);
+      statusHoverTimer = setTimeout(() => {
+        statusWrap.classList.remove('is-hover-open');
+      }, 140);
+    });
+    statusPill?.addEventListener('click', (e) => {
       e.stopPropagation();
       statusWrap?.classList.toggle('is-open');
+    });
+    $('#statusReloadBtn')?.addEventListener('click', () => {
+      window.location.reload();
     });
 
     document.addEventListener('click', (e) => {
       if (docMenuPop && !docMenuPop.hidden && !e.target.closest?.('#docMenuWrap')) {
         closeDocMenu();
       }
+      if (shortcutSheet && !shortcutSheet.hidden && !e.target.closest?.('#shortcutSheet') && !e.target.closest?.('#menuShortcuts')) {
+        closeShortcutSheet();
+      }
       if (statusWrap?.classList.contains('is-open') && !e.target.closest?.('#statusTriggerWrap')) {
         statusWrap.classList.remove('is-open');
+      }
+      if (layout?.isTocOverlay?.() && layout.tocOpen() && !e.target.closest?.('#tocPanel') && !e.target.closest?.('#tocCollapse')) {
+        layout.toggle('toc');
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key === '\\') {
+        e.preventDefault();
+        layout?.toggle(e.shiftKey ? 'notes' : 'toc');
+        return;
+      }
+      const active = document.activeElement;
+      const inEditable = Boolean(
+        active && (
+          active.isContentEditable
+          || active.tagName === 'INPUT'
+          || active.tagName === 'TEXTAREA'
+          || active.tagName === 'SELECT'
+        ),
+      );
+      if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key === '?' && !inEditable) {
+        e.preventDefault();
+        toggleShortcutSheet();
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (shortcutSheet && !shortcutSheet.hidden) {
+          e.preventDefault();
+          closeShortcutSheet({ restoreFocus: true });
+        } else if (docMenuPop && !docMenuPop.hidden) {
+          e.preventDefault();
+          closeDocMenu({ restoreFocus: true });
+        } else if (historyPanel && !historyPanel.hidden) {
+          e.preventDefault();
+          historyPanel.hidden = true;
+          historyReturnFocus?.focus?.();
+        } else if (statusWrap?.classList.contains('is-open') || statusWrap?.classList.contains('is-hover-open')) {
+          e.preventDefault();
+          statusWrap.classList.remove('is-open', 'is-hover-open');
+          statusPill?.focus?.();
+        } else if (layout?.isTocOverlay?.() && layout.tocOpen()) {
+          e.preventDefault();
+          layout.toggle('toc');
+          $('#tocCollapse')?.focus?.();
+        }
       }
     });
 
@@ -1006,10 +1305,20 @@
       editor?.openFindReplace?.(false);
     });
     $('#historyOpen')?.addEventListener('click', () => {
+      historyReturnFocus = docMenuToggle;
       closeDocMenu();
       void openHistory();
     });
-    $('#historyClose')?.addEventListener('click', () => { $('#historyPanel').hidden = true; });
+    $('#historyClose')?.addEventListener('click', () => {
+      if (historyPanel) historyPanel.hidden = true;
+      historyReturnFocus?.focus?.();
+    });
+    $('#menuShortcuts')?.addEventListener('click', () => {
+      openShortcutSheet(docMenuToggle);
+    });
+    $('#shortcutClose')?.addEventListener('click', () => {
+      closeShortcutSheet({ restoreFocus: true });
+    });
 
     $('#exportCopyRich')?.addEventListener('click', async () => {
       closeDocMenu();
@@ -1054,7 +1363,11 @@
     viewPrefs = AppLayout.createViewPrefs({ document });
     viewPrefs.bind();
     wireInlineToolbar();
+    wireFastTooltips();
     wireMenusAndPopovers();
+    window.addEventListener('pagehide', () => {
+      void flushPendingNoteDeletes({ keepalive: true });
+    });
 
     try {
       bindToken = readBindTokenFromHash();
@@ -1064,11 +1377,11 @@
 
       docMeta.path = doc.path || '';
       docMeta.sha256 = doc.sha256 || null;
-      const baseTitle = doc.frontmatter?.title || doc.frontmatter?.project || (doc.path ? doc.path.split('/').pop() : 'Planners-md');
+      const baseTitle = doc.frontmatter?.title || doc.frontmatter?.project || (doc.path ? doc.path.split('/').pop() : 'Planners-note');
       docMeta.title = baseTitle;
       const titleEl = $('#projectName');
       if (titleEl) titleEl.textContent = baseTitle;
-      document.title = `${baseTitle} · Planners-md`;
+      document.title = `${baseTitle} · Planners-note`;
 
       notesState = doc.notes ?? [];
       suggestionsState = doc.suggestions ?? [];
@@ -1149,7 +1462,7 @@
             if (nextPendingCount > prevPendingCount) {
               showToast(`收到 ${nextPendingCount - prevPendingCount} 条新建议`);
             }
-            globalThis.__plannersMdHooks?.onSuggestionsUpdated?.(suggestionsState);
+            globalThis.__plannersNoteHooks?.onSuggestionsUpdated?.(suggestionsState);
           }
         },
         tasks_updated: async () => {
@@ -1162,7 +1475,7 @@
         notes_updated: async () => {
           const res = await transport.notes().catch(() => null);
           if (res?.ok) {
-            notesState = res.notes ?? [];
+            notesState = (res.notes ?? []).filter((n) => !pendingNoteDeletes.has(n.id));
             renderNotes();
           }
         },
@@ -1173,11 +1486,12 @@
         },
       });
 
-      globalThis.__plannersMdApp = {
+      globalThis.__plannersNoteApp = {
         get editor() { return editor; },
         get transport() { return transport; },
         adoptDisk,
         flushSaves,
+        flushPendingNoteDeletes,
         withAuth,
         status,
         getSuggestions: () => suggestionsState,

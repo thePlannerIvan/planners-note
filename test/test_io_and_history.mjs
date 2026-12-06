@@ -12,19 +12,19 @@ import { archiveVersion, historyDirFor, listVersions, readVersion } from '../scr
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 function makeTempDoc(name = 'notes.md', content = '# Hello\n\nWorld\n') {
-  const dir = mkdtempSync(join(tmpdir(), 'planners-md-io-'));
+  const dir = mkdtempSync(join(tmpdir(), 'planners-note-io-'));
   const docPath = join(dir, name);
   writeFileSync(docPath, content, 'utf8');
   return { dir, docPath };
 }
 
-test('docBucketFor and stateDirFor isolate buckets under .planners-md/<bucket>/', () => {
+test('docBucketFor and stateDirFor isolate buckets under .planners-note/<bucket>/', () => {
   const { dir, docPath } = makeTempDoc('alpha.md');
   try {
     const bucket = docBucketFor(docPath);
     assert.match(bucket, /^alpha-[0-9a-f]{6}$/);
     const sdir = stateDirFor(docPath);
-    assert.equal(sdir, join(realpathSync(dir), '.planners-md', bucket));
+    assert.equal(sdir, join(realpathSync(dir), '.planners-note', bucket));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

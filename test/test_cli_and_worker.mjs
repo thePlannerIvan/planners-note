@@ -7,10 +7,10 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const CLI = join(ROOT, 'scripts', 'planners-md.mjs');
+const CLI = join(ROOT, 'scripts', 'planners-note.mjs');
 
 function makeTempDoc(content = '# CLI Doc\n\nTarget sentence for testing.\n') {
-  const dir = mkdtempSync(join(tmpdir(), 'planners-md-cli-'));
+  const dir = mkdtempSync(join(tmpdir(), 'planners-note-cli-'));
   const docPath = join(dir, 'sample.md');
   writeFileSync(docPath, content, 'utf8');
   return { dir, docPath };
@@ -120,7 +120,7 @@ test('surface generates contract files and skips rewriting unchanged index.html 
     const out1 = JSON.parse(r1.stdout);
     assert.equal(out1.ok, true);
     assert.equal(out1.hash_skipped, false);
-    assert.equal(out1.surface.command_backend, 'planners-md/1');
+    assert.equal(out1.surface.command_backend, 'planners-note/1');
     assert.equal(out1.surface.contract_version, 'review-surface/2.0.0');
     assert.equal(existsSync(out1.surface_path), true);
     assert.equal(existsSync(out1.binding_path), true);
@@ -303,7 +303,7 @@ test('command --worker-stdio processes multiple NDJSON commands persistently and
     assert.equal(readFileSync(docPath, 'utf8'), '# CLI Doc\n\nUpdated via worker.\n');
 
     // 5. escaping / invalid msg.surface overrides are rejected
-    const outsideDir = mkdtempSync(join(tmpdir(), 'planners-md-outside-'));
+    const outsideDir = mkdtempSync(join(tmpdir(), 'planners-note-outside-'));
     try {
       const rOutsideBase = await send({
         id: '4',
@@ -362,10 +362,10 @@ test('command --worker-stdio processes multiple NDJSON commands persistently and
   }
 });
 
-test('planners-md --help and subcommand --help print tailored usage and exit 0', async () => {
+test('planners-note --help and subcommand --help print tailored usage and exit 0', async () => {
   const top = await runCli(['--help']);
   assert.equal(top.code, 0);
-  assert.ok(top.stdout.includes('Planners-md CLI'));
+  assert.ok(top.stdout.includes('Planners-note CLI'));
 
   const sugHelp = await runCli(['suggest', '--help']);
   assert.equal(sugHelp.code, 0);

@@ -45,11 +45,11 @@ body[data-ds-dark-theme] .pm-editor-host {
 
 .pm-editor-host .ProseMirror {
   outline: none;
-  color: var(--ink, #1E1E21);
+  color: var(--prose-ink, var(--ink, #27272A));
   font-family: var(--doc-font, var(--font, system-ui, sans-serif));
   font-size: var(--doc-fs, 16px);
-  line-height: 1.75;
-  letter-spacing: 0.005em;
+  line-height: 1.78;
+  letter-spacing: 0.008em;
   text-wrap: pretty;
   caret-color: var(--ink-strong, #111113);
   min-height: 300px;
@@ -99,9 +99,9 @@ body.is-focus-mode .pm-editor-host .ProseMirror > .is-focus-active {
   text-wrap: balance;
 }
 
-.pm-editor-host .ProseMirror h1 { font-size: 1.75em; font-weight: 700; line-height: 1.3; letter-spacing: -0.02em; margin: 0 0 18px; padding: 6px 0 0; }
-.pm-editor-host .ProseMirror h2 { font-size: 1.32em; font-weight: 650; line-height: 1.36; letter-spacing: -0.015em; margin: 34px 0 12px; padding: 0; }
-.pm-editor-host .ProseMirror h3 { font-size: 1.1em; font-weight: 600; line-height: 1.44; letter-spacing: -0.01em; color: var(--ink-strong, #111113); margin: 24px 0 8px; padding: 0; }
+.pm-editor-host .ProseMirror h1 { font-size: 1.72em; font-weight: var(--wb-prose-h1-weight, 600); line-height: 1.3; letter-spacing: -0.02em; margin: 0 0 20px; padding: 4px 0 0; }
+.pm-editor-host .ProseMirror h2 { font-size: 1.28em; font-weight: var(--wb-prose-h2-weight, 580); line-height: 1.38; letter-spacing: -0.015em; margin: 34px 0 12px; padding: 0; }
+.pm-editor-host .ProseMirror h3 { font-size: 1.08em; font-weight: var(--wb-prose-h2-weight, 580); line-height: 1.44; letter-spacing: -0.01em; color: var(--ink-strong, #111113); margin: 24px 0 8px; padding: 0; }
 .pm-editor-host .ProseMirror h4,
 .pm-editor-host .ProseMirror h5,
 .pm-editor-host .ProseMirror h6 { font-size: 1em; font-weight: 600; color: var(--muted, #5C5C63); margin: 18px 0 6px; padding: 0; }
@@ -228,12 +228,13 @@ body.is-focus-mode .pm-editor-host .ProseMirror > .is-focus-active {
 }
 
 /* Inline Marks */
-.pm-editor-host .ProseMirror strong { font-weight: 650; color: var(--ink-strong, #111113); }
+.pm-editor-host .ProseMirror strong { font-weight: var(--wb-prose-strong-weight, 580); color: var(--ink-strong, #111113); }
 .pm-editor-host .ProseMirror s { color: var(--subtle, #8F8F98); }
 .pm-editor-host .ProseMirror code {
   font-family: var(--mono, monospace);
   font-size: 0.84em;
-  background: var(--code-inline-bg, rgb(20 20 23 / 4.5%));
+  background: var(--code-inline-bg, rgb(20 20 23 / 3.2%));
+  border: 1px solid var(--code-border, rgb(20 20 23 / 6%));
   border-radius: 4px;
   padding: 1px 5px;
 }
@@ -261,11 +262,14 @@ body[data-ds-dark-theme] .pm-editor-host .ProseMirror a {
 
 /* Blockquote (Quiet typographic block — NO loud decorative stripe) */
 .pm-editor-host .ProseMirror blockquote {
-  margin: 8px 0 12px;
-  padding: 8px 14px;
+  margin: 12px 0 18px;
+  padding: 10px 16px;
   border-radius: 8px;
-  background: var(--trough, #F6F7F8);
+  background: var(--rail-bg, #FAFAFB);
+  border: 1px solid var(--line, rgb(20 20 23 / 6.5%));
   color: var(--muted, #6B7280);
+  font-size: 0.94em;
+  line-height: 1.72;
 }
 .pm-editor-host .ProseMirror blockquote p:last-child { margin-bottom: 0; }
 
@@ -293,8 +297,8 @@ body[data-ds-dark-theme] .pm-editor-host .ProseMirror a {
   margin: 16px 0 18px;
   padding: 12px 16px;
   border-radius: 8px;
-  border: 1px solid var(--line, rgb(20 20 23 / 8%));
-  background: var(--trough, #F1F1F3);
+  border: 1px solid var(--line, rgb(20 20 23 / 6.5%));
+  background: var(--rail-bg, #FAFAFB);
 }
 .pm-callout-warning,
 .pm-callout-caution {

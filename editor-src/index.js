@@ -1,5 +1,5 @@
 /**
- * `Planners-md` Document-Tree WYSIWYG Editor Entry (ProseMirror / TipTap).
+ * `Planners-note` Document-Tree WYSIWYG Editor Entry (ProseMirror / TipTap).
  * Exposes `globalThis.DocMdEditor` for both local HTTP+SSE and DSH offline self-contained surfaces.
  */
 import { Editor, Extension } from '@tiptap/core';
@@ -148,6 +148,8 @@ export function createEditor({
   let saveTimer = null;
   let wcTimer = null;
   let flashTimer = null;
+  let snapshotRefreshHandle = null;
+  let snapshotRefreshKind = null;
   let syncQueue = Promise.resolve();
   let lastSyncedText = typeof initialContent === 'string' ? initialContent : '';
   let lastSyncedSha256 = initialSha256 ?? null;
@@ -157,8 +159,21 @@ export function createEditor({
   let lastSyncedRevision = 0;
   let cachedSerializedText = lastSyncedText;
   let cachedSerializedRevision = 0;
+  let cachedOutline = [];
+  let isPointerSelecting = false;
   let readOnlySuperseded = false;
   const assetVersions = new Map();
+
+  const cancelSnapshotRefresh = () => {
+    if (snapshotRefreshHandle === null) return;
+    if (snapshotRefreshKind === 'idle' && typeof globalThis.cancelIdleCallback === 'function') {
+      globalThis.cancelIdleCallback(snapshotRefreshHandle);
+    } else {
+      clearTimeout(snapshotRefreshHandle);
+    }
+    snapshotRefreshHandle = null;
+    snapshotRefreshKind = null;
+  };
 
   const initialParsed = parseMarkdownToPmDoc(lastSyncedText);
   let snapshotStore = initialParsed.snapshotStore;
@@ -285,7 +300,25 @@ export function createEditor({
     }
   };
 
-  const runSyncNow = async () => {
+  const scheduleSnapshotRefresh = (returnedContent, syncRev) => {
+    cancelSnapshotRefresh();
+    const run = () => {
+      snapshotRefreshHandle = null;
+      snapshotRefreshKind = null;
+      if (destroyed || sourceMode || localRevision !== syncRev) return;
+      if (editor?.view?.composing) return;
+      refreshSnapshotStoreFromSynced(returnedContent);
+    };
+    if (typeof globalThis.requestIdleCallback === 'function') {
+      snapshotRefreshKind = 'idle';
+      snapshotRefreshHandle = globalThis.requestIdleCallback(run, { timeout: 250 });
+    } else {
+      snapshotRefreshKind = 'timeout';
+      snapshotRefreshHandle = setTimeout(run, 60);
+    }
+  };
+
+  const runSyncNow = async ({ immediateRefresh = false } = {}) => {
     if (destroyed || readOnlySuperseded || !transport || typeof transport.sync !== 'function') {
       return { ok: true, skipped: true };
     }
@@ -329,7 +362,8 @@ export function createEditor({
         if (!receipt.merged && localRevision === syncRev) {
           cachedSerializedText = returnedContent;
           cachedSerializedRevision = syncRev;
-          refreshSnapshotStoreFromSynced(returnedContent);
+          if (immediateRefresh) refreshSnapshotStoreFromSynced(returnedContent);
+          else scheduleSnapshotRefresh(returnedContent, syncRev);
         }
         onStatus?.('已自动保存', false);
       }
@@ -339,8 +373,8 @@ export function createEditor({
     return receipt;
   };
 
-  const enqueueSync = () => {
-    syncQueue = syncQueue.then(() => runSyncNow(), () => runSyncNow());
+  const enqueueSync = (opts = {}) => {
+    syncQueue = syncQueue.then(() => runSyncNow(opts), () => runSyncNow(opts));
     return syncQueue;
   };
 
@@ -354,19 +388,21 @@ export function createEditor({
     }, autosaveMs);
   };
 
-  const scheduleWordCount = (text) => {
+  const scheduleWordCount = () => {
     if (typeof onWordCount !== 'function') return;
     clearTimeout(wcTimer);
     wcTimer = setTimeout(() => {
       wcTimer = null;
-      if (!destroyed) onWordCount(wordCountOf(text));
-    }, 80);
+      if (destroyed || (!sourceMode && editor?.view?.composing)) return;
+      onWordCount(wordCountOf(getSerializedContent()));
+    }, 220);
   };
 
-  const notifyCursorAndSelection = (outlineChanged = false) => {
+  const notifyCursorAndSelection = (outlineChanged = false, precomputedOutline = null) => {
     if (!editor || editor.isDestroyed) return;
     const state = editor.state;
-    const outline = outlineOfPm(state.doc);
+    const outline = precomputedOutline ?? cachedOutline;
+    if (precomputedOutline) cachedOutline = precomputedOutline;
     if (outlineChanged) onOutlineChange?.(outline);
 
     const { from, to, empty } = state.selection;
@@ -391,6 +427,12 @@ export function createEditor({
     }
 
     if (!onSelectionChange) return;
+    if (isPointerSelecting) {
+      if (!sourceMode) {
+        onSelectionChange({ empty: true, quote: '', startCoords: null, endCoords: null, from, to });
+      }
+      return;
+    }
     if (empty || sourceMode) {
       onSelectionChange({ empty: true, quote: '', startCoords: null, endCoords: null, from, to });
       return;
@@ -528,7 +570,9 @@ export function createEditor({
       cachedSerializedText = md;
       cachedSerializedRevision = localRevision;
       editor.commands.focus();
-      notifyCursorAndSelection(true);
+      const restoredOutline = outlineOfPm(editor.state.doc);
+      prevOutlineSignature = restoredOutline.map((h) => `${h.level}:${h.text}`).join('|');
+      notifyCursorAndSelection(true, restoredOutline);
     }
     onSourceModeChange?.(sourceMode);
     return sourceMode;
@@ -539,7 +583,7 @@ export function createEditor({
     localChangeCounter += 1;
     localRevision += 1;
     scheduleAutosave();
-    scheduleWordCount(sourceTextarea.value);
+    scheduleWordCount();
   });
   sourceTextarea.addEventListener('keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key === '/') {
@@ -605,7 +649,7 @@ export function createEditor({
     addProseMirrorPlugins() {
       return [
         createCollapsibleQuotePlugin(),
-        createHeadingFoldPlugin({ storageKey: docKey ? `planners-md-fold:${docKey}` : null }),
+        createHeadingFoldPlugin({ storageKey: docKey ? `planners-note-fold:${docKey}` : null }),
         createSearchExtension(),
         createFocusActiveBlockPlugin(),
         createAiSuggestionsPlugin({
@@ -658,7 +702,7 @@ export function createEditor({
       createDocImageExtension({
         resolveImageUrl: typeof transport?.imageUrl === 'function' ? transport.imageUrl : null,
         getAssetVersion: (path) => assetVersions.get(path) ?? '',
-        storageKey: docKey ? `planners-md-imgw:${docKey}` : null,
+        storageKey: docKey ? `planners-note-imgw:${docKey}` : null,
       }),
       createCodeMermaidExtension(),
       CalloutNode,
@@ -703,17 +747,22 @@ export function createEditor({
         localRevision += 1;
         scheduleAutosave();
       }
-      const nextOutline = outlineOfPm(editor.state.doc);
-      const nextSig = nextOutline.map((h) => `${h.level}:${h.text}`).join('|');
-      const outlineChanged = nextSig !== prevOutlineSignature;
-      prevOutlineSignature = nextSig;
+      let nextOutline = cachedOutline;
+      let outlineChanged = false;
+      if (transaction.docChanged) {
+        nextOutline = outlineOfPm(editor.state.doc);
+        const nextSig = nextOutline.map((h) => `${h.level}:${h.text}`).join('|');
+        outlineChanged = nextSig !== prevOutlineSignature;
+        prevOutlineSignature = nextSig;
+        cachedOutline = nextOutline;
+      }
 
-      notifyCursorAndSelection(outlineChanged);
+      notifyCursorAndSelection(outlineChanged, nextOutline);
       slashMenu.handleUpdate(editor);
       tableToolbar.update();
       searchCtrl.syncCount();
       emitActiveSuggestionState();
-      scheduleWordCount(getSerializedContent());
+      if (transaction.docChanged) scheduleWordCount();
     },
     onSelectionUpdate: () => {
       notifyCursorAndSelection(false);
@@ -745,10 +794,28 @@ export function createEditor({
   };
   paperContainer?.addEventListener?.('mousedown', onPaperMouseDown);
 
+  const onEditorMouseDown = () => {
+    isPointerSelecting = true;
+  };
+  const onWindowMouseUp = () => {
+    if (!isPointerSelecting) return;
+    isPointerSelecting = false;
+    if (typeof globalThis.requestAnimationFrame === 'function') {
+      globalThis.requestAnimationFrame(() => {
+        if (!destroyed && !editor.isDestroyed) notifyCursorAndSelection(false);
+      });
+    } else if (!destroyed && !editor.isDestroyed) {
+      notifyCursorAndSelection(false);
+    }
+  };
+  wysiwygMount.addEventListener('mousedown', onEditorMouseDown);
+  if (typeof window !== 'undefined') window.addEventListener('mouseup', onWindowMouseUp);
+
   // Initial emits
   const initialOutline = outlineOfPm(editor.state.doc);
+  cachedOutline = initialOutline;
   prevOutlineSignature = initialOutline.map((h) => `${h.level}:${h.text}`).join('|');
-  notifyCursorAndSelection(true);
+  notifyCursorAndSelection(true, initialOutline);
   onWordCount?.(wordCountOf(lastSyncedText));
 
   const acceptSuggestionLocal = (id) => {
@@ -838,7 +905,7 @@ export function createEditor({
       const { from, to } = editor.state.selection;
       return capturePmAnchor(editor.state, from, to, getSerializedContent());
     },
-    flushSync: () => enqueueSync(),
+    flushSync: () => enqueueSync({ immediateRefresh: true }),
     applyRemoteContent,
     setReadOnlySuperseded: (val) => {
       readOnlySuperseded = Boolean(val);
@@ -958,6 +1025,9 @@ export function createEditor({
       clearTimeout(saveTimer);
       clearTimeout(wcTimer);
       clearTimeout(flashTimer);
+      cancelSnapshotRefresh();
+      wysiwygMount.removeEventListener('mousedown', onEditorMouseDown);
+      if (typeof window !== 'undefined') window.removeEventListener('mouseup', onWindowMouseUp);
       paperContainer?.removeEventListener?.('mousedown', onPaperMouseDown);
       slashMenu.destroy();
       linkPopover.destroy();

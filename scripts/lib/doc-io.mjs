@@ -45,10 +45,10 @@ export function docBucketFor(docPath) {
   return `${slug}-${sha256(file).slice(0, 6)}`;
 }
 
-/** Sidecar directory `<doc-dir>/.planners-md/<bucket>/`. */
+/** Sidecar directory `<doc-dir>/.planners-note/<bucket>/`. */
 export function stateDirFor(docPath) {
   const file = canonicalDocPath(docPath);
-  return join(dirname(file), '.planners-md', docBucketFor(file));
+  return join(dirname(file), '.planners-note', docBucketFor(file));
 }
 
 /** Atomic write via temp (`O_EXCL`) + `fsync` + `rename`. Preserves existing mode or uses `0o600`. */

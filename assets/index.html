@@ -3,8 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Planners-md</title>
+  <title>Planners-note</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='16 16 68 68'%3E%3Cstyle%3E.ink%7Bfill:%231F2328%7D@media(prefers-color-scheme:dark)%7B.ink%7Bfill:%23E9E9EC%7D%7D%3C/style%3E%3Cpath class='ink' d='M20 25.5 A3.5 3.5 0 0 1 23.5 22 H33.5 A3.5 3.5 0 0 1 37 25.5 V59 H54.5 A3.5 3.5 0 0 1 58 62.5 V72.5 A3.5 3.5 0 0 1 54.5 76 H20 Z'/%3E%3Ccircle cx='55' cy='42' r='14.5' fill='%23E24B2B'/%3E%3Ccircle class='ink' cx='70' cy='68' r='7'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/workbench-tokens.css">
   <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/editor.css">
 </head>
@@ -12,13 +13,13 @@
   <header class="topbar">
     <div class="top-left">
       <div class="brand">
-        <svg class="brand-mark" width="20" height="20" viewBox="16 16 68 68" role="img" aria-label="Planners-md" focusable="false">
+        <svg class="brand-mark" width="20" height="20" viewBox="16 16 68 68" role="img" aria-label="Planners-note" focusable="false">
           <path d="M20 25.5 A3.5 3.5 0 0 1 23.5 22 H33.5 A3.5 3.5 0 0 1 37 25.5 V59 H54.5 A3.5 3.5 0 0 1 58 62.5 V72.5 A3.5 3.5 0 0 1 54.5 76 H20 Z" fill="currentColor"/>
           <circle cx="55" cy="42" r="14.5" fill="var(--logics-accent, #E24B2B)"/>
           <circle cx="70" cy="68" r="7" fill="currentColor"/>
         </svg>
         <div class="doc-meta">
-          <strong id="projectName" title="文档标题">Planners-md</strong>
+          <strong id="projectName" title="文档标题">Planners-note</strong>
         </div>
       </div>
     </div>
@@ -33,14 +34,17 @@
           <div class="status-pop-row"><span>绑定会话</span><strong id="sessionPopSession">—</strong></div>
           <div class="status-pop-row"><span>保存状态</span><strong class="save-state" id="saveState" role="status" aria-live="polite">正在打开…</strong></div>
           <div class="status-pop-row"><span>唤醒通道</span><strong id="sessionPopChannel">批注暂存本地，回到对话即可处理</strong></div>
+          <div class="status-pop-foot">
+            <button type="button" class="status-pop-reload" id="statusReloadBtn">重新加载页面</button>
+          </div>
         </div>
       </div>
-      <button type="button" class="topbar-toggle" id="tocCollapse" data-collapse="toc" aria-expanded="true" aria-controls="tocPanel" aria-label="收起目录" title="收起目录">
+      <button type="button" class="topbar-toggle" id="tocCollapse" data-collapse="toc" data-shortcut="⌘\" aria-expanded="true" aria-controls="tocPanel" aria-label="收起目录" title="收起目录">
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
           <rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>
         </svg>
       </button>
-      <button type="button" class="topbar-toggle" id="notesCollapse" data-collapse="notes" aria-expanded="false" aria-controls="notesPanel" aria-label="审阅与批注" title="审阅与批注">
+      <button type="button" class="topbar-toggle" id="notesCollapse" data-collapse="notes" data-shortcut="⌘⇧\" aria-expanded="false" aria-controls="notesPanel" aria-label="审阅与批注" title="审阅与批注">
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
           <rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>
         </svg>
@@ -74,6 +78,7 @@
             <button type="button" class="doc-menu-item" id="menuSourceMode"><span>源码模式</span><kbd>⌘/</kbd></button>
             <button type="button" class="doc-menu-item" id="menuFindReplace"><span>查找替换</span><kbd>⌘F</kbd></button>
             <button type="button" class="doc-menu-item" id="historyOpen"><span>版本历史</span></button>
+            <button type="button" class="doc-menu-item" id="menuShortcuts"><span>快捷键</span><kbd>?</kbd></button>
           </div>
           <div class="doc-menu-divider"></div>
           <div class="doc-menu-group">
@@ -130,21 +135,24 @@
   <div class="workspace" id="workspace">
     <div class="workbench">
       <aside class="toc-panel" id="tocPanel" aria-label="目录">
+        <header class="rail-head toc-head">
+          <span class="rail-label">目录</span>
+        </header>
         <nav class="toc" id="toc"></nav>
       </aside>
       <main class="doc" id="blocks" aria-label="文档正文">
         <div id="editor-root"></div>
         <footer class="doc-foot">
-          <button type="button" class="foot-source-btn" id="sourceModeToggle" aria-pressed="false" title="源码模式 (⌘/)" aria-label="切换源码模式">
+          <button type="button" class="foot-source-btn" id="sourceModeToggle" data-shortcut="⌘/" aria-pressed="false" title="源码模式 (⌘/)" aria-label="切换源码模式">
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5.5 4.5-3.5 3.5 3.5 3.5M10.5 4.5 14 8l-3.5 3.5M9 3.5 7 12.5"/></svg>
           </button>
           <span class="word-count" id="wordCount" aria-live="polite" title="实时字数统计">0 字</span>
         </footer>
       </main>
       <aside class="notes-panel" id="notesPanel" aria-label="批注与存疑">
-        <header class="notes-head">
-          <strong class="notes-title">批注</strong>
-          <button type="button" class="pm-icon-btn" id="notesOverallDoc" title="添加整篇批注" aria-label="添加整篇批注">
+        <header class="rail-head notes-head">
+          <span class="rail-label notes-title">批注</span>
+          <button type="button" class="pm-icon-btn" id="notesOverallDoc" data-shortcut="⌘K" title="添加整篇批注" aria-label="添加整篇批注">
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>
           </button>
         </header>
@@ -159,6 +167,27 @@
   <div class="inline-toolbar" id="inlineToolbar" role="toolbar" aria-label="行内格式与批注" hidden></div>
   <div class="review-dock" id="reviewDock" role="toolbar" aria-label="审阅控制" hidden></div>
   <div class="suggestion-popover" id="suggestionPopover" role="tooltip" hidden></div>
+  <div class="wb-tooltip" id="wbTooltip" role="tooltip" hidden></div>
+  <div class="shortcut-sheet" id="shortcutSheet" role="dialog" aria-modal="false" aria-label="快捷键一览" hidden>
+    <div class="shortcut-sheet-head">
+      <strong>快捷键</strong>
+      <button type="button" class="pm-icon-btn" id="shortcutClose" title="关闭 (Esc)" aria-label="关闭快捷键">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg>
+      </button>
+    </div>
+    <ul class="shortcut-list">
+      <li><span>目录开关</span><kbd>⌘\</kbd></li>
+      <li><span>批注开关</span><kbd>⌘⇧\</kbd></li>
+      <li><span>添加批注</span><kbd>⌘K</kbd></li>
+      <li><span>插入链接</span><kbd>⌘⇧K</kbd></li>
+      <li><span>查找替换</span><kbd>⌘F</kbd></li>
+      <li><span>源码模式</span><kbd>⌘/</kbd></li>
+      <li><span>上 / 下条建议</span><kbd>↑ / ↓</kbd></li>
+      <li><span>采纳 / 保留建议</span><kbd>⌥↵ / ⌥⌫</kbd></li>
+      <li><span>快捷键一览</span><kbd>?</kbd></li>
+      <li><span>关闭浮层</span><kbd>Esc</kbd></li>
+    </ul>
+  </div>
   <div class="toast-banner" id="toastBanner" role="status" aria-live="polite" hidden></div>
   <script src="/app-transport.js"></script>
   <script src="/app-layout.js"></script>

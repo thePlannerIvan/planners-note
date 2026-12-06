@@ -1,5 +1,5 @@
 /**
- * Local HTTP + SSE server for `Planners-md`.
+ * Local HTTP + SSE server for `Planners-note`.
  * - Single `/api/events` SSE channel (`file_changed`, `suggestions_updated`, `tasks_updated`, `lease_updated`)
  * - `fs.watch` on document parent dir + sidecar state dir
  * - Auto-exit grace timer after last SSE client disconnects

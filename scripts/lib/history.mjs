@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWrite, sha256, stateDirFor } from './doc-io.mjs';
 
-export const HISTORY_CONTRACT = 'planners-md-history/1';
+export const HISTORY_CONTRACT = 'planners-note-history/1';
 export const MAX_HISTORY_SNAPSHOTS = 50;
 
 const RECORD_ID_RE = /^\d{4}-\d{2}-\d{2}T[\d-]+Z-[0-9a-f]{4}-[0-9a-f]{8}-[0-9a-f]{6}$/;
