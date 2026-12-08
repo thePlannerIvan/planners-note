@@ -49,7 +49,7 @@
 | 想用所见即所得编辑器打开任意 `.md` 手改、划词批注或逐条点选 AI 修改建议 | **本 Skill (`planners-note`)** | 专注纯净文档编辑、内联批注与红绿修订呈现 |
 | 要对写好的中文长文做字词标点、表达与事实存疑三层校对 | [`editor`](https://github.com/thePlannerIvan/editor) | `editor` 负责校稿判断并自动把结果推到本编辑器让你点选 |
 | 要从零梳理商业提案主线或展开 PPT 逐页文案 | [`planners-proposal`](https://github.com/thePlannerIvan/planners-proposal) / [`planners-bypage`](https://github.com/thePlannerIvan/planners-bypage) | 负责提案结构与核查，最终同样在本编辑器里陪你改稿 |
-| 要在任意现成 HTML 网页或报告上直接框选批注 | [`planners-review-core`](https://github.com/thePlannerIvan/planners-review-core) | 负责静态 HTML 网页的空间批注，本工具专注 `.md` 文档 |
+| 要在任意现成 HTML 网页或报告上直接框选批注 | [`planners-review-core`](https://github.com/thePlannerIvan/planners-review-core) | 负责静态 HTML 网页的网页批注，本工具专注 `.md` 文档 |
 
 ---
 
@@ -87,7 +87,7 @@ npx skills add https://github.com/thePlannerIvan/planners-note --skill planners-
 
 ### 核心机制与契约
 
-- **旁路三层模糊锚定**：基于 `blockHash + exact` → `prefix/suffix` 上下文窗口 → 章节模糊匹配定位，旁路数据保存在 `<doc-dir>/.planners-note/<bucket>/`，磁盘 `.md` 绝不写入锚点注释。
+- **旁路锚定（三层定位）**：基于 `blockHash + exact` → `prefix/suffix` 上下文窗口 → 章节模糊匹配定位，旁路数据保存在 `<doc-dir>/.planners-note/<bucket>/`，磁盘 `.md` 保持纯净文档、不写入锚点注释。
 - **三路合并与有限历史**：外部工具修改磁盘 `.md` 时，基于 `baseline.json` 执行段落级三路合并；每次落盘前向 `history/` 归档快照（上限 50 份）。
 - **单文档单活跃租约**：`lease.json` 绑定唯一活跃会话；完整运行时契约见 [contracts/planners-note.md](contracts/planners-note.md)，术语表见 [GLOSSARY.md](GLOSSARY.md)。
 
@@ -154,7 +154,7 @@ node editor-src/build.mjs
 
 ## 相关项目
 
-- [Planners Review Core](https://github.com/thePlannerIvan/planners-review-core) —— 双宿主审阅通信桥与静态 HTML 空间批注底座
+- [Planners Review Core](https://github.com/thePlannerIvan/planners-review-core) —— 双宿主审阅接缝与静态 HTML 网页批注底座
 - [Editor](https://github.com/thePlannerIvan/editor) —— 中文文章三层校对与风格记忆 Skill
 - [Planners Proposal](https://github.com/thePlannerIvan/planners-proposal) —— 商业提案策略共创与 Storyline 工作台
 - [Planners Bypage](https://github.com/thePlannerIvan/planners-bypage) —— 逐页 PPT 文案、配图与核查工作台
