@@ -35,7 +35,9 @@ import {
   capturePmAnchor,
   computeHeadingSubtreeIndices,
   extractTopBlocks,
+  formatNoteQuote,
   headingAtPmPos,
+  markdownToPlainText,
   outlineOfPm,
   resolveAnchorInPm,
   resolveMinimalNoteRange,
@@ -47,21 +49,25 @@ import {
   computeRichInlineDiff,
 } from './suggestions.js';
 import {
+  SuggestionStatusStep,
   createAiSuggestionsPlugin,
   dispatchAcceptAllPmSuggestions,
   dispatchAcceptPmSuggestion,
+  dispatchRejectPmSuggestion,
   dispatchStepPmSuggestion,
   getPendingReplaceList,
   getSuggestionResolutionSummary,
   suggestionsPluginKey,
 } from './extensions/ai-suggestions.js';
-import { CalloutNode, createCollapsibleQuotePlugin } from './extensions/callout.js';
+import { createCalloutExtension, createCollapsibleQuotePlugin } from './extensions/callout.js';
 import { createCodeMermaidExtension } from './extensions/code-mermaid.js';
 import { BlockUidExtension, createNaturalKeyboardExtension } from './extensions/core-nodes.js';
 import { createDocImageExtension } from './extensions/doc-image.js';
 import { FrontmatterNode } from './extensions/frontmatter.js';
 import { createHeadingFoldPlugin } from './extensions/heading-fold.js';
+import { LinkRefDefNode } from './extensions/link-ref-def.js';
 import { createTableExtensions, createTableToolbarController } from './extensions/table-ux.js';
+import { clampPopoverPosition } from './ui-utils.js';
 
 export {
   Editor,
@@ -81,11 +87,14 @@ export {
   buildBlockPosMap,
   buildDocPosMap,
   capturePmAnchor,
+  formatNoteQuote,
+  markdownToPlainText,
   resolveAnchorInPm,
   resolveMinimalNoteRange,
   classifyReplaceSuggestion,
   computeRichInlineDiff,
   getSuggestionResolutionSummary,
+  clampPopoverPosition,
 };
 
 function bytesToBase64(bytes) {
@@ -97,22 +106,81 @@ function bytesToBase64(bytes) {
   return btoa(binary);
 }
 
-function createFocusActiveBlockPlugin() {
-  const key = new PluginKey('pmFocusActiveBlock');
+/**
+ * Upload an image file or payload; in Electron/desktop drag-and-drop, when `source_path`
+ * points outside `<doc-dir>` (`asset_forbidden`), automatically falls back to reading
+ * the file bytes and uploading via `bytes_base64`.
+ */
+export async function uploadImageWithFallback(fileOrPayload, uploadAsset) {
+  const isFileLike = (typeof File !== 'undefined' && fileOrPayload instanceof File)
+    || typeof fileOrPayload?.arrayBuffer === 'function';
+  if (!isFileLike) {
+    return uploadAsset(fileOrPayload);
+  }
+  const hasLocalPath = typeof fileOrPayload.path === 'string' && fileOrPayload.path.startsWith('/');
+  if (hasLocalPath) {
+    const firstReceipt = await uploadAsset({
+      source_path: fileOrPayload.path,
+      filename: fileOrPayload.name,
+    });
+    if (firstReceipt?.ok || firstReceipt?.code !== 'asset_forbidden') {
+      return firstReceipt;
+    }
+  }
+  const buf = await fileOrPayload.arrayBuffer();
+  return uploadAsset({
+    filename: fileOrPayload.name || 'pasted.png',
+    bytes_base64: bytesToBase64(new Uint8Array(buf)),
+  });
+}
+
+export const focusActiveBlockKey = new PluginKey('pmFocusActiveBlock');
+
+function computeFocusActiveState(state) {
+  const focusMode = typeof document !== 'undefined' && Boolean(document.body?.classList?.contains('is-focus-mode'));
+  if (!focusMode) {
+    return { focusMode: false, activePos: -1, activeSize: 0, decos: DecorationSet.empty };
+  }
+  const { $from } = state.selection;
+  if ($from.depth < 1) {
+    return { focusMode: true, activePos: -1, activeSize: 0, decos: DecorationSet.empty };
+  }
+  const pos = $from.before(1);
+  const size = $from.node(1).nodeSize;
+  return {
+    focusMode: true,
+    activePos: pos,
+    activeSize: size,
+    decos: DecorationSet.create(state.doc, [
+      Decoration.node(pos, pos + size, { class: 'is-focus-active' }),
+    ]),
+  };
+}
+
+export function createFocusActiveBlockPlugin() {
   return new Plugin({
-    key,
+    key: focusActiveBlockKey,
+    state: {
+      init(_config, state) {
+        return computeFocusActiveState(state);
+      },
+      apply(tr, prev, _oldState, newState) {
+        const focusMode = typeof document !== 'undefined' && Boolean(document.body?.classList?.contains('is-focus-mode'));
+        if (!focusMode) {
+          return !prev.focusMode ? prev : { focusMode: false, activePos: -1, activeSize: 0, decos: DecorationSet.empty };
+        }
+        const { $from } = newState.selection;
+        const pos = $from.depth >= 1 ? $from.before(1) : -1;
+        const size = pos >= 0 ? $from.node(1).nodeSize : 0;
+        if (!tr.docChanged && prev.focusMode && prev.activePos === pos && prev.activeSize === size) {
+          return prev;
+        }
+        return computeFocusActiveState(newState);
+      },
+    },
     props: {
       decorations(state) {
-        if (typeof document === 'undefined' || !document.body?.classList?.contains('is-focus-mode')) {
-          return DecorationSet.empty;
-        }
-        const { $from } = state.selection;
-        if ($from.depth < 1) return DecorationSet.empty;
-        const pos = $from.before(1);
-        const node = $from.node(1);
-        return DecorationSet.create(state.doc, [
-          Decoration.node(pos, pos + node.nodeSize, { class: 'is-focus-active' }),
-        ]);
+        return focusActiveBlockKey.getState(state)?.decos ?? DecorationSet.empty;
       },
     },
   });
@@ -180,7 +248,7 @@ export function createEditor({
   let cachedOutline = [];
   let isPointerSelecting = false;
   let readOnlySuperseded = false;
-  const assetVersions = new Map();
+  const pendingSuggestionOps = new Map();
 
   const cancelSnapshotRefresh = () => {
     if (snapshotRefreshHandle === null) return;
@@ -198,7 +266,7 @@ export function createEditor({
 
   const isDirty = () => {
     if (destroyed) return false;
-    return localRevision !== lastSyncedRevision;
+    return localRevision !== lastSyncedRevision || pendingSuggestionOps.size > 0;
   };
 
   const getSerializedContent = () => {
@@ -208,7 +276,7 @@ export function createEditor({
     if (cachedSerializedRevision === localRevision) {
       return cachedSerializedText;
     }
-    cachedSerializedText = serializePmDocDirty(editor.getJSON(), snapshotStore);
+    cachedSerializedText = serializePmDocDirty(editor.state.doc, snapshotStore);
     cachedSerializedRevision = localRevision;
     return cachedSerializedText;
   };
@@ -267,6 +335,7 @@ export function createEditor({
       return false;
     }
     pendingRemoteUpdate = null;
+    if (force) pendingSuggestionOps.clear();
 
     if (sourceMode) {
       lastSyncedText = nextText;
@@ -321,27 +390,83 @@ export function createEditor({
     const remapped = new Map();
     const usedUids = new Set();
     const parsedNodes = nextParsedDoc.content ?? [];
+    const pmChildren = [];
+    editor.state.doc.forEach((pmNode, pos) => {
+      pmChildren.push({ pmNode, pos });
+    });
+
     const tr = editor.state.tr;
     let stampedAny = false;
 
-    // Preserve existing blockUids on matched blocks so untouched blocks & heading-fold keys stay stable
-    editor.state.doc.forEach((pmNode, pos, index) => {
-      const parsedNode = parsedNodes[index];
-      const parsedUid = parsedNode?.attrs?.blockUid;
+    // Preserve existing blockUids (for single blocks and multi-node block groups)
+    let i = 0;
+    while (i < pmChildren.length && i < parsedNodes.length) {
+      const parsedUid = parsedNodes[i]?.attrs?.blockUid;
       const parsedSnap = parsedUid ? nextStore.snapshots.get(parsedUid) : null;
-      if (!parsedSnap || nodeFingerprint(pmNode.toJSON()) !== parsedSnap.fingerprint) return;
-
-      const curUid = pmNode.attrs?.blockUid;
-      const targetUid = curUid && !usedUids.has(curUid) ? curUid : parsedUid;
-      if (usedUids.has(targetUid)) return;
-      usedUids.add(targetUid);
-      remapped.set(targetUid, { ...parsedSnap, uid: targetUid });
-
-      if (curUid !== targetUid) {
-        tr.setNodeMarkup(pos, undefined, { ...pmNode.attrs, blockUid: targetUid });
-        stampedAny = true;
+      if (!parsedSnap || (parsedSnap.memberIndex ?? 0) !== 0) {
+        i += 1;
+        continue;
       }
-    });
+
+      const parsedMemberUids = parsedSnap.memberUids ?? [parsedUid];
+      const parsedMemberFps = parsedSnap.memberFingerprints ?? [parsedSnap.fingerprint];
+      const groupLen = parsedMemberUids.length;
+      if (i + groupLen > pmChildren.length) {
+        i += 1;
+        continue;
+      }
+
+      let allMatch = true;
+      for (let k = 0; k < groupLen; k += 1) {
+        if (nodeFingerprint(pmChildren[i + k].pmNode) !== parsedMemberFps[k]) {
+          allMatch = false;
+          break;
+        }
+      }
+      if (!allMatch) {
+        i += 1;
+        continue;
+      }
+
+      const targetMemberUids = [];
+      let conflict = false;
+      for (let k = 0; k < groupLen; k += 1) {
+        const curUid = pmChildren[i + k].pmNode.attrs?.blockUid;
+        const candidate = curUid && !usedUids.has(curUid) && !targetMemberUids.includes(curUid)
+          ? curUid
+          : parsedMemberUids[k];
+        if (!candidate || usedUids.has(candidate) || targetMemberUids.includes(candidate)) {
+          conflict = true;
+          break;
+        }
+        targetMemberUids.push(candidate);
+      }
+      if (conflict) {
+        i += groupLen;
+        continue;
+      }
+
+      const targetGroupUid = groupLen === 1 ? targetMemberUids[0] : (parsedSnap.groupUid ?? targetMemberUids[0]);
+      for (let k = 0; k < groupLen; k += 1) {
+        const targetUid = targetMemberUids[k];
+        usedUids.add(targetUid);
+        remapped.set(targetUid, {
+          ...parsedSnap,
+          uid: targetUid,
+          groupUid: targetGroupUid,
+          memberIndex: k,
+          memberUids: targetMemberUids,
+          memberFingerprints: parsedMemberFps,
+          fingerprint: parsedMemberFps[k],
+        });
+        const { pmNode, pos } = pmChildren[i + k];
+        if (pmNode.attrs?.blockUid !== targetUid) {
+          tr.setNodeMarkup(pos, undefined, { ...pmNode.attrs, blockUid: targetUid });
+          stampedAny = true;
+        }
+      }
+      i += groupLen;
+    }
 
     snapshotStore = {
       leadingWs: nextStore.leadingWs,
@@ -373,12 +498,21 @@ export function createEditor({
     }
   };
 
-  const runSyncNow = async ({ immediateRefresh = false } = {}) => {
+  const runSyncNow = async ({ immediateRefresh = false, suggestionOps = null } = {}) => {
     if (destroyed || readOnlySuperseded || !transport || typeof transport.sync !== 'function') {
       return { ok: true, skipped: true };
     }
+    if (Array.isArray(suggestionOps)) {
+      for (const op of suggestionOps) {
+        if (op && typeof op.id === 'string' && typeof op.status === 'string') {
+          pendingSuggestionOps.set(op.id, op.status);
+        }
+      }
+    }
     if (!sourceMode && editor?.view?.composing) return { ok: true, deferred: 'composing' };
-    if (!isDirty()) return { ok: true, changed: false };
+    const hasContentDirty = localRevision !== lastSyncedRevision;
+    const opsToSend = [...pendingSuggestionOps.entries()].map(([id, status]) => ({ id, status }));
+    if (!hasContentDirty && opsToSend.length === 0) return { ok: true, changed: false };
 
     const syncRev = localRevision;
     const contentToSave = getSerializedContent();
@@ -390,6 +524,7 @@ export function createEditor({
       receipt = await transport.sync({
         content: contentToSave,
         ...(baseSha ? { base_sha256: baseSha } : {}),
+        ...(opsToSend.length > 0 ? { suggestion_ops: opsToSend } : {}),
       });
     } catch (error) {
       onStatus?.(`保存失败 · ${error?.message ?? error}`, true);
@@ -401,8 +536,14 @@ export function createEditor({
       return receipt;
     }
 
+    for (const op of opsToSend) {
+      if (pendingSuggestionOps.get(op.id) === op.status) {
+        pendingSuggestionOps.delete(op.id);
+      }
+    }
+
     const returnedContent = typeof receipt.content === 'string' ? receipt.content : contentToSave;
-    const returnedSha = receipt.sha256 ?? lastSyncedSha256;
+    const returnedSha = receipt.doc_sha ?? receipt.sha256 ?? lastSyncedSha256;
     lastSyncedText = returnedContent;
     lastSyncedSha256 = returnedSha;
     if (localRevision === syncRev) {
@@ -414,7 +555,7 @@ export function createEditor({
         applyRemoteContent(returnedContent, returnedSha);
         onStatus?.('已自动合并外部改动', false, { toast: true });
       } else {
-        if (!receipt.merged && localRevision === syncRev) {
+        if (hasContentDirty && !receipt.merged && localRevision === syncRev) {
           cachedSerializedText = returnedContent;
           cachedSerializedRevision = syncRev;
           if (immediateRefresh) refreshSnapshotStoreFromSynced(returnedContent);
@@ -488,7 +629,8 @@ export function createEditor({
       }
       return;
     }
-    if (empty || sourceMode) {
+    const isAtomNodeSelection = Boolean(state.selection?.node?.isAtom);
+    if (empty || sourceMode || isAtomNodeSelection) {
       onSelectionChange({ empty: true, quote: '', startCoords: null, endCoords: null, from, to });
       return;
     }
@@ -520,29 +662,15 @@ export function createEditor({
 
     for (const fileOrPayload of files) {
       onStatus?.('正在保存图片…');
-      let payload;
       try {
-        if (fileOrPayload instanceof File) {
-          if (typeof fileOrPayload.path === 'string' && fileOrPayload.path.startsWith('/')) {
-            payload = { source_path: fileOrPayload.path, filename: fileOrPayload.name };
-          } else {
-            const buf = await fileOrPayload.arrayBuffer();
-            payload = {
-              filename: fileOrPayload.name || 'pasted.png',
-              bytes_base64: bytesToBase64(new Uint8Array(buf)),
-            };
-          }
-        } else {
-          payload = fileOrPayload;
-        }
-        const receipt = await transport.uploadAsset(payload);
+        const receipt = await uploadImageWithFallback(fileOrPayload, (p) => transport.uploadAsset(p));
         if (!receipt?.ok || !receipt.path) {
           onStatus?.(`插图失败 · ${receipt?.error ?? '上传失败'}`, true);
           continue;
         }
         const imgNode = {
           type: 'docImage',
-          attrs: { src: receipt.path, alt: '', title: '', width: null },
+          attrs: { src: receipt.path, alt: '', title: '' },
         };
         if (sourceMode) {
           const s = sourceTextarea.selectionStart;
@@ -668,7 +796,7 @@ export function createEditor({
           const target = list[activeIndex];
           if (!target) return false;
           if (typeof onAcceptSuggestion === 'function') onAcceptSuggestion(target.id);
-          else dispatchAcceptPmSuggestion(this.editor.view, target.id);
+          else acceptSuggestionLocal(target.id);
           return true;
         },
         'Alt-Backspace': () => {
@@ -737,12 +865,14 @@ export function createEditor({
       ...createTableExtensions(),
       createDocImageExtension({
         resolveImageUrl: typeof transport?.imageUrl === 'function' ? transport.imageUrl : null,
-        getAssetVersion: (path) => assetVersions.get(path) ?? '',
         storageKey: docKey ? `planners-note-imgw:${docKey}` : null,
       }),
       createCodeMermaidExtension(),
-      CalloutNode,
+      createCalloutExtension({
+        storageKey: docKey ? `planners-note-callout:${docKey}` : null,
+      }),
       FrontmatterNode,
+      LinkRefDefNode,
       BlockUidExtension,
       createNaturalKeyboardExtension({
         onOpenLinkPopover: () => linkPopover.open(),
@@ -778,14 +908,23 @@ export function createEditor({
     },
     onUpdate: ({ transaction }) => {
       const isRemote = Boolean(transaction.getMeta('remoteSync'));
-      if (!isRemote && transaction.docChanged) {
+      const statusSteps = transaction.steps.filter((s) => s instanceof SuggestionStatusStep);
+      const hasContentChange = transaction.steps.some((s) => !(s instanceof SuggestionStatusStep));
+      if (!isRemote && statusSteps.length > 0) {
+        for (const step of statusSteps) {
+          pendingSuggestionOps.set(step.id, step.status);
+        }
+      }
+      if (!isRemote && hasContentChange) {
         localChangeCounter += 1;
         localRevision += 1;
+        scheduleAutosave();
+      } else if (!isRemote && statusSteps.length > 0 && !transaction.getMeta('history$')) {
         scheduleAutosave();
       }
       let nextOutline = cachedOutline;
       let outlineChanged = false;
-      if (transaction.docChanged) {
+      if (hasContentChange) {
         nextOutline = outlineOfPm(editor.state.doc);
         const nextSig = nextOutline.map((h) => `${h.level}:${h.text}`).join('|');
         outlineChanged = nextSig !== prevOutlineSignature;
@@ -798,7 +937,7 @@ export function createEditor({
       tableToolbar.update();
       searchCtrl.syncCount();
       emitActiveSuggestionState();
-      if (transaction.docChanged) scheduleWordCount();
+      if (hasContentChange) scheduleWordCount();
     },
     onSelectionUpdate: () => {
       notifyCursorAndSelection(false);
@@ -870,12 +1009,17 @@ export function createEditor({
 
   const rejectSuggestionLocal = (id) => {
     if (destroyed || readOnlySuperseded || sourceMode) return false;
+    const pushedStep = dispatchRejectPmSuggestion(editor.view, id);
+    if (pushedStep) {
+      emitActiveSuggestionState();
+      return true;
+    }
     const tr = editor.state.tr
       .setMeta(suggestionsPluginKey, { statusPatch: { id, status: 'rejected' } })
       .setMeta('addToHistory', false);
     editor.view.dispatch(tr);
     emitActiveSuggestionState();
-    return true;
+    return false;
   };
 
   const revealPmRange = (pmFrom, pmTo = pmFrom, { focus = true, flash = true } = {}) => {
@@ -939,7 +1083,30 @@ export function createEditor({
       const { from, to } = editor.state.selection;
       return capturePmAnchor(editor.state, from, to, getSerializedContent());
     },
-    flushSync: () => enqueueSync({ immediateRefresh: true }),
+    flushSync: (opts = {}) => {
+      if (Array.isArray(opts?.suggestionOps)) {
+        for (const op of opts.suggestionOps) {
+          if (op && typeof op.id === 'string' && typeof op.status === 'string') {
+            pendingSuggestionOps.set(op.id, op.status);
+          }
+        }
+      }
+      clearTimeout(saveTimer);
+      saveTimer = null;
+      return enqueueSync({ immediateRefresh: true });
+    },
+    getPendingSuggestionOps: () => new Map(pendingSuggestionOps),
+    clearPendingSuggestionOps: (ops = null) => {
+      if (!ops) {
+        pendingSuggestionOps.clear();
+        return;
+      }
+      for (const op of ops) {
+        if (pendingSuggestionOps.get(op.id) === op.status) {
+          pendingSuggestionOps.delete(op.id);
+        }
+      }
+    },
     applyRemoteContent,
     setReadOnlySuperseded: (val) => {
       readOnlySuperseded = Boolean(val);
@@ -1023,14 +1190,14 @@ export function createEditor({
       }
       return false;
     },
-    revealNoteAnchor: (note) => {
+    revealNoteAnchor: (note, { focus = true } = {}) => {
       if (destroyed || editor.isDestroyed || !note) return false;
       if (sourceMode) toggleSourceMode(false);
       const st = suggestionsPluginKey.getState(editor.state);
       const nt = st?.notesTargets?.find((n) => n.id === note?.id);
-      if (nt) return revealPmRange(nt.pmFrom, nt.pmTo, { focus: true, flash: true });
+      if (nt) return revealPmRange(nt.pmFrom, nt.pmTo, { focus, flash: true });
       const hit = resolveAnchorInPm(editor.state.doc, note);
-      if (hit) return revealPmRange(hit.pmFrom, hit.pmTo, { focus: true, flash: true });
+      if (hit) return revealPmRange(hit.pmFrom, hit.pmTo, { focus, flash: true });
       return false;
     },
     computeHeadingSubtreeIndices: (blockIdx) => computeHeadingSubtreeIndices(editor.state.doc, blockIdx),

@@ -21,8 +21,8 @@ function buildEditorContentHtml(editor, { inlineStyles = false } = {}) {
   const frag = serializer.serializeFragment(editor.state.doc.content);
   host.append(frag);
 
-  // Strip frontmatter blocks from exported reading view
-  host.querySelectorAll('.pm-frontmatter-card').forEach((el) => el.remove());
+  // Strip frontmatter & link reference definition badges from exported reading view
+  host.querySelectorAll('.pm-frontmatter-card, .pm-link-ref-def').forEach((el) => el.remove());
 
   if (inlineStyles) {
     const apply = (sel, css) => {
@@ -45,7 +45,11 @@ function buildEditorContentHtml(editor, { inlineStyles = false } = {}) {
     apply('hr', 'border:0;border-top:1px solid #E5E7EB;margin:18px 0;');
   }
 
-  return host.innerHTML;
+  return host.innerHTML.replace(/<img\b([^>]*?)\sdata-src="([^"]+)"([^>]*)>/g, (match, before, dataSrc, after) => (
+    /\bsrc=/.test(before) || /\bsrc=/.test(after)
+      ? match
+      : `<img${before} src="${dataSrc}"${after}>`
+  ));
 }
 
 export async function copyRichHtml(editor, snapshotStore) {

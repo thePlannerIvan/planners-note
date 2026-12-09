@@ -231,11 +231,16 @@ test('runCommand rejects superseded session across all mutating routes', async (
     for (const [route, body] of [
       ['sync', { ...authA, content: '# x\n' }],
       ['note_add', { ...authA, text: 'hi', scope: 'doc' }],
-      ['cmdk', { ...authA, prompt: 'fix' }],
+      ['note_update', { ...authA, id: 'n_1', text: 'hi2' }],
+      ['note_delete', { ...authA, id: 'n_1' }],
+      ['note_reopen', { ...authA, id: 'n_1' }],
+      ['note_submit', { ...authA }],
+      ['flags_verify', { ...authA, ids: [] }],
       ['suggest_decide', { ...authA, id: 's_1', decision: 'reject' }],
       ['suggest_accept_all', { ...authA }],
       ['restore', { ...authA, id: 'bad' }],
       ['asset_upload', { ...authA, filename: 'x.png', bytes_base64: '' }],
+      ['heartbeat', { ...authA, role: 'client' }],
     ]) {
       const r = await runCommand(surface, { route, body }, { browser: true });
       assert.equal(r.ok, false, `Expected failure on ${route}`);

@@ -17,10 +17,10 @@
     suggestions: '/api/suggestions',
     suggest_decide: '/api/suggest/decide',
     suggest_accept_all: '/api/suggest/accept-all',
-    cmdk: '/api/cmdk',
     flags_verify: '/api/flags/verify',
     notes: '/api/notes',
     note_add: '/api/note',
+    note_update: '/api/note/update',
     note_delete: '/api/note/delete',
     note_reopen: '/api/note/reopen',
     note_submit: '/api/note/submit',
@@ -49,7 +49,8 @@
     if (!receipt || typeof receipt !== 'object') receipt = {};
     if (typeof receipt.ok !== 'boolean') receipt.ok = response.ok;
     if (!response.ok) receipt.ok = false;
-    receipt.status = response.status;
+    receipt.http_status = response.status;
+    if (typeof receipt.status !== 'string') receipt.status = response.status;
     return receipt;
   }
 
@@ -74,10 +75,11 @@
       suggestions: () => httpJson(ROUTES.suggestions),
       decideSuggestion: (body) => send('suggest_decide', body),
       acceptAllSuggestions: (body) => send('suggest_accept_all', body),
-      cmdk: (body) => send('cmdk', body),
       flagsVerify: (body) => send('flags_verify', body),
       notes: () => httpJson(ROUTES.notes),
       addNote: (body) => send('note_add', body),
+      noteUpdate: (body) => send('note_update', body),
+      updateNote: (body) => send('note_update', body),
       deleteNote: (body) => send('note_delete', body),
       reopenNote: (body) => send('note_reopen', body),
       submitNotes: (body) => send('note_submit', body),
@@ -142,10 +144,11 @@
       suggestions: () => send('suggestions'),
       decideSuggestion: (body) => send('suggest_decide', body),
       acceptAllSuggestions: (body) => send('suggest_accept_all', body),
-      cmdk: (body) => dispatchWithWake('cmdk', body),
       flagsVerify: (body) => dispatchWithWake('flags_verify', body),
       notes: () => send('notes'),
       addNote: (body) => send('note_add', body),
+      noteUpdate: (body) => send('note_update', body),
+      updateNote: (body) => send('note_update', body),
       deleteNote: (body) => send('note_delete', body),
       reopenNote: (body) => send('note_reopen', body),
       submitNotes: (body) => dispatchWithWake('note_submit', body),

@@ -1,10 +1,50 @@
 /**
- * Fence-free CodeBlock + Lowlight Syntax Highlight + Hover Language Dropdown & Copy Icon + Offline Mermaid SVG Diagrams.
+ * Fence-free CodeBlock + 12-Language Lowlight Syntax Highlight (graceful plain-text fallback)
+ * + Hover Language Dropdown & Copy Icon + On-Demand Offline/HTTP Mermaid SVG Diagrams.
  */
-import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight';
-import { common, createLowlight } from 'lowlight';
+import CodeBlock from '@tiptap/extension-code-block';
+import { Plugin, PluginKey } from '@tiptap/pm/state';
+import { Decoration, DecorationSet } from '@tiptap/pm/view';
+import { createLowlight } from 'lowlight';
+import bash from 'highlight.js/lib/languages/bash';
+import css from 'highlight.js/lib/languages/css';
+import diff from 'highlight.js/lib/languages/diff';
+import go from 'highlight.js/lib/languages/go';
+import javascript from 'highlight.js/lib/languages/javascript';
+import json from 'highlight.js/lib/languages/json';
+import markdown from 'highlight.js/lib/languages/markdown';
+import python from 'highlight.js/lib/languages/python';
+import sql from 'highlight.js/lib/languages/sql';
+import typescript from 'highlight.js/lib/languages/typescript';
+import xml from 'highlight.js/lib/languages/xml';
+import yaml from 'highlight.js/lib/languages/yaml';
+import { UI_ICONS } from '../ui-utils.js';
 
-const lowlight = createLowlight(common);
+export const codeHighlightLowlight = createLowlight({
+  javascript,
+  typescript,
+  python,
+  bash,
+  json,
+  yaml,
+  xml,
+  css,
+  sql,
+  markdown,
+  diff,
+  go,
+});
+
+codeHighlightLowlight.registerAlias({
+  javascript: ['js', 'jsx'],
+  typescript: ['ts', 'tsx'],
+  python: ['py'],
+  bash: ['sh', 'shell', 'zsh'],
+  yaml: ['yml'],
+  xml: ['html', 'svg'],
+  markdown: ['md'],
+  go: ['golang'],
+});
 
 const LANGUAGES = [
   ['', '纯文本'],
@@ -20,23 +60,195 @@ const LANGUAGES = [
   ['markdown', 'Markdown'],
   ['mermaid', 'Mermaid 图表'],
   ['go', 'Go'],
-  ['rust', 'Rust'],
   ['diff', 'Diff'],
 ];
 
-const ICON_COPY = '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M3 11V3.5A1.5 1.5 0 0 1 4.5 2H11"/></svg>';
-const ICON_CHECK = '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg>';
-const ICON_CODE = '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5.5 4.5-3.5 3.5 3.5 3.5M10.5 4.5 14 8l-3.5 3.5"/></svg>';
+const codeHighlightKey = new PluginKey('pmCodeHighlight');
 
-function isDarkThemeActive() {
+function collectHighlightSpans(nodes, inheritedClasses = [], out = []) {
+  for (const node of nodes ?? []) {
+    const classes = node.properties?.className
+      ? [...inheritedClasses, ...node.properties.className]
+      : inheritedClasses;
+    if (Array.isArray(node.children)) {
+      collectHighlightSpans(node.children, classes, out);
+    } else if (typeof node.value === 'string' && node.value.length > 0) {
+      out.push({ text: node.value, classes });
+    }
+  }
+  return out;
+}
+
+/**
+ * Highlight ONLY explicitly registered languages (12 core + aliases).
+ * Unregistered languages (e.g. rust, haskell, mermaid, plaintext) gracefully emit
+ * ZERO highlight decorations so they render as clean monospace plain text without throwing.
+ */
+export function buildCodeHighlightDecorations(doc, nodeName = 'codeBlock') {
+  const decos = [];
+  doc.descendants((node, pos) => {
+    if (node.type.name !== nodeName) return true;
+    const rawLang = (node.attrs?.language || '').trim().toLowerCase();
+    if (!rawLang || rawLang === 'mermaid' || !codeHighlightLowlight.registered(rawLang)) {
+      return false;
+    }
+    const text = node.textContent ?? '';
+    if (!text) return false;
+    try {
+      const tree = codeHighlightLowlight.highlight(rawLang, text);
+      let from = pos + 1;
+      for (const span of collectHighlightSpans(tree?.children)) {
+        const to = from + span.text.length;
+        if (span.classes.length > 0) {
+          decos.push(Decoration.inline(from, to, { class: span.classes.join(' ') }));
+        }
+        from = to;
+      }
+    } catch {
+      // Graceful fallback to clean monospace plain text
+    }
+    return false;
+  });
+  return decos.length > 0 ? DecorationSet.create(doc, decos) : DecorationSet.empty;
+}
+
+function collectCodeBlocks(doc, nodeName) {
+  const list = [];
+  doc.descendants((node, pos) => {
+    if (node.type.name === nodeName) {
+      list.push({ node, pos });
+      return false;
+    }
+    return true;
+  });
+  return list;
+}
+
+function createCodeHighlightPlugin(nodeName = 'codeBlock') {
+  return new Plugin({
+    key: codeHighlightKey,
+    state: {
+      init(_config, state) {
+        return { decos: buildCodeHighlightDecorations(state.doc, nodeName) };
+      },
+      apply(tr, prev, oldState, newState) {
+        if (!tr.docChanged) return prev;
+        const oldBlocks = collectCodeBlocks(oldState.doc, nodeName);
+        const newBlocks = collectCodeBlocks(newState.doc, nodeName);
+        if (oldBlocks.length === 0 && newBlocks.length === 0) {
+          return prev.decos === DecorationSet.empty ? prev : { decos: DecorationSet.empty };
+        }
+        if (
+          oldBlocks.length === newBlocks.length
+          && oldBlocks.every((b, i) => b.node === newBlocks[i].node)
+        ) {
+          return { decos: prev.decos.map(tr.mapping, newState.doc) };
+        }
+        return { decos: buildCodeHighlightDecorations(newState.doc, nodeName) };
+      },
+    },
+    props: {
+      decorations(state) {
+        return codeHighlightKey.getState(state)?.decos ?? DecorationSet.empty;
+      },
+    },
+  });
+}
+
+// ── On-Demand Mermaid Engine Loader (Singleton Promise) ──
+
+let mermaidLoadPromise = null;
+
+export function isOfflineMermaidOmitted() {
+  if (typeof document !== 'undefined') {
+    const meta = document.querySelector?.('meta[name="planners-note-mermaid"]');
+    if (meta?.getAttribute('content') === 'omitted') return true;
+  }
+  if (typeof globalThis.ReviewBridge !== 'undefined') return true;
+  if (typeof location !== 'undefined' && location.protocol && !/^https?:$/i.test(location.protocol)) {
+    return true;
+  }
+  return false;
+}
+
+export function loadMermaidEngine() {
+  if (globalThis.PlannersMermaid && typeof globalThis.PlannersMermaid.render === 'function') {
+    return Promise.resolve(globalThis.PlannersMermaid);
+  }
+  if (isOfflineMermaidOmitted() || typeof document === 'undefined' || !document.head) {
+    return Promise.resolve(null);
+  }
+  if (!mermaidLoadPromise) {
+    mermaidLoadPromise = new Promise((resolve) => {
+      const existing = document.querySelector('script[data-planners-mermaid-loader]');
+      if (existing) {
+        existing.addEventListener('load', () => resolve(globalThis.PlannersMermaid ?? null), { once: true });
+        existing.addEventListener('error', () => { mermaidLoadPromise = null; resolve(null); }, { once: true });
+        return;
+      }
+      const script = document.createElement('script');
+      script.src = '/mermaid.bundle.js';
+      script.async = true;
+      script.dataset.plannersMermaidLoader = '1';
+      script.onload = () => {
+        const mmd = globalThis.PlannersMermaid;
+        if (mmd && typeof mmd.render === 'function') {
+          resolve(mmd);
+        } else {
+          mermaidLoadPromise = null;
+          resolve(null);
+        }
+      };
+      script.onerror = () => {
+        script.remove();
+        mermaidLoadPromise = null;
+        resolve(null);
+      };
+      document.head.append(script);
+    });
+  }
+  return mermaidLoadPromise;
+}
+
+export function isDarkThemeActive() {
   if (typeof document === 'undefined') return false;
   if (document.body?.hasAttribute('data-ds-dark-theme')) return true;
   if (document.body?.hasAttribute('data-ds-light-theme')) return false;
   return Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches);
 }
 
+export function createMermaidReloadFallback(ownerDoc = document, { compact = false } = {}) {
+  const box = ownerDoc.createElement('div');
+  box.className = compact ? 'pm-mermaid-fallback is-compact' : 'pm-mermaid-fallback';
+  const msg = ownerDoc.createElement('span');
+  msg.className = 'pm-mermaid-fallback-text';
+  msg.textContent = compact ? '当前审阅面未内置图表引擎' : '当前离线审阅面未内置图表引擎，源码可直接编辑';
+  const btn = ownerDoc.createElement('button');
+  btn.type = 'button';
+  btn.className = 'pm-mermaid-reload-btn';
+  btn.textContent = '重载页面以渲染图表';
+  btn.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  btn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    globalThis.location?.reload?.();
+  });
+  box.append(msg, btn);
+  return box;
+}
+
 export function createCodeMermaidExtension() {
-  return CodeBlockLowlight.extend({
+  return CodeBlock.extend({
+    addProseMirrorPlugins() {
+      return [
+        ...(this.parent?.() ?? []),
+        createCodeHighlightPlugin(this.name),
+      ];
+    },
+
     addKeyboardShortcuts() {
       return {
         ...this.parent?.(),
@@ -51,6 +263,7 @@ export function createCodeMermaidExtension() {
       return ({ node, getPos, editor }) => {
         let currentNode = node;
         let editingMermaid = false;
+        let mermaidUnavailable = false;
         let renderTimer = null;
         let renderSeq = 0;
 
@@ -75,14 +288,14 @@ export function createCodeMermaidExtension() {
         const mermaidToggleBtn = document.createElement('button');
         mermaidToggleBtn.type = 'button';
         mermaidToggleBtn.className = 'pm-icon-btn pm-code-mermaid-toggle';
-        mermaidToggleBtn.innerHTML = ICON_CODE;
+        mermaidToggleBtn.innerHTML = UI_ICONS.code;
         mermaidToggleBtn.title = '编辑图表源码';
         mermaidToggleBtn.setAttribute('aria-label', '编辑 Mermaid 源码');
 
         const copyBtn = document.createElement('button');
         copyBtn.type = 'button';
         copyBtn.className = 'pm-icon-btn pm-code-copy-btn';
-        copyBtn.innerHTML = ICON_COPY;
+        copyBtn.innerHTML = UI_ICONS.copy;
         copyBtn.title = '复制代码';
         copyBtn.setAttribute('aria-label', '复制代码');
 
@@ -117,10 +330,11 @@ export function createCodeMermaidExtension() {
           const isMermaid = lang === 'mermaid';
           wrap.classList.toggle('is-mermaid', isMermaid);
           wrap.classList.toggle('is-mermaid-editing', isMermaid && editingMermaid);
-          mermaidToggleBtn.hidden = !isMermaid;
+          wrap.classList.toggle('is-mermaid-unavailable', isMermaid && mermaidUnavailable);
+          mermaidToggleBtn.hidden = !isMermaid || mermaidUnavailable;
           mermaidStage.hidden = !isMermaid;
           mermaidToggleBtn.title = editingMermaid ? '完成编辑' : '编辑图表源码';
-          mermaidToggleBtn.innerHTML = editingMermaid ? ICON_CHECK : ICON_CODE;
+          mermaidToggleBtn.innerHTML = editingMermaid ? UI_ICONS.check : UI_ICONS.code;
         };
 
         const renderMermaidDiagram = async () => {
@@ -128,16 +342,30 @@ export function createCodeMermaidExtension() {
           if (lang !== 'mermaid') return;
           const source = currentNode.textContent.trim();
           if (!source) {
+            mermaidUnavailable = false;
+            syncLangUI();
             mermaidStage.innerHTML = '<div class="pm-mermaid-empty">Mermaid 图表（点击右上角图标编写源码）</div>';
-            return;
-          }
-          const mmd = globalThis.PlannersMermaid;
-          if (!mmd || typeof mmd.render !== 'function') {
-            mermaidStage.textContent = source;
             return;
           }
           renderSeq += 1;
           const mySeq = renderSeq;
+          let mmd = globalThis.PlannersMermaid;
+          if (!mmd || typeof mmd.render !== 'function') {
+            if (!isOfflineMermaidOmitted()) {
+              mermaidStage.innerHTML = '<div class="pm-mermaid-loading">正在加载图表引擎…</div>';
+            }
+            mmd = await loadMermaidEngine();
+            if (mySeq !== renderSeq || !wrap.isConnected) return;
+          }
+          if (!mmd || typeof mmd.render !== 'function') {
+            mermaidUnavailable = true;
+            syncLangUI();
+            mermaidStage.classList.remove('is-error');
+            mermaidStage.replaceChildren(createMermaidReloadFallback(document));
+            return;
+          }
+          mermaidUnavailable = false;
+          syncLangUI();
           const renderId = `pmd-mmd-${Math.random().toString(36).slice(2, 8)}-${mySeq}`;
           try {
             const res = await mmd.render(renderId, source, isDarkThemeActive());
@@ -183,6 +411,7 @@ export function createCodeMermaidExtension() {
         });
 
         mermaidStage.addEventListener('dblclick', (e) => {
+          if (mermaidUnavailable) return;
           e.preventDefault();
           editingMermaid = true;
           syncLangUI();
@@ -211,11 +440,11 @@ export function createCodeMermaidExtension() {
             document.execCommand('copy');
             ta.remove();
           }
-          copyBtn.innerHTML = ICON_CHECK;
+          copyBtn.innerHTML = UI_ICONS.check;
           copyBtn.classList.add('is-copied');
           setTimeout(() => {
             if (copyBtn.isConnected) {
-              copyBtn.innerHTML = ICON_COPY;
+              copyBtn.innerHTML = UI_ICONS.copy;
               copyBtn.classList.remove('is-copied');
             }
           }, 1500);
@@ -243,7 +472,10 @@ export function createCodeMermaidExtension() {
             return true;
           },
           stopEvent(event) {
-            return event.target === langSelect || copyBtn.contains(event.target) || mermaidToggleBtn.contains(event.target);
+            return event.target === langSelect
+              || copyBtn.contains(event.target)
+              || mermaidToggleBtn.contains(event.target)
+              || Boolean(event.target?.closest?.('.pm-mermaid-reload-btn'));
           },
           ignoreMutation(mutation) {
             return !code.contains(mutation.target);
@@ -254,5 +486,5 @@ export function createCodeMermaidExtension() {
         };
       };
     },
-  }).configure({ lowlight });
+  });
 }

@@ -5,8 +5,7 @@
  * - Supports error fallback + retry & relative asset URL resolution
  */
 import { Node } from '@tiptap/core';
-
-const ICON_ZOOM = '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3M7 5v4M5 7h4"/></svg>';
+import { UI_ICONS } from '../ui-utils.js';
 
 function getStorage() {
   try {
@@ -48,23 +47,10 @@ function saveWidthMap(storageKey, widthMap) {
   }
 }
 
-function parsePxWidth(el) {
-  const raw = el?.style?.width || el?.getAttribute?.('width') || '';
-  if (!raw) return null;
-  const trimmed = String(raw).trim();
-  const pxMatch = trimmed.match(/^(\d+(?:\.\d+)?)\s*px$/i);
-  if (pxMatch) {
-    const n = Math.round(Number(pxMatch[1]));
-    return Number.isFinite(n) && n > 0 ? n : null;
-  }
-  if (/^\d+$/.test(trimmed)) {
-    const n = Number(trimmed);
-    return Number.isFinite(n) && n > 0 ? n : null;
-  }
-  return null;
-}
-
-export function createDocImageExtension({ resolveImageUrl, getAssetVersion, storageKey = null } = {}) {
+export function createDocImageExtension({
+  resolveImageUrl,
+  storageKey = null,
+} = {}) {
   let widthMap = loadWidthMap(storageKey);
 
   const loadWidth = (src) => {
@@ -75,7 +61,8 @@ export function createDocImageExtension({ resolveImageUrl, getAssetVersion, stor
 
   const persistWidth = (src, width) => {
     if (!src || typeof width !== 'number' || !Number.isFinite(width) || width <= 0) return;
-    widthMap = { ...widthMap, [src]: Math.round(width) };
+    const rounded = Math.round(width);
+    widthMap = { ...widthMap, [src]: rounded };
     saveWidthMap(storageKey, widthMap);
   };
 
@@ -91,19 +78,17 @@ export function createDocImageExtension({ resolveImageUrl, getAssetVersion, stor
         src: { default: '' },
         alt: { default: '' },
         title: { default: '' },
-        width: { default: null },
       };
     },
 
     parseHTML() {
       return [
         {
-          tag: 'img[src]',
+          tag: 'img[data-src], img[src]',
           getAttrs: (el) => ({
-            src: el.getAttribute('src') || '',
+            src: el.getAttribute('data-src') || el.getAttribute('src') || '',
             alt: el.getAttribute('alt') || '',
             title: el.getAttribute('title') || '',
-            width: parsePxWidth(el),
           }),
         },
         {
@@ -111,10 +96,9 @@ export function createDocImageExtension({ resolveImageUrl, getAssetVersion, stor
           getAttrs: (el) => {
             const img = el.querySelector('img');
             return {
-              src: img?.getAttribute('src') || '',
+              src: el.getAttribute('data-src') || img?.getAttribute('data-src') || img?.getAttribute('src') || '',
               alt: img?.getAttribute('alt') || '',
               title: img?.getAttribute('title') || '',
-              width: parsePxWidth(img) ?? parsePxWidth(el),
             };
           },
         },
@@ -122,12 +106,14 @@ export function createDocImageExtension({ resolveImageUrl, getAssetVersion, stor
     },
 
     renderHTML({ HTMLAttributes }) {
-      const rawW = HTMLAttributes.width ?? loadWidth(HTMLAttributes.src);
+      const rawSrc = HTMLAttributes.src || '';
+      const rawW = loadWidth(rawSrc);
       const w = typeof rawW === 'number' && Number.isFinite(rawW) && rawW > 0 ? Math.round(rawW) : null;
+      const isDirectUrl = /^(?:https?:|data:|blob:|\/asset\?)/i.test(rawSrc);
       return [
         'img',
         {
-          src: HTMLAttributes.src,
+          ...(isDirectUrl ? { src: rawSrc } : { 'data-src': rawSrc }),
           alt: HTMLAttributes.alt || '',
           ...(HTMLAttributes.title ? { title: HTMLAttributes.title } : {}),
           ...(w ? { style: `width: ${w}px; max-width: 100%; height: auto;` } : {}),
@@ -145,7 +131,7 @@ export function createDocImageExtension({ resolveImageUrl, getAssetVersion, stor
 
         const frame = document.createElement('div');
         frame.className = 'pm-image-frame';
-        const initialWidth = node.attrs.width ?? loadWidth(node.attrs.src);
+        const initialWidth = loadWidth(node.attrs.src);
         if (initialWidth) {
           frame.style.width = `${initialWidth}px`;
         }
@@ -161,7 +147,7 @@ export function createDocImageExtension({ resolveImageUrl, getAssetVersion, stor
         zoomBtn.className = 'pm-image-zoom-btn';
         zoomBtn.title = '放大查看';
         zoomBtn.setAttribute('aria-label', '放大查看图片');
-        zoomBtn.innerHTML = ICON_ZOOM;
+        zoomBtn.innerHTML = UI_ICONS.zoom;
 
         const resizeHandle = document.createElement('div');
         resizeHandle.className = 'pm-image-resize-handle';
@@ -190,7 +176,6 @@ export function createDocImageExtension({ resolveImageUrl, getAssetVersion, stor
         let attempt = 0;
         const loadSrc = () => {
           const path = currentNode.attrs.src || '';
-          const version = typeof getAssetVersion === 'function' ? getAssetVersion(path) : '';
           reason.textContent = `未能加载 · ${path}`;
           if (!path) {
             figure.classList.add('is-failed');
@@ -203,7 +188,7 @@ export function createDocImageExtension({ resolveImageUrl, getAssetVersion, stor
             return;
           }
           if (typeof resolveImageUrl === 'function') {
-            const stamp = attempt ? `${version || ''}-r${attempt}` : (version || '');
+            const stamp = attempt ? `-r${attempt}` : '';
             Promise.resolve(resolveImageUrl(path, stamp))
               .then((url) => {
                 if (!url) throw Error('empty');
@@ -260,7 +245,7 @@ export function createDocImageExtension({ resolveImageUrl, getAssetVersion, stor
           openLightbox();
         });
 
-        // Smooth drag width resize (updates non-dirty `width` attr)
+        // Smooth drag width resize (strictly client-local view state; NEVER mutates PM doc)
         resizeHandle.addEventListener('mousedown', (e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -280,14 +265,6 @@ export function createDocImageExtension({ resolveImageUrl, getAssetVersion, stor
             window.removeEventListener('mousemove', onMove);
             window.removeEventListener('mouseup', onUp);
             persistWidth(currentNode.attrs.src, latestWidth);
-            if (typeof getPos === 'function') {
-              const pos = getPos();
-              if (Number.isInteger(pos)) {
-                editor.view.dispatch(
-                  editor.state.tr.setNodeMarkup(pos, undefined, { ...currentNode.attrs, width: latestWidth }),
-                );
-              }
-            }
           };
           window.addEventListener('mousemove', onMove);
           window.addEventListener('mouseup', onUp);
@@ -335,7 +312,7 @@ export function createDocImageExtension({ resolveImageUrl, getAssetVersion, stor
               caption.value = updatedNode.attrs.alt || '';
             }
             figure.classList.toggle('is-empty-caption', !(updatedNode.attrs.alt || '').trim());
-            const nextWidth = updatedNode.attrs.width ?? loadWidth(updatedNode.attrs.src);
+            const nextWidth = loadWidth(updatedNode.attrs.src);
             if (nextWidth) {
               frame.style.width = `${nextWidth}px`;
             } else {

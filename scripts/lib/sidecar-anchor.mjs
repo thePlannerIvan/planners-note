@@ -5,24 +5,108 @@
  *   Tier 3: headingPath + n-gram candidate pruning + semi-global Levenshtein
  *   Else:   `stale` (retains original anchor context for human comparison)
  */
+import { createHash } from 'node:crypto';
 import { parseDocument } from './markdown.mjs';
 
 const CONTEXT_LEN = 48;
+const TIER3_CACHE_MAX = 512;
+const DOC_SHA_CACHE_MAX = 16;
+const tier3Cache = new Map();
+const docShaCache = new Map();
+let tier3CacheHits = 0;
+let tier3CacheMisses = 0;
+
+function sha256Str(str) {
+  return createHash('sha256').update(str).digest('hex');
+}
+
+function docShaOf(raw, parsedDoc = null) {
+  if (typeof parsedDoc?.sha256 === 'string' && parsedDoc.sha256) return parsedDoc.sha256;
+  const hit = docShaCache.get(raw);
+  if (hit) {
+    docShaCache.delete(raw);
+    docShaCache.set(raw, hit);
+    return hit;
+  }
+  const digest = sha256Str(raw);
+  docShaCache.set(raw, digest);
+  if (docShaCache.size > DOC_SHA_CACHE_MAX) {
+    docShaCache.delete(docShaCache.keys().next().value);
+  }
+  return digest;
+}
+
+function anchorHashOf(anchor) {
+  const path = Array.isArray(anchor.headingPath) ? anchor.headingPath.join('\x1f') : '';
+  return sha256Str([
+    anchor.exact ?? '',
+    anchor.prefix ?? '',
+    anchor.suffix ?? '',
+    anchor.blockHash ?? '',
+    anchor.prevBlockHash ?? '',
+    anchor.nextBlockHash ?? '',
+    path,
+  ].join('\0')).slice(0, 24);
+}
+
+function tier3CacheGet(key) {
+  const hit = tier3Cache.get(key);
+  if (!hit) {
+    tier3CacheMisses += 1;
+    return null;
+  }
+  tier3Cache.delete(key);
+  tier3Cache.set(key, hit);
+  tier3CacheHits += 1;
+  return { ...hit };
+}
+
+function tier3CacheSet(key, value) {
+  const stored = { ...value };
+  if (tier3Cache.has(key)) tier3Cache.delete(key);
+  tier3Cache.set(key, stored);
+  if (tier3Cache.size > TIER3_CACHE_MAX) {
+    tier3Cache.delete(tier3Cache.keys().next().value);
+  }
+  return { ...stored };
+}
+
+export function clearAnchorCache() {
+  tier3Cache.clear();
+  docShaCache.clear();
+  tier3CacheHits = 0;
+  tier3CacheMisses = 0;
+}
+
+export function getAnchorCacheStats() {
+  return {
+    size: tier3Cache.size,
+    max: TIER3_CACHE_MAX,
+    hits: tier3CacheHits,
+    misses: tier3CacheMisses,
+  };
+}
 
 export function captureAnchor(docRaw, from, to, parsedDoc = null) {
   const raw = typeof docRaw === 'string' ? docRaw : '';
   const start = Math.max(0, Math.min(raw.length, Number(from) || 0));
   const end = Math.max(start, Math.min(raw.length, Number(to) || start));
   const parsed = parsedDoc ?? parseDocument(raw);
-  const block = parsed.blocks.find((b) => start >= b.from && start <= b.to)
-    ?? parsed.blocks.find((b) => end >= b.from && end <= b.to)
-    ?? null;
+  let blockIdx = parsed.blocks.findIndex((b) => start >= b.from && start <= b.to);
+  if (blockIdx === -1) blockIdx = parsed.blocks.findIndex((b) => end >= b.from && end <= b.to);
+  const block = blockIdx >= 0 ? parsed.blocks[blockIdx] : null;
+  const prevBlockHash = blockIdx > 0 ? parsed.blocks[blockIdx - 1].blockHash : '';
+  const nextBlockHash = blockIdx >= 0 && blockIdx + 1 < parsed.blocks.length
+    ? parsed.blocks[blockIdx + 1].blockHash
+    : '';
   return {
     headingPath: block?.headingPath ? [...block.headingPath] : [],
     exact: raw.slice(start, end),
     prefix: raw.slice(Math.max(0, start - CONTEXT_LEN), start),
     suffix: raw.slice(end, Math.min(raw.length, end + CONTEXT_LEN)),
     blockHash: block?.blockHash ?? '',
+    ...(prevBlockHash ? { prevBlockHash } : {}),
+    ...(nextBlockHash ? { nextBlockHash } : {}),
   };
 }
 
@@ -80,27 +164,78 @@ function contextScoreAt(raw, pos, len, anchor) {
   };
 }
 
-function ngramOverlap(a, b) {
-  const n = a.length >= 3 && b.length >= 3 ? 3 : 2;
-  if (a.length < n || b.length < n) return a === b ? 1 : 0;
-  const grams = new Set();
-  for (let i = 0; i <= a.length - n; i += 1) grams.add(a.slice(i, i + n));
-  let hits = 0;
-  for (let i = 0; i <= b.length - n; i += 1) {
-    if (grams.has(b.slice(i, i + n))) hits += 1;
+/**
+ * Target-normalized multiset n-gram containment coefficient in `[0, 1]`.
+ * Unlike symmetric Dice, containment divides only by the target (`needle`) length so
+ * short phrases inside long paragraphs are never diluted (CE-1), and multiset consumption
+ * guarantees the score is strictly bounded within `[0, 1]` (CE-2).
+ */
+export function ngramContainment(haystack, needle) {
+  const h = String(haystack ?? '');
+  const q = String(needle ?? '');
+  if (!q || !h) return 0;
+  const n = q.length >= 24 ? 3 : 2;
+  if (q.length < n || h.length < n) return h.includes(q) ? 1 : 0;
+  const total = q.length - n + 1;
+  const need = new Map();
+  for (let i = 0; i <= q.length - n; i += 1) {
+    const g = q.slice(i, i + n);
+    need.set(g, (need.get(g) ?? 0) + 1);
   }
-  return (2 * hits) / ((a.length - n + 1) + (b.length - n + 1));
+  let matched = 0;
+  for (let i = 0; i <= h.length - n; i += 1) {
+    const g = h.slice(i, i + n);
+    const rem = need.get(g);
+    if (rem && rem > 0) {
+      need.set(g, rem - 1);
+      matched += 1;
+      if (matched === total) return 1;
+    }
+  }
+  return matched / total;
 }
 
 /**
- * Semi-global edit distance: finds substring `[start, end)` inside `text`
- * with minimal Levenshtein distance to `query`.
+ * Exact 1-gram character multiset lower bound:
+ * any edit alignment of `query` against a substring of `text` has `dist >= query.length - matchedChars`.
  */
-function bestFuzzySubstring(text, query) {
+function passesCharMultisetBound(text, query, maxDist) {
+  const m = query.length;
+  if (maxDist >= m) return true;
+  const need = new Map();
+  for (let i = 0; i < m; i += 1) {
+    const c = query.charCodeAt(i);
+    need.set(c, (need.get(c) ?? 0) + 1);
+  }
+  const minRequired = m - maxDist;
+  let matched = 0;
+  for (let j = 0; j < text.length; j += 1) {
+    const c = text.charCodeAt(j);
+    const rem = need.get(c);
+    if (rem && rem > 0) {
+      need.set(c, rem - 1);
+      matched += 1;
+      if (matched >= minRequired) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Banded & active-column pruned semi-global Levenshtein distance (`maxDist`):
+ * mathematically identical to full semi-global DP for every match with `dist <= maxDist`,
+ * while pruning unreachable left/right columns outside the active band `[prevFirst..prevLast]`.
+ */
+export function bestFuzzySubstring(text, query, maxDist = Infinity) {
   const m = query.length;
   const n = text.length;
   if (m === 0 || n === 0) return null;
 
+  const finiteBound = Number.isFinite(maxDist);
+  const limit = finiteBound ? Math.max(0, Math.floor(maxDist)) : m;
+  if (finiteBound && !passesCharMultisetBound(text, query, limit)) return null;
+
+  const INF = limit + 1;
   let prevCost = new Int32Array(n + 1);
   let currCost = new Int32Array(n + 1);
   let prevStart = new Int32Array(n + 1);
@@ -111,41 +246,89 @@ function bestFuzzySubstring(text, query) {
     prevStart[j] = j;
   }
 
+  let prevFirst = 0;
+  let prevLast = n;
+
   for (let i = 1; i <= m; i += 1) {
-    currCost[0] = i;
-    currStart[0] = 0;
     const qc = query.charCodeAt(i - 1);
-    for (let j = 1; j <= n; j += 1) {
-      const subCost = prevCost[j - 1] + (qc === text.charCodeAt(j - 1) ? 0 : 1);
-      const insCost = currCost[j - 1] + 1;
-      const delCost = prevCost[j] + 1;
+    const startJ = prevFirst > 0 ? prevFirst : 1;
+    let nextFirst = n + 1;
+    let nextLast = -1;
+
+    if (i <= limit) {
+      currCost[0] = i;
+      currStart[0] = 0;
+      nextFirst = 0;
+      nextLast = 0;
+    } else {
+      currCost[0] = INF;
+      currStart[0] = 0;
+    }
+    if (startJ > 1) {
+      currCost[startJ - 1] = INF;
+      currStart[startJ - 1] = startJ - 1;
+    }
+
+    const hardStopAfter = prevLast + 1;
+    for (let j = startJ; j <= n; j += 1) {
+      const diagCost = (j - 1 >= prevFirst && j - 1 <= prevLast) ? prevCost[j - 1] : INF;
+      const upCost = (j >= prevFirst && j <= prevLast) ? prevCost[j] : INF;
+      const leftCost = currCost[j - 1];
+
+      const subCost = diagCost + (qc === text.charCodeAt(j - 1) ? 0 : 1);
+      const delCost = upCost + 1;
+      const insCost = leftCost + 1;
+
+      let cellCost;
       if (subCost <= insCost && subCost <= delCost) {
-        currCost[j] = subCost;
+        cellCost = subCost;
         currStart[j] = prevStart[j - 1];
       } else if (delCost <= insCost) {
-        currCost[j] = delCost;
+        cellCost = delCost;
         currStart[j] = prevStart[j];
       } else {
-        currCost[j] = insCost;
+        cellCost = insCost;
         currStart[j] = currStart[j - 1];
       }
+
+      if (cellCost > limit) {
+        currCost[j] = INF;
+        if (j > hardStopAfter) break;
+      } else {
+        currCost[j] = cellCost;
+        if (nextFirst > j) nextFirst = j;
+        nextLast = j;
+      }
     }
+
+    if (nextFirst > nextLast) return null;
+    prevFirst = nextFirst;
+    prevLast = nextLast;
     [prevCost, currCost] = [currCost, prevCost];
     [prevStart, currStart] = [currStart, prevStart];
   }
 
   let bestEnd = 0;
+  let bestStart = 0;
   let bestDist = Infinity;
-  for (let j = 1; j <= n; j += 1) {
-    if (prevCost[j] < bestDist) {
-      bestDist = prevCost[j];
+  let bestSim = -1;
+  const scanFrom = Math.max(1, prevFirst);
+  const scanTo = Math.min(n, prevLast);
+  for (let j = scanFrom; j <= scanTo; j += 1) {
+    const dist = prevCost[j];
+    if (dist > limit) continue;
+    const start = prevStart[j];
+    const spanLen = Math.max(1, j - start);
+    const sim = 1 - dist / Math.max(m, spanLen);
+    if (sim > bestSim || (sim === bestSim && dist < bestDist)) {
+      bestSim = sim;
+      bestDist = dist;
       bestEnd = j;
+      bestStart = start;
     }
   }
-  const bestStart = prevStart[bestEnd];
-  const spanLen = Math.max(1, bestEnd - bestStart);
-  const similarity = 1 - bestDist / Math.max(m, spanLen);
-  return { start: bestStart, end: bestEnd, dist: bestDist, similarity };
+  if (bestSim < 0) return null;
+  return { start: bestStart, end: bestEnd, dist: bestDist, similarity: bestSim };
 }
 
 function slideWindows(text, windowSize, step) {
@@ -156,6 +339,23 @@ function slideWindows(text, windowSize, step) {
     if (off + windowSize >= text.length) break;
   }
   return windows;
+}
+
+function scoreTier1Candidate(raw, parsed, block, absFrom, len, anchor) {
+  let score = 0;
+  if (Array.isArray(anchor.headingPath) && anchor.headingPath.length > 0) {
+    if (headingPathsEqual(block.headingPath, anchor.headingPath)) score += 200;
+    else if (headingPathMatches(block, anchor.headingPath)) score += 80;
+  }
+  const ctx = contextScoreAt(raw, absFrom, len, anchor);
+  score += ctx.matched * 2 + ctx.ratio * 100;
+  if (anchor.prevBlockHash && block.index > 0 && parsed.blocks[block.index - 1]?.blockHash === anchor.prevBlockHash) {
+    score += 60;
+  }
+  if (anchor.nextBlockHash && block.index + 1 < parsed.blocks.length && parsed.blocks[block.index + 1]?.blockHash === anchor.nextBlockHash) {
+    score += 60;
+  }
+  return score;
 }
 
 /**
@@ -169,33 +369,47 @@ export function resolveAnchor(docRaw, anchor, parsedDoc = null) {
   const exact = typeof anchor.exact === 'string' ? anchor.exact : '';
   const parsed = parsedDoc ?? parseDocument(raw);
 
-  // Tier 1: blockHash + exact
+  // Tier 1: blockHash + exact (with headingPath + prefix/suffix + neighbor-hash disambiguation for duplicate blocks, CE-3)
   if (anchor.blockHash) {
     const hashMatches = parsed.blocks.filter((b) => b.blockHash === anchor.blockHash);
+    let bestTier1 = null;
     for (const block of hashMatches) {
       if (exact === '') {
-        return { status: 'resolved', from: block.from, to: block.from, tier: 1, confidence: 1.0 };
+        const offsets = [block.from];
+        const pre = anchor.prefix ?? '';
+        const suf = anchor.suffix ?? '';
+        if (pre || suf) {
+          const combined = `${pre}${suf}`;
+          if (combined.length >= 2) {
+            const innerIdx = block.raw.indexOf(combined);
+            if (innerIdx !== -1) offsets.push(block.from + innerIdx + pre.length);
+          }
+        }
+        for (const abs of offsets) {
+          const score = scoreTier1Candidate(raw, parsed, block, abs, 0, anchor);
+          if (!bestTier1 || score > bestTier1.score) {
+            bestTier1 = { from: abs, to: abs, score };
+          }
+        }
+        continue;
       }
       const indices = findAllIndices(block.raw, exact);
-      if (indices.length === 1) {
-        const from = block.from + indices[0];
-        return { status: 'resolved', from, to: from + exact.length, tier: 1, confidence: 1.0 };
-      }
-      if (indices.length > 1) {
-        let best = null;
-        for (const rel of indices) {
-          const abs = block.from + rel;
-          const ctx = contextScoreAt(raw, abs, exact.length, anchor);
-          if (!best || ctx.matched > best.matched) best = { abs, matched: ctx.matched };
+      for (const rel of indices) {
+        const abs = block.from + rel;
+        const score = scoreTier1Candidate(raw, parsed, block, abs, exact.length, anchor);
+        if (!bestTier1 || score > bestTier1.score) {
+          bestTier1 = { from: abs, to: abs + exact.length, score };
         }
-        return {
-          status: 'resolved',
-          from: best.abs,
-          to: best.abs + exact.length,
-          tier: 1,
-          confidence: 1.0,
-        };
       }
+    }
+    if (bestTier1) {
+      return {
+        status: 'resolved',
+        from: bestTier1.from,
+        to: bestTier1.to,
+        tier: 1,
+        confidence: 1.0,
+      };
     }
   }
 
@@ -219,10 +433,12 @@ export function resolveAnchor(docRaw, anchor, parsedDoc = null) {
       const scored = hits.map((pos) => {
         const ctx = contextScoreAt(raw, pos, exact.length, anchor);
         const block = parsed.blocks.find((b) => pos >= b.from && pos <= b.to);
-        const hBonus = block && headingPathMatches(block, anchor.headingPath) ? 0.15 : 0;
+        const hBonus = block && Array.isArray(anchor.headingPath) && anchor.headingPath.length > 0
+          ? (headingPathsEqual(block.headingPath, anchor.headingPath) ? 0.25 : (headingPathMatches(block, anchor.headingPath) ? 0.12 : 0))
+          : 0;
         return { pos, score: ctx.ratio + hBonus, matched: ctx.matched };
       }).sort((a, b) => b.score - a.score);
-      if (scored[0].matched >= 4 || (scored[0].score > scored[1].score + 0.1 && scored[0].score >= 0.25)) {
+      if (scored[0].matched >= 4 || (scored[0].score > scored[1].score + 0.08 && scored[0].score >= 0.20)) {
         return {
           status: 'resolved',
           from: scored[0].pos,
@@ -244,28 +460,43 @@ export function resolveAnchor(docRaw, anchor, parsedDoc = null) {
     }
   }
 
-  // Tier 3: headingPath + bounded Levenshtein / n-gram fuzzy match
+  // Tier 3: headingPath + target-normalized containment pruning + bounded banded semi-global Levenshtein (CE-1),
+  // memoized by `(docSha, anchorHash)` in bounded LRU (512 entries)
   if (exact.length >= 4) {
+    const cacheKey = `${docShaOf(raw, parsed)}:${anchorHashOf(anchor)}`;
+    const cached = tier3CacheGet(cacheKey);
+    if (cached) return cached;
+
     const contentBlocks = parsed.blocks.filter((b) => b.type !== 'frontmatter' && b.type !== 'hr' && b.raw.length >= 4);
     const preferred = contentBlocks.filter((b) => headingPathMatches(b, anchor.headingPath));
-    const pools = preferred.length > 0 ? [preferred, contentBlocks] : [contentBlocks];
+    const preferredSet = new Set(preferred);
+    const rest = preferred.length > 0 ? contentBlocks.filter((b) => !preferredSet.has(b)) : contentBlocks;
+    const pools = preferred.length > 0 ? [preferred, rest] : [contentBlocks];
+    const minSimilarity = exact.length < 10 ? 0.72 : 0.62;
+    const maxDist = Math.ceil(((1 - minSimilarity) / minSimilarity) * exact.length);
 
     for (const pool of pools) {
+      if (pool.length === 0) continue;
       const ranked = pool
-        .map((block) => ({
-          block,
-          gram: ngramOverlap(block.raw, exact) + (headingPathMatches(block, anchor.headingPath) ? 0.08 : 0),
-        }))
-        .sort((a, b) => b.gram - a.gram)
-        .slice(0, 4);
+        .map((block) => {
+          const containment = ngramContainment(block.raw, exact);
+          return {
+            block,
+            containment,
+            rankScore: containment + (headingPathMatches(block, anchor.headingPath) ? 0.08 : 0),
+          };
+        })
+        .sort((a, b) => b.rankScore - a.rankScore)
+        .slice(0, 6);
 
       let bestCandidate = null;
       const winSize = Math.max(500, exact.length * 4);
-      for (const { block } of ranked) {
-        if (block.raw.length > winSize && ngramOverlap(block.raw, exact) < 0.05) continue;
+      for (const { block, containment } of ranked) {
+        if (containment < 0.12 && block.raw.length > winSize) continue;
         const windows = slideWindows(block.raw, winSize, Math.floor(winSize / 2));
         for (const win of windows) {
-          const fuzzy = bestFuzzySubstring(win.slice, exact);
+          if (windows.length > 1 && ngramContainment(win.slice, exact) < 0.12) continue;
+          const fuzzy = bestFuzzySubstring(win.slice, exact, maxDist);
           if (!fuzzy) continue;
           const absFrom = block.from + win.offset + fuzzy.start;
           const absTo = block.from + win.offset + fuzzy.end;
@@ -284,17 +515,18 @@ export function resolveAnchor(docRaw, anchor, parsedDoc = null) {
         }
       }
 
-      const minSimilarity = exact.length < 10 ? 0.72 : 0.62;
       if (bestCandidate && bestCandidate.similarity >= minSimilarity) {
-        return {
+        return tier3CacheSet(cacheKey, {
           status: 'resolved',
           from: bestCandidate.from,
           to: bestCandidate.to,
           tier: 3,
           confidence: Number(Math.min(0.84, bestCandidate.similarity).toFixed(3)),
-        };
+        });
       }
     }
+
+    return tier3CacheSet(cacheKey, { status: 'stale', from: null, to: null, tier: 0, confidence: 0 });
   }
 
   return { status: 'stale', from: null, to: null, tier: 0, confidence: 0 };

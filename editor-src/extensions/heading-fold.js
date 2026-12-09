@@ -5,10 +5,9 @@
  */
 import { Plugin, PluginKey } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
+import { UI_ICONS } from '../ui-utils.js';
 
-const headingFoldKey = new PluginKey('pmHeadingFold');
-
-const CHEVRON_SVG = '<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3.5 4.5 2.5 3 2.5-3"/></svg>';
+export const headingFoldKey = new PluginKey('pmHeadingFold');
 
 function getStorage() {
   try {
@@ -54,86 +53,117 @@ function headingPersistKey(node, seenCounts) {
   return `${base}#${occ}`;
 }
 
+function buildHeadingFoldDecorations(doc, folded) {
+  const decos = [];
+  const seenCounts = new Map();
+  let hideUntilLevel = null;
+
+  doc.forEach((node, offset) => {
+    const end = offset + node.nodeSize;
+    const isHeading = node.type.name === 'heading';
+    const level = isHeading ? (node.attrs?.level ?? 1) : 99;
+    const key = isHeading ? headingPersistKey(node, seenCounts) : null;
+
+    if (hideUntilLevel !== null) {
+      if (isHeading && level <= hideUntilLevel) {
+        hideUntilLevel = null;
+      } else {
+        decos.push(Decoration.node(offset, end, { class: 'pm-folded-hidden' }));
+        return;
+      }
+    }
+
+    if (isHeading) {
+      const isFolded = folded.has(key);
+      if (isFolded) {
+        hideUntilLevel = level;
+        decos.push(Decoration.node(offset, end, { class: 'is-section-folded' }));
+      }
+      decos.push(
+        Decoration.widget(
+          offset + 1,
+          (view) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = `pm-heading-fold-btn${isFolded ? ' is-folded' : ''}`;
+            btn.title = isFolded ? '展开章节' : '折叠章节';
+            btn.setAttribute('aria-label', isFolded ? '展开章节' : '折叠章节');
+            btn.setAttribute('aria-expanded', isFolded ? 'false' : 'true');
+            btn.innerHTML = UI_ICONS.chevronDown;
+            btn.addEventListener('mousedown', (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            });
+            btn.addEventListener('click', (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              view.dispatch(
+                view.state.tr
+                  .setMeta(headingFoldKey, { toggleKey: key })
+                  .setMeta('addToHistory', false),
+              );
+            });
+            return btn;
+          },
+          { side: -1, key: `hfold-${key}-${isFolded}` },
+        ),
+      );
+    }
+  });
+
+  return decos.length > 0 ? DecorationSet.create(doc, decos) : DecorationSet.empty;
+}
+
+function sameHeadingStructure(oldDoc, newDoc) {
+  if (!oldDoc || !newDoc || oldDoc.childCount !== newDoc.childCount) return false;
+  for (let i = 0; i < newDoc.childCount; i += 1) {
+    const a = oldDoc.child(i);
+    const b = newDoc.child(i);
+    if (a === b) continue;
+    if (a.type.name === 'heading' || b.type.name === 'heading') return false;
+  }
+  return true;
+}
+
 export function createHeadingFoldPlugin({ storageKey = null } = {}) {
   return new Plugin({
     key: headingFoldKey,
     state: {
-      init() {
-        return { foldedKeys: loadPersistedFoldKeys(storageKey) };
+      init(_config, state) {
+        const foldedKeys = loadPersistedFoldKeys(storageKey);
+        return {
+          foldedKeys,
+          decos: buildHeadingFoldDecorations(state.doc, foldedKeys),
+        };
       },
-      apply(tr, prev) {
+      apply(tr, prev, oldState, newState) {
         const meta = tr.getMeta(headingFoldKey);
         if (meta?.toggleKey) {
           const next = new Set(prev.foldedKeys);
           if (next.has(meta.toggleKey)) next.delete(meta.toggleKey);
           else next.add(meta.toggleKey);
           savePersistedFoldKeys(storageKey, next);
-          return { foldedKeys: next };
+          return {
+            foldedKeys: next,
+            decos: buildHeadingFoldDecorations(newState.doc, next),
+          };
         }
-        return prev;
+        if (!tr.docChanged) return prev;
+        if (sameHeadingStructure(oldState.doc, newState.doc)) {
+          return {
+            foldedKeys: prev.foldedKeys,
+            decos: prev.decos.map(tr.mapping, newState.doc),
+          };
+        }
+        return {
+          foldedKeys: prev.foldedKeys,
+          decos: buildHeadingFoldDecorations(newState.doc, prev.foldedKeys),
+        };
       },
     },
     props: {
       decorations(state) {
-        const pluginState = headingFoldKey.getState(state);
-        const folded = pluginState?.foldedKeys ?? new Set();
-        const decos = [];
-
-        const topBlocks = [];
-        state.doc.forEach((node, offset, idx) => {
-          topBlocks.push({ node, offset, end: offset + node.nodeSize, idx });
-        });
-
-        const seenCounts = new Map();
-        let hideUntilLevel = null;
-        for (const blk of topBlocks) {
-          const isHeading = blk.node.type.name === 'heading';
-          const level = isHeading ? (blk.node.attrs?.level ?? 1) : 99;
-          const key = isHeading ? headingPersistKey(blk.node, seenCounts) : null;
-
-          if (hideUntilLevel !== null) {
-            if (isHeading && level <= hideUntilLevel) {
-              hideUntilLevel = null;
-            } else {
-              decos.push(Decoration.node(blk.offset, blk.end, { class: 'pm-folded-hidden' }));
-              continue;
-            }
-          }
-
-          if (isHeading) {
-            const isFolded = folded.has(key);
-            if (isFolded) {
-              hideUntilLevel = level;
-              decos.push(Decoration.node(blk.offset, blk.end, { class: 'is-section-folded' }));
-            }
-            decos.push(
-              Decoration.widget(
-                blk.offset + 1,
-                (view) => {
-                  const btn = document.createElement('button');
-                  btn.type = 'button';
-                  btn.className = `pm-heading-fold-btn${isFolded ? ' is-folded' : ''}`;
-                  btn.title = isFolded ? '展开章节' : '折叠章节';
-                  btn.setAttribute('aria-label', isFolded ? '展开章节' : '折叠章节');
-                  btn.setAttribute('aria-expanded', isFolded ? 'false' : 'true');
-                  btn.innerHTML = CHEVRON_SVG;
-                  btn.addEventListener('mousedown', (e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                  });
-                  btn.addEventListener('click', (e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    view.dispatch(view.state.tr.setMeta(headingFoldKey, { toggleKey: key }));
-                  });
-                  return btn;
-                },
-                { side: -1, key: `hfold-${key}-${isFolded}` },
-              ),
-            );
-          }
-        }
-        return DecorationSet.create(state.doc, decos);
+        return headingFoldKey.getState(state)?.decos ?? DecorationSet.empty;
       },
     },
   });

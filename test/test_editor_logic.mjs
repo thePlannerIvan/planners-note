@@ -7,30 +7,29 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 
 import {
-  computeHeadingSubtreeRange,
+  parseImageLine,
+  scanMarkdownBlocks,
+  wordCountOf,
+} from '../scripts/lib/block-scanner.mjs';
+import {
   formatMarkdownTable,
   htmlTableToMarkdownTable,
-  parseImageLine,
-  parseTableBlock,
-  scanMarkdownBlocks,
-  splitMarkdownBlocks,
-  tsvToMarkdownTable,
-  wordCountOf,
-} from '../editor-src/blocks.js';
-import {
   nodeFingerprint,
   parseInlineMarkdownToPmNodes,
   parseMarkdownFragmentToPmNodes,
   parseMarkdownToPmDoc,
+  parseTableBlock,
   serializeNodeToMarkdown,
   serializePmDocDirty,
   serializeSliceToMarkdown,
   splitRawBlocks,
+  tsvToMarkdownTable,
 } from '../editor-src/dirty-markdown.js';
 import {
   buildBlockPosMap,
   buildDocPosMap,
   capturePmAnchor,
+  computeHeadingSubtreeIndices,
   resolveAnchorInPm,
   resolveMinimalNoteRange,
 } from '../editor-src/pm-anchor.js';
@@ -44,6 +43,7 @@ import {
   createAiSuggestionsPlugin,
   dispatchAcceptAllPmSuggestions,
   dispatchAcceptPmSuggestion,
+  dispatchRejectPmSuggestion,
   getSuggestionResolutionSummary,
   suggestionsPluginKey,
 } from '../editor-src/extensions/ai-suggestions.js';
@@ -150,11 +150,15 @@ const TEST_PM_SCHEMA = new Schema({
         src: { default: '' },
         alt: { default: '' },
         title: { default: '' },
-        width: { default: null },
         blockUid: { default: null },
       },
     },
     frontmatter: {
+      group: 'block',
+      atom: true,
+      attrs: { raw: { default: '' }, blockUid: { default: null } },
+    },
+    linkRefDef: {
       group: 'block',
       atom: true,
       attrs: { raw: { default: '' }, blockUid: { default: null } },
@@ -214,7 +218,7 @@ function loadEditorBundle() {
   return sandbox.DocMdEditor;
 }
 
-test('splitMarkdownBlocks handles fences, headings, compact lists, tables, blockquotes, and images', () => {
+test('scanMarkdownBlocks handles fences, headings, compact lists, tables, blockquotes, and images', () => {
   const md = [
     '# Title',
     '',
@@ -233,15 +237,17 @@ test('splitMarkdownBlocks handles fences, headings, compact lists, tables, block
     '![shot](assets/20261202-101010-abcd.png)',
   ].join('\n');
 
-  const blocks = splitMarkdownBlocks(md);
+  const blocks = scanMarkdownBlocks(md);
   assert.deepEqual(
     blocks.map((b) => b.type),
-    ['heading', 'list', 'code', 'table', 'image'],
+    ['heading', 'list', 'code', 'table', 'paragraph'],
   );
+  assert.equal(blocks[4].isImage, true);
   assert.equal(blocks[0].level, 1);
   assert.equal(blocks[0].text, 'Title');
-  assert.equal(blocks[3].table.header.length, 2);
-  assert.deepEqual(blocks[3].table.align, [null, 'left']);
+  const parsedTable = parseTableBlock(blocks[3].raw);
+  assert.equal(parsedTable.header.length, 2);
+  assert.deepEqual(parsedTable.align, [null, 'left']);
   assert.deepEqual(parseImageLine(blocks[4].raw), {
     alt: 'shot',
     path: 'assets/20261202-101010-abcd.png',
@@ -414,7 +420,7 @@ test('offline editor bundle loads cleanly in sandbox and exposes TipTap + dirty 
   assert.equal(bundle.serializePmDocDirty(doc, snapshotStore), '# Bundle Test\n\nOK.\n');
 });
 
-test('wordCountOf and computeHeadingSubtreeRange work accurately', () => {
+test('wordCountOf and computeHeadingSubtreeIndices work accurately', () => {
   const doc = [
     '# H1',
     '',
@@ -425,10 +431,12 @@ test('wordCountOf and computeHeadingSubtreeRange work accurately', () => {
     'Body A.',
   ].join('\n');
 
-  const spans = splitMarkdownBlocks(doc);
-  const h2AIdx = spans.findIndex((s) => s.type === 'heading' && s.text === 'H2 A');
-  const range = computeHeadingSubtreeRange({ length: doc.length }, spans, h2AIdx);
-  assert.equal(doc.slice(range.from, range.to), '## H2 A\n\nBody A.');
+  const pmDoc = pmDocFromMd(doc);
+  const h2AIdx = 2;
+  const range = computeHeadingSubtreeIndices(pmDoc, h2AIdx);
+  assert.equal(range.startIdx, 2);
+  assert.equal(range.endIdx, 3);
+  assert.ok(range.pmTo > range.pmFrom);
 
   const wc = wordCountOf(doc);
   assert.equal(wc.cjk, 4);
@@ -1286,12 +1294,12 @@ test('computeRichInlineDiff renders format-only diffs cleanly, narrows unchanged
   ]);
 });
 
-function createHeadlessPmHarness(md, suggestions = []) {
+function createHeadlessPmHarness(md, suggestions = [], callbacks = {}) {
   const { doc: docJson, snapshotStore } = parseMarkdownToPmDoc(md);
   const pmDoc = TEST_PM_SCHEMA.nodeFromJSON(docJson);
   let state = EditorState.create({
     doc: pmDoc,
-    plugins: [history(), createAiSuggestionsPlugin()],
+    plugins: [history(), createAiSuggestionsPlugin(callbacks)],
   });
   const view = {
     get state() { return state; },
@@ -1532,14 +1540,15 @@ test('structured accept handles indented nested sub-lists, block-type changes, e
 
   const h = createHeadlessPmHarness(md, suggestions);
 
-  // Resolution summary accurately distinguishes mapped vs unmapped (and excludes stale)
+  // Resolution summary accurately distinguishes mapped vs unmapped/overlap-deferred (CE-2) and excludes stale
   const summary = getSuggestionResolutionSummary(h.view.state);
-  assert.equal(summary.total, 6);
+  assert.equal(summary.total, 5);
   assert.equal(summary.totalPendingReplaces, 7);
-  assert.deepEqual(summary.unmappedReplaceIds, ['s_unmapped_replace']);
+  assert.deepEqual(summary.unmappedReplaceIds, ['s_inline_overlap', 's_unmapped_replace']);
   assert.deepEqual(summary.resolvedFlagIds, ['f_mapped']);
   assert.deepEqual(summary.unmappedFlagIds, ['f_unmapped']);
   assert.equal(summary.resolvedIds.includes('s_inline_typo'), true);
+  assert.equal(summary.resolvedIds.includes('s_inline_overlap'), false);
   assert.equal(summary.resolvedIds.includes('f_mapped'), true);
   assert.equal(summary.resolvedIds.includes('s_unmapped_replace'), false);
 
@@ -1851,4 +1860,85 @@ test('stacked widget cache key includes content and reason hash so equal-length 
 
   assert.notEqual(key1, key2, `Equal-length replacement change for same id must change stacked widget key: "${key1}" vs "${key2}"`);
   assert.notEqual(key2, key3, `Equal-length reason change for same id must change stacked widget key: "${key2}" vs "${key3}"`);
+});
+
+test('I-13: dispatchRejectPmSuggestion pushes SuggestionStatusStep onto PM history with symmetric 1-step undo/redo and closeHistory isolation', async () => {
+  const md = '# Undo Symmetry\n\nAlpha oldword here and beta keepme here.\n';
+  const undoRedoEvents = [];
+  const h = createHeadlessPmHarness(
+    md,
+    [
+      { id: 's_acc_1', kind: 'replace', status: 'pending', anchor: { exact: 'oldword' }, replacement: 'newword', reason: 'r1' },
+      { id: 's_rej_1', kind: 'replace', status: 'pending', anchor: { exact: 'keepme' }, replacement: 'changeme', reason: 'r2' },
+    ],
+    {
+      onSuggestionUndoRedo: (effects) => undoRedoEvents.push(effects),
+    },
+  );
+
+  // 1. Rapid consecutive accept s_acc_1 followed immediately by reject s_rej_1 (0ms apart)
+  assert.equal(dispatchAcceptPmSuggestion(h.view, 's_acc_1'), true);
+  assert.equal(h.statusOf('s_acc_1'), 'accepted');
+  assert.ok(h.serialize().includes('newword'));
+
+  assert.equal(dispatchRejectPmSuggestion(h.view, 's_rej_1'), true);
+  assert.equal(h.statusOf('s_rej_1'), 'rejected');
+  assert.ok(h.serialize().includes('keepme'), 'Rejecting must keep original prose untouched');
+
+  // Re-rejecting an already rejected suggestion returns false
+  assert.equal(dispatchRejectPmSuggestion(h.view, 's_rej_1'), false);
+
+  // 2. First 1-step undo reverts ONLY red reject (s_rej_1 -> pending), keeping s_acc_1 accepted!
+  assert.equal(h.undoOnce(), true);
+  assert.equal(h.statusOf('s_rej_1'), 'pending');
+  assert.equal(h.statusOf('s_acc_1'), 'accepted');
+  assert.ok(h.serialize().includes('newword'));
+  assert.ok(h.serialize().includes('keepme'));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(undoRedoEvents[undoRedoEvents.length - 1], [{ id: 's_rej_1', status: 'pending' }]);
+
+  // 3. 1-step redo re-applies red reject (s_rej_1 -> rejected)!
+  assert.equal(h.redoOnce(), true);
+  assert.equal(h.statusOf('s_rej_1'), 'rejected');
+  assert.equal(h.statusOf('s_acc_1'), 'accepted');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(undoRedoEvents[undoRedoEvents.length - 1], [{ id: 's_rej_1', status: 'rejected' }]);
+
+  // 4. Two consecutive undos revert s_rej_1, then s_acc_1 (symmetric!)
+  assert.equal(h.undoOnce(), true);
+  assert.equal(h.statusOf('s_rej_1'), 'pending');
+  assert.equal(h.statusOf('s_acc_1'), 'accepted');
+
+  assert.equal(h.undoOnce(), true);
+  assert.equal(h.statusOf('s_acc_1'), 'pending');
+  assert.equal(h.serialize(), md);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(undoRedoEvents[undoRedoEvents.length - 1], [{ id: 's_acc_1', status: 'pending' }]);
+
+  // 5. Two consecutive redos re-apply s_acc_1, then s_rej_1
+  assert.equal(h.redoOnce(), true);
+  assert.equal(h.statusOf('s_acc_1'), 'accepted');
+  assert.ok(h.serialize().includes('newword'));
+  assert.equal(h.statusOf('s_rej_1'), 'pending');
+
+  assert.equal(h.redoOnce(), true);
+  assert.equal(h.statusOf('s_rej_1'), 'rejected');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(undoRedoEvents[undoRedoEvents.length - 1], [{ id: 's_rej_1', status: 'rejected' }]);
+});
+
+test('normalizeLinkHref preserves relative .md and local paths while still adding https:// to bare external domains', async () => {
+  const { normalizeLinkHref } = await import('../editor-src/link-popover.js');
+  assert.equal(normalizeLinkHref('brand-strategy-os-and-moat-spectrum.md'), 'brand-strategy-os-and-moat-spectrum.md');
+  assert.equal(normalizeLinkHref('./guide.md'), './guide.md');
+  assert.equal(normalizeLinkHref('../cases/study.md'), '../cases/study.md');
+  assert.equal(normalizeLinkHref('cases/skechers-2023.md#sec'), 'cases/skechers-2023.md#sec');
+  assert.equal(normalizeLinkHref('assets/chart.png'), 'assets/chart.png');
+  assert.equal(normalizeLinkHref('/docs/index.html'), '/docs/index.html');
+  assert.equal(normalizeLinkHref('#section-1'), '#section-1');
+  assert.equal(normalizeLinkHref('custom-relative-doc', 'custom-relative-doc'), 'custom-relative-doc');
+  assert.equal(normalizeLinkHref('https://example.com/a'), 'https://example.com/a');
+  assert.equal(normalizeLinkHref('mailto:a@b.com'), 'mailto:a@b.com');
+  assert.equal(normalizeLinkHref('example.com'), 'https://example.com');
+  assert.equal(normalizeLinkHref('github.com/thePlannerIvan/planners-note'), 'https://github.com/thePlannerIvan/planners-note');
 });

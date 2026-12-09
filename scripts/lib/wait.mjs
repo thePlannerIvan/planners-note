@@ -1,20 +1,24 @@
 /**
- * Event-driven background waiter (`fs.watch` on sidecar state dir + 5s fallback).
- * Zero 150ms polling. Exits cleanly on task arrival, session takeover (`superseded`),
- * timeout, or SIGINT/SIGTERM.
+ * Event-driven background waiter (`fs.watch` on sidecar state dir + 5s lock-free fallback).
+ * - Writes Waiter Presence (`presence.json`) ONCE on start and clears ONCE on exit.
+ * - ZERO periodic heartbeat disk writes (`lease.json` is never touched while waiting).
+ * - Exits cleanly on task arrival (including adopted offline unbound tasks),
+ *   session takeover (`superseded`), timeout, or SIGINT/SIGTERM.
  */
 import { existsSync, mkdirSync, realpathSync, statSync, watch } from 'node:fs';
 import { resolve } from 'node:path';
-import { stateDirFor } from './doc-io.mjs';
+import { readJsonSafe, stateDirFor } from './doc-io.mjs';
 import {
-  DEFAULT_HEARTBEAT_MS,
-  DEFAULT_LEASE_TTL_MS,
   acquireLease,
+  leasePathFor,
   readLease,
   releaseWaiter,
-  renewLease,
 } from './lease.mjs';
-import { consumePendingWaiterTask } from './review-queue.mjs';
+import {
+  consumePendingWaiterTask,
+  isTaskEligibleForSession,
+  tasksPathFor,
+} from './review-queue.mjs';
 
 export const DEFAULT_FALLBACK_POLL_MS = 5000;
 
@@ -24,7 +28,7 @@ export async function waitForTask({
   bindToken = null,
   timeoutMs = null,
   fallbackMs = DEFAULT_FALLBACK_POLL_MS,
-  ttlMs = DEFAULT_LEASE_TTL_MS,
+  ttlMs: _legacyTtlMs = null,
   runtime = null,
   signal = null,
 } = {}) {
@@ -38,16 +42,13 @@ export async function waitForTask({
   const resolvedSession = (sessionId && String(sessionId).trim()) || envSession;
   const resolvedRuntime = runtime || (envSession ? 'antigravity' : 'local');
   const safeFallbackMs = Number.isFinite(fallbackMs) && fallbackMs >= 100 ? fallbackMs : DEFAULT_FALLBACK_POLL_MS;
-  const safeTtlMs = Number.isFinite(ttlMs) && ttlMs >= 100 ? ttlMs : DEFAULT_LEASE_TTL_MS;
-  const heartbeatMs = Math.min(DEFAULT_HEARTBEAT_MS, Math.max(40, Math.floor(safeTtlMs / 2)));
 
-  const startedAt = new Date().toISOString();
   const acquired = await acquireLease(file, {
     sessionId: resolvedSession,
     bindToken,
     runtime: resolvedRuntime,
+    preserveRuntime: !runtime,
     ownerPid: process.pid,
-    ttlMs: safeTtlMs,
     waiter: true,
   });
   const activeSessionId = acquired.lease.session_id;
@@ -55,12 +56,13 @@ export async function waitForTask({
 
   const sdir = stateDirFor(file);
   mkdirSync(sdir, { recursive: true });
+  const leaseFile = leasePathFor(file);
+  const tasksFile = tasksPathFor(file);
 
   return new Promise((done) => {
     let finished = false;
     let watcher = null;
     let fallbackTimer = null;
-    let hbTimer = null;
     let timeoutTimer = null;
     let debounceTimer = null;
     let checking = false;
@@ -71,7 +73,6 @@ export async function waitForTask({
       finished = true;
       if (debounceTimer) clearTimeout(debounceTimer);
       if (fallbackTimer) clearInterval(fallbackTimer);
-      if (hbTimer) clearInterval(hbTimer);
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (watcher) {
         try { watcher.close(); } catch { /* ignore */ }
@@ -105,32 +106,57 @@ export async function waitForTask({
         do {
           recheckQueued = false;
           if (finished) return;
-          const view = await readLease(file, { sessionId: activeSessionId, bindToken: activeBindToken });
-          if (view.status === 'superseded') {
-            await finish({
-              ok: true,
-              event: 'superseded',
-              session_id: activeSessionId,
-              taken_by: view.taken_by ?? null,
-            }, { release: false });
-            return;
+
+          // Lock-free fast pre-check on lease ownership (POSIX atomic rename safe)
+          const fastLease = readJsonSafe(leaseFile, null);
+          const stillActiveOwner = Boolean(
+            fastLease
+            && fastLease.session_id === activeSessionId
+            && fastLease.bind_token === activeBindToken
+            && fastLease.status !== 'superseded',
+          );
+          if (!stillActiveOwner) {
+            const view = await readLease(file, { sessionId: activeSessionId, bindToken: activeBindToken });
+            if (view.status === 'superseded') {
+              await finish({
+                ok: true,
+                event: 'superseded',
+                session_id: activeSessionId,
+                taken_by: view.taken_by ?? null,
+              }, { release: false });
+              return;
+            }
           }
-          const task = await consumePendingWaiterTask(file, {
-            sessionId: activeSessionId,
-            startedAt,
-          });
-          if (task) {
-            await finish({
-              ok: true,
-              event: 'task',
-              session_id: activeSessionId,
-              task,
-            }, { release: true });
-            return;
+
+          // Lock-free fast pre-check on pending eligible tasks before taking write lock
+          let hasCandidateTask = false;
+          if (existsSync(tasksFile)) {
+            const rawTasks = readJsonSafe(tasksFile, null);
+            if (!rawTasks) {
+              hasCandidateTask = true;
+            } else if (Array.isArray(rawTasks.tasks)) {
+              hasCandidateTask = rawTasks.tasks.some(
+                (t) => !t.acked_by_waiter && isTaskEligibleForSession(t, activeSessionId),
+              );
+            }
+          }
+          if (hasCandidateTask) {
+            const task = await consumePendingWaiterTask(file, {
+              sessionId: activeSessionId,
+            });
+            if (task) {
+              await finish({
+                ok: true,
+                event: 'task',
+                session_id: activeSessionId,
+                task,
+              }, { release: true });
+              return;
+            }
           }
         } while (recheckQueued && !finished);
       } catch {
-        /* transient lock/read error retried on next event/fallback */
+        /* transient read error retried on next event/fallback */
       } finally {
         checking = false;
       }
@@ -142,29 +168,6 @@ export async function waitForTask({
       debounceTimer = setTimeout(() => {
         checkOnce().catch(() => {});
       }, 10);
-    };
-
-    const heartbeat = async () => {
-      if (finished) return;
-      try {
-        await renewLease(file, {
-          sessionId: activeSessionId,
-          bindToken: activeBindToken,
-          ownerPid: process.pid,
-          ttlMs: safeTtlMs,
-          waiter: true,
-          role: 'waiter',
-        });
-      } catch (err) {
-        if (err?.code === 'session_superseded') {
-          await finish({
-            ok: true,
-            event: 'superseded',
-            session_id: activeSessionId,
-            taken_by: err?.details?.taken_by ?? null,
-          }, { release: false });
-        }
-      }
     };
 
     const onSig = () => {
@@ -182,9 +185,10 @@ export async function waitForTask({
       signal.addEventListener('abort', onAbort, { once: true });
     }
 
+    const WATCHED_WAIT_FILES = ['tasks.json', 'lease.json', 'lease-history.json'];
     watcher = watch(sdir, (_ev, filename) => {
       if (finished) return;
-      if (!filename || filename === 'tasks.json' || filename === 'lease.json' || filename === 'lease-history.json') {
+      if (!filename || WATCHED_WAIT_FILES.some((name) => filename === name || filename.startsWith(`${name}.`))) {
         scheduleCheck();
       }
     });
@@ -193,17 +197,13 @@ export async function waitForTask({
       checkOnce().catch(() => {});
     }, safeFallbackMs);
 
-    hbTimer = setInterval(() => {
-      heartbeat().catch(() => {});
-    }, heartbeatMs);
-
     if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
       timeoutTimer = setTimeout(() => {
         finish({ ok: true, event: 'timeout', session_id: activeSessionId }, { release: true }).catch(() => {});
       }, timeoutMs);
     }
 
-    // Immediate initial check
+    // Immediate initial check (adopts any pre-existing offline unbound tasks)
     checkOnce().catch(() => {});
   });
 }

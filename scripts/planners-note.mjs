@@ -8,37 +8,26 @@ import { spawn } from 'node:child_process';
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { manifestPathFor, saveUploadedAsset, validateAssetManifest } from './lib/assets.mjs';
-import { atomicWrite, docBucketFor, sha256, stateDirFor } from './lib/doc-io.mjs';
-import { listVersions } from './lib/history.mjs';
-import { acquireLease, publicLeaseView, renewLease, verifyLease } from './lib/lease.mjs';
+import { manifestPathFor, validateAssetManifest } from './lib/assets.mjs';
+import { hasMermaidFence } from './lib/block-scanner.mjs';
+import { atomicWrite, docBucketFor, readJsonSafe, sha256, stateDirFor } from './lib/doc-io.mjs';
+import { acquireLease } from './lib/lease.mjs';
 import { parseDocument } from './lib/markdown.mjs';
 import {
-  acceptAllSuggestions,
-  addNote,
   claimTask,
   completeTask,
-  decideSuggestion,
-  deleteNote,
-  dispatchCmdk,
-  dispatchFlags,
-  listNotes,
-  listSuggestions,
   listTasks,
-  openDocumentSnapshot,
   pushSuggestions,
-  reopenNote,
-  restoreHistoryVersion,
-  submitNotes,
-  syncDocument,
+  suggestionsPathFor,
   takeNextTask,
 } from './lib/review-queue.mjs';
-import { startServer } from './lib/server.mjs';
+import { dispatchRoute, MODEL_ONLY_ROUTES, resolveRouteName } from './lib/router.mjs';
+import { DEFAULT_IDLE_EXIT_GRACE_MS, startServer } from './lib/server.mjs';
 import { waitForTask } from './lib/wait.mjs';
 
 export const COMMAND_BACKEND = 'planners-note/1';
 export const SURFACE_BINDING_CONTRACT = 'planners-note-surface/1';
-export const MODEL_ONLY_ROUTES = new Set(['claim', 'complete', 'suggest']);
+export { hasMermaidFence, MODEL_ONLY_ROUTES };
 
 const HERE = fileURLToPath(new URL('..', import.meta.url));
 const ASSETS_DIR = join(HERE, 'assets');
@@ -55,20 +44,20 @@ export const USAGE = `Planners-note CLI (planners-note/1)
 
 Usage:
   planners-note open <doc.md> [--port 0] [--host 127.0.0.1] [--session <id>] [--bind-token <tok>] [--runtime <local|antigravity>] [--open]
-  planners-note surface <doc.md> [--json]
-  planners-note wait <doc.md> [--session <id>] [--token <tok>] [--timeout <ms>] [--ttl <ms>] [--fallback <ms>] [--runtime <name>]
+  planners-note surface <doc.md> [--json] [--mermaid]
+  planners-note wait <doc.md> [--session <id>] [--token <tok>] [--timeout <ms>] [--fallback <ms>] [--runtime <name>]
   planners-note suggest <doc.md> [--json-stdin | --file <json>]
-  planners-note tasks <doc.md|review-surface.json> [--status <pending|claimed|completed>] [--take] [--claim <id>] [--complete <id>] [--summary <text>]
+  planners-note tasks <doc.md|review-surface.json> [--status <pending|claimed|completed>] [--take [--session <id>]] [--claim <id>] [--complete <id>] [--summary <text>]
   planners-note validate-assets <doc.md> [--manifest <path>] [--text]
   planners-note command (--command-json | --worker-stdio) [--browser] [--root <dir>]
   planners-note --help
 
 Subcommands:
-  open             Start local HTTP + SSE server for a pure Markdown document
-  surface          Generate .planners-note/<bucket>/review-surface.json, binding.json, and hash-skipped index.html
-  wait             Event-driven waiter (fs.watch + 5s fallback) returning task or superseded event
-  suggest          Push replace/flag suggestions into sidecar review queue (never mutates .md directly)
-  tasks            List, take, claim, or complete unified tasks from tasks.json
+  open             Start local HTTP + SSE server and bind a persistent Session Lease for a pure Markdown document
+  surface          Generate .planners-note/<bucket>/review-surface.json, binding.json, and hash-skipped index.html (Mermaid inlined on demand)
+  wait             Event-driven waiter (fs.watch + 5s fallback) maintaining Waiter Presence until a task or superseded event
+  suggest          Push replace/flag suggestions into sidecar review queue (auto-upgrades DSH surface with mermaid_upgraded: true when adding Mermaid)
+  tasks            List, atomically take/claim (locking linked notes), or complete unified tasks from tasks.json
   validate-assets  Verify doc-assets/1 manifest against Markdown image refs and files on disk
   command          Execute review-backend/1 commands via --command-json or persistent --worker-stdio NDJSON
 `;
@@ -76,27 +65,30 @@ Subcommands:
 export const SUBCOMMAND_USAGE = {
   open: `Usage: planners-note open <doc.md> [--port 0] [--host 127.0.0.1] [--session <id>] [--bind-token <tok>] [--runtime <local|antigravity>] [--open]
 
-Start local HTTP + SSE server for a pure Markdown file and print connection JSON ({ ok, url, base_url, port, path, session_id }).
+Start local HTTP + SSE server for a pure Markdown file, bind a persistent Session Lease (never idle-expires; superseded only on takeover), and print connection JSON ({ ok, url, base_url, port, path, session_id }).
 Page close drains after a short grace window unless active SSE clients remain connected.
 `,
-  surface: `Usage: planners-note surface <doc.md> [--json]
+  surface: `Usage: planners-note surface <doc.md> [--json] [--mermaid]
 
 Create .planners-note/<bucket>/{review-surface.json, binding.json, index.html} for DSH sidebar hosting (review-surface/2.0.0).
+Mermaid engine (3.37 MB) is omitted by default for plain documents and inlined automatically when the document or pending suggestions contain a mermaid fence (or when --mermaid is passed).
 `,
-  wait: `Usage: planners-note wait <doc.md> [--session <id>] [--token <tok>] [--timeout <ms>] [--ttl <ms>] [--fallback <ms>] [--runtime <name>]
+  wait: `Usage: planners-note wait <doc.md> [--session <id>] [--token <tok>] [--timeout <ms>] [--fallback <ms>] [--runtime <name>]
 
-Block via fs.watch (+5s fallback) until a pending task arrives (event: "task") or another session takes over (event: "superseded").
+Block via fs.watch (+5s fallback) until a pending task (including auto-adopted offline session_id: null tasks) arrives (event: "task") or another session takes over (event: "superseded").
+Tracks Waiter Presence in presence.json independently of Session Lease ownership and writing/saving permissions.
 `,
   suggest: `Usage: planners-note suggest <doc.md> [--json-stdin | --file <json>]
 
-Push inline replace or flag suggestions into sidecar suggestions.json without modifying <doc.md> on disk.
+Push inline replace or flag suggestions into sidecar suggestions.json while keeping <doc.md> on disk pure and untouched.
+When a pushed replace adds a mermaid fence to an existing non-Mermaid DSH surface, the surface is automatically rebuilt with Mermaid inlined and the JSON receipt includes "mermaid_upgraded": true (reload the side pane via review_open).
 
 Expected JSON shape (array of suggestions or { "suggestions": [...] }):
   {
     "suggestions": [
       {
         "kind": "replace",
-        "source": "agent|cmdk|editor|protocol",
+        "source": "agent|editor|protocol",
         "anchor": { "headingPath": ["Chapter", "Heading"], "exact": "target text", "prefix": "...", "suffix": "..." },
         "replacement": "new text (empty string for pure deletion)",
         "reason": "plain-text rationale shown on hover",
@@ -113,9 +105,10 @@ Expected JSON shape (array of suggestions or { "suggestions": [...] }):
     ]
   }
 `,
-  tasks: `Usage: planners-note tasks <doc.md|review-surface.json> [--status <pending|claimed|completed>] [--take] [--claim <id>] [--complete <id>] [--summary <text>]
+  tasks: `Usage: planners-note tasks <doc.md|review-surface.json> [--status <pending|claimed|completed>] [--take [--session <id>]] [--claim <id>] [--complete <id>] [--summary <text>]
 
-Inspect, atomically claim (--take or --claim <id>), or finish (--complete <id>) tasks in sidecar tasks.json (cmdk / notes / flag_verify).
+Inspect, atomically claim (--take [--session <id>] or --claim <id>), or finish (--complete <id>) tasks in sidecar tasks.json (notes / flag_verify).
+--take automatically adopts offline unbound tasks (session_id: null) for the active session and locks linked notes (note_locked) until --complete transitions them to handled.
 `,
   'validate-assets': `Usage: planners-note validate-assets <doc.md> [--manifest <path>] [--text]
 
@@ -129,11 +122,12 @@ Run review-backend/1 command transport using PLANNERS_SURFACE_FILE / PLANNERS_SU
 
 // ───────────── Surface Builder ─────────────
 
-export function renderSurfaceHtml() {
+export function renderSurfaceHtml({ includeMermaid = false } = {}) {
   let html = readFileSync(SHELL_HTML_PATH, 'utf8');
   if (!html.includes('</head>')) {
     fail('surface_template', 'Shell HTML template is missing </head>');
   }
+  const inlineMermaid = Boolean(includeMermaid);
   html = html.replace(/<link\s+rel="stylesheet"\s+href="\/([^"]+)"\s*>/g, (_m, file) => {
     const target = resolve(ASSETS_DIR, file);
     if (!target.startsWith(ASSETS_DIR + sep) || !existsSync(target)) {
@@ -148,12 +142,53 @@ export function renderSurfaceHtml() {
       fail('surface_template', `Missing script asset: ${file}`);
     }
     const js = readFileSync(target, 'utf8').replaceAll('</script', '<\\/script');
+    if (inlineMermaid && file === 'editor.bundle.js') {
+      const mermaidTarget = resolve(ASSETS_DIR, 'mermaid.bundle.js');
+      if (!mermaidTarget.startsWith(ASSETS_DIR + sep) || !existsSync(mermaidTarget)) {
+        fail('surface_template', 'Missing script asset: mermaid.bundle.js');
+      }
+      const mermaidJs = readFileSync(mermaidTarget, 'utf8').replaceAll('</script', '<\\/script');
+      return `<script>\n${mermaidJs}\n</script>\n  <script>\n${js}\n</script>`;
+    }
     return `<script>\n${js}\n</script>`;
   });
-  return html.replace('</head>', () => `  {{REVIEW_BRIDGE}}\n</head>`);
+  const mermaidMeta = `<meta name="planners-note-mermaid" content="${inlineMermaid ? 'inlined' : 'omitted'}">`;
+  return html.replace('</head>', () => `  ${mermaidMeta}\n  {{REVIEW_BRIDGE}}\n</head>`);
 }
 
-export async function buildSurface({ docPath } = {}) {
+function hasPendingMermaidSuggestion(docPath) {
+  const store = readJsonSafe(suggestionsPathFor(docPath), null);
+  const list = Array.isArray(store?.suggestions) ? store.suggestions : [];
+  return list.some((s) => s?.kind === 'replace' && s.status === 'pending' && hasMermaidFence(s.replacement));
+}
+
+function existingSurfaceHasMermaid(sdir) {
+  const binding = readJsonSafe(join(sdir, 'binding.json'), null);
+  if (typeof binding?.mermaid_inlined === 'boolean') return binding.mermaid_inlined;
+  const entryPath = join(sdir, 'index.html');
+  if (!existsSync(entryPath)) return false;
+  try {
+    const html = readFileSync(entryPath, 'utf8');
+    return html.includes('<meta name="planners-note-mermaid" content="inlined">') || html.includes('var PlannersMermaid=');
+  } catch {
+    return false;
+  }
+}
+
+async function maybeUpgradeSurfaceForMermaid(docPath, addedSuggestions) {
+  const added = Array.isArray(addedSuggestions) ? addedSuggestions : [];
+  const wantsMermaid = added.some((s) => s?.kind === 'replace' && hasMermaidFence(s.replacement));
+  if (!wantsMermaid) return false;
+  const sdir = stateDirFor(docPath);
+  if (!existsSync(join(sdir, 'review-surface.json')) || !existsSync(join(sdir, 'index.html'))) {
+    return false;
+  }
+  if (existingSurfaceHasMermaid(sdir)) return false;
+  await buildSurface({ docPath, includeMermaid: true, acquireLease: false });
+  return true;
+}
+
+export async function buildSurface({ docPath, includeMermaid = null, acquireLease: shouldAcquireLease = true } = {}) {
   if (!docPath) fail('surface_doc', 'Document path is required');
   const file = realpathSync(resolve(docPath));
   if (!statSync(file).isFile()) fail('surface_doc', `Not a file: ${file}`);
@@ -166,9 +201,12 @@ export async function buildSurface({ docPath } = {}) {
   const parsed = parseDocument(raw);
   const fallbackName = basename(file, extname(file)) || basename(file);
   const titleBase = parsed.frontmatter?.title || parsed.frontmatter?.project || fallbackName;
+  const shouldInlineMermaid = typeof includeMermaid === 'boolean'
+    ? includeMermaid
+    : (hasMermaidFence(raw) || hasPendingMermaidSuggestion(file));
 
   const entryPath = join(sdir, 'index.html');
-  const rendered = renderSurfaceHtml();
+  const rendered = renderSurfaceHtml({ includeMermaid: shouldInlineMermaid });
   const renderedHash = sha256(rendered);
   const existingHash = existsSync(entryPath) ? sha256(readFileSync(entryPath, 'utf8')) : null;
   const hashSkipped = existingHash === renderedHash;
@@ -180,6 +218,7 @@ export async function buildSurface({ docPath } = {}) {
   atomicWrite(bindingPath, `${JSON.stringify({
     contract: SURFACE_BINDING_CONTRACT,
     doc: `../../${basename(file)}`,
+    mermaid_inlined: shouldInlineMermaid,
   }, null, 2)}\n`, 0o600);
 
   const surfaceId = `planners-note/${bucket}`;
@@ -201,13 +240,15 @@ export async function buildSurface({ docPath } = {}) {
   const surfacePath = join(sdir, 'review-surface.json');
   atomicWrite(surfacePath, `${JSON.stringify(surface, null, 2)}\n`, 0o600);
 
-  await acquireLease(file, {
-    sessionId: surface.id,
-    runtime: 'dsh',
-    ownerPid: process.pid,
-    waiter: false,
-    requireToken: false,
-  });
+  if (shouldAcquireLease) {
+    await acquireLease(file, {
+      sessionId: surface.id,
+      runtime: 'dsh',
+      ownerPid: process.pid,
+      waiter: false,
+      requireToken: false,
+    });
+  }
 
   return {
     ok: true,
@@ -216,6 +257,7 @@ export async function buildSurface({ docPath } = {}) {
     binding_path: bindingPath,
     entry_path: entryPath,
     hash_skipped: hashSkipped,
+    mermaid_inlined: shouldInlineMermaid,
     surface,
   };
 }
@@ -379,19 +421,7 @@ function loadSurfaceFromEnv(rootArg, overrides = {}) {
   });
 }
 
-// ───────────── Shared Command Router ─────────────
-
-function authFromBody(body) {
-  return {
-    sessionId: body?.session_id ?? null,
-    bindToken: body?.bind_token ?? null,
-  };
-}
-
-async function enforceCommandLease(docPath, body) {
-  const { sessionId, bindToken } = authFromBody(body);
-  await verifyLease(docPath, { sessionId, bindToken, allowUnbound: true });
-}
+// ───────────── Shared Command Router Adapter ─────────────
 
 function dispatchReceipt(surface, task) {
   return {
@@ -402,102 +432,6 @@ function dispatchReceipt(surface, task) {
     next: surface?.file ? `node ${fileURLToPath(import.meta.url)} tasks ${surface.file}` : '',
   };
 }
-
-const openHandler = async ({ docPath, body }) => {
-  const snap = await openDocumentSnapshot(docPath);
-  return {
-    ...snap,
-    lease: await publicLeaseView(docPath, authFromBody(body)),
-  };
-};
-
-const ROUTES = {
-  open: openHandler,
-  doc: openHandler,
-  lease: async ({ docPath, body }) => ({
-    ok: true,
-    lease: await publicLeaseView(docPath, authFromBody(body)),
-  }),
-  heartbeat: async ({ docPath, body }) => {
-    const renewed = await renewLease(docPath, {
-      sessionId: body?.session_id ?? null,
-      bindToken: body?.bind_token ?? null,
-      ownerPid: body?.owner_pid ?? null,
-      ttlMs: body?.ttl_ms,
-      waiter: Boolean(body?.waiter),
-      role: body?.role ?? 'client',
-    });
-    return { ok: true, lease: await publicLeaseView(renewed.lease) };
-  },
-  sync: async ({ docPath, body }) => {
-    await enforceCommandLease(docPath, body);
-    const out = await syncDocument(docPath, body);
-    return { ...out, lease: await publicLeaseView(docPath, authFromBody(body)) };
-  },
-  suggestions: async ({ docPath }) => listSuggestions(docPath),
-  suggest: async ({ docPath, body }) => pushSuggestions(docPath, body),
-  suggest_decide: async ({ docPath, body }) => {
-    await enforceCommandLease(docPath, body);
-    return decideSuggestion(docPath, body);
-  },
-  decide: async ({ docPath, body }) => {
-    await enforceCommandLease(docPath, body);
-    return decideSuggestion(docPath, body);
-  },
-  suggest_accept_all: async ({ docPath, body }) => {
-    await enforceCommandLease(docPath, body);
-    return acceptAllSuggestions(docPath, body);
-  },
-  accept_all: async ({ docPath, body }) => {
-    await enforceCommandLease(docPath, body);
-    return acceptAllSuggestions(docPath, body);
-  },
-  cmdk: async ({ surface, docPath, body }) => {
-    await enforceCommandLease(docPath, body);
-    const out = await dispatchCmdk(docPath, { ...body, sessionId: body?.session_id ?? null });
-    return { ...out, dispatch: dispatchReceipt(surface, out.task) };
-  },
-  flags_verify: async ({ surface, docPath, body }) => {
-    await enforceCommandLease(docPath, body);
-    const out = await dispatchFlags(docPath, { ...body, sessionId: body?.session_id ?? null });
-    return { ...out, dispatch: dispatchReceipt(surface, out.task) };
-  },
-  notes: async ({ docPath }) => listNotes(docPath),
-  note_add: async ({ docPath, body }) => {
-    await enforceCommandLease(docPath, body);
-    return addNote(docPath, body);
-  },
-  note_delete: async ({ docPath, body }) => {
-    await enforceCommandLease(docPath, body);
-    return deleteNote(docPath, body);
-  },
-  note_reopen: async ({ docPath, body }) => {
-    await enforceCommandLease(docPath, body);
-    return reopenNote(docPath, body);
-  },
-  note_submit: async ({ surface, docPath, body }) => {
-    await enforceCommandLease(docPath, body);
-    const out = await submitNotes(docPath, { sessionId: body?.session_id ?? null });
-    return { ...out, dispatch: dispatchReceipt(surface, out.task) };
-  },
-  tasks: async ({ docPath, body }) => listTasks(docPath, { status: body?.status ?? null }),
-  claim: async ({ docPath, body }) => claimTask(docPath, body),
-  complete: async ({ docPath, body }) => completeTask(docPath, body),
-  history: async ({ docPath }) => ({ ok: true, ...listVersions(docPath) }),
-  restore: async ({ docPath, body }) => {
-    await enforceCommandLease(docPath, body);
-    return restoreHistoryVersion(docPath, body);
-  },
-  asset_upload: async ({ docPath, body }) => {
-    await enforceCommandLease(docPath, body);
-    return saveUploadedAsset(docPath, {
-      filename: body?.filename,
-      ext: body?.ext,
-      bytesBase64: body?.bytes_base64,
-      sourcePath: body?.source_path,
-    });
-  },
-};
 
 export async function runCommand(surface, payload, { browser = true } = {}) {
   try {
@@ -510,13 +444,24 @@ export async function runCommand(surface, payload, { browser = true } = {}) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       fail('command_shape', 'Command body must be a JSON object');
     }
-    if (browser && MODEL_ONLY_ROUTES.has(route)) {
+    const canonical = resolveRouteName(route);
+    if (browser && (MODEL_ONLY_ROUTES.has(route) || (canonical && MODEL_ONLY_ROUTES.has(canonical)))) {
       fail('command_operation', `Browser cannot execute model-only route "${route}"`);
     }
-    const handler = ROUTES[route];
-    if (!handler) fail('command_operation', `Unknown route: ${route}`);
+    if (!canonical) fail('command_operation', `Unknown route: ${route}`);
     const { docPath } = docBindingOf(surface);
-    return await handler({ surface, docPath, body, model: !browser });
+    const out = await dispatchRoute(canonical, body, {
+      docPath,
+      allowUnbound: true,
+      activeSessionId: null,
+      deliverTask: (task) => dispatchReceipt(surface, task),
+      browser,
+    });
+    if (canonical === 'suggest' && out?.ok) {
+      const upgraded = await maybeUpgradeSurfaceForMermaid(docPath, out.added);
+      if (upgraded) return { ...out, mermaid_upgraded: true };
+    }
+    return out;
   } catch (err) {
     return {
       ok: false,
@@ -570,7 +515,7 @@ async function cmdOpen(args) {
     sessionId,
     bindToken: opts['bind-token'] || opts.token || null,
     runtime,
-    idleExitGraceMs: opts.grace !== undefined ? Number(opts.grace) : 5000,
+    idleExitGraceMs: opts.grace !== undefined ? Number(opts.grace) : DEFAULT_IDLE_EXIT_GRACE_MS,
     onClose: () => process.exit(0),
   });
   process.stdout.write(`${JSON.stringify({
@@ -592,8 +537,11 @@ async function cmdOpen(args) {
 async function cmdSurface(args) {
   const { opts, positional } = parseFlagList(args, []);
   const docArg = positional[0];
-  if (!docArg) fail('cli_args', 'Usage: planners-note surface <doc.md> [--json]');
-  const out = await buildSurface({ docPath: docArg });
+  if (!docArg) fail('cli_args', 'Usage: planners-note surface <doc.md> [--json] [--mermaid]');
+  const out = await buildSurface({
+    docPath: docArg,
+    ...(opts.mermaid ? { includeMermaid: true } : {}),
+  });
   if (opts.json) {
     process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
   } else {
@@ -634,16 +582,18 @@ async function cmdSuggest(args) {
     fail('suggest_shape', 'Input is not valid JSON');
   }
   const out = await pushSuggestions(docArg, parsed);
-  process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
+  const upgraded = out?.ok ? await maybeUpgradeSurfaceForMermaid(docArg, out.added) : false;
+  const receipt = upgraded ? { ...out, mermaid_upgraded: true } : out;
+  process.stdout.write(`${JSON.stringify(receipt, null, 2)}\n`);
 }
 
 async function cmdTasks(args) {
-  const { opts, positional } = parseFlagList(args, ['status', 'claim', 'complete', 'summary']);
+  const { opts, positional } = parseFlagList(args, ['status', 'claim', 'complete', 'summary', 'session']);
   const target = positional[0];
   if (!target) fail('cli_args', 'Usage: planners-note tasks <doc.md|review-surface.json> [--take|--claim <id>|--complete <id>]');
   const docPath = resolveDocTarget(target);
   let out;
-  if (opts.take) out = await takeNextTask(docPath);
+  if (opts.take) out = await takeNextTask(docPath, { sessionId: opts.session || null });
   else if (opts.claim) out = await claimTask(docPath, { task_id: opts.claim });
   else if (opts.complete) out = await completeTask(docPath, { task_id: opts.complete, summary: opts.summary ?? null });
   else out = await listTasks(docPath, { status: opts.status ?? null });

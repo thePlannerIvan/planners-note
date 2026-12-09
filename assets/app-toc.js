@@ -10,6 +10,7 @@
 
   function createToc({ tocEl, paperEl, getEditor, flushSaves, onStatus }) {
     let outline = [];
+    let lastOutlineSig = null;
     let activeIdx = -1;
     let dragState = null;
     let dropLine = null;
@@ -37,6 +38,9 @@
 
     const render = (nextOutline) => {
       outline = Array.isArray(nextOutline) ? nextOutline : [];
+      const nextSig = outline.map((h) => `${h.level ?? 1}:${h.text ?? ''}:${h.from ?? ''}:${h.blockIndex ?? h.spanIndex ?? ''}`).join('\n');
+      if (nextSig === lastOutlineSig) return;
+      lastOutlineSig = nextSig;
       tocEl.replaceChildren();
       if (!outline.length) {
         const empty = document.createElement('p');

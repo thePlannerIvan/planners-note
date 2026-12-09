@@ -8,17 +8,7 @@ import TableHeader from '@tiptap/extension-table-header';
 import TableCell from '@tiptap/extension-table-cell';
 import { TextSelection } from '@tiptap/pm/state';
 import { CellSelection, TableMap } from '@tiptap/pm/tables';
-
-const ICONS = {
-  addRow: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="5" rx="1"/><path d="M8 10v4M6 12h4"/></svg>',
-  delRow: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="5" rx="1"/><path d="M5.5 12h5"/></svg>',
-  addCol: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="2" width="5" height="12" rx="1"/><path d="M12 6v4M10 8h4"/></svg>',
-  delCol: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="2" width="5" height="12" rx="1"/><path d="M10 8h4"/></svg>',
-  alignLeft: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4h11M2.5 8h7M2.5 12h9.5"/></svg>',
-  alignCenter: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4h11M4.5 8h7M3.5 12h9"/></svg>',
-  alignRight: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4h11M6.5 8h7M4 12h9.5"/></svg>',
-  delTable: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.2a1 1 0 0 0 1 .8h3.8a1 1 0 0 0 1-.8l.6-8.2"/></svg>',
-};
+import { positionFloating, UI_ICONS } from '../ui-utils.js';
 
 const alignAttribute = {
   textAlign: {
@@ -177,16 +167,16 @@ export function createTableToolbarController({ getEditor }) {
   bar.hidden = true;
 
   const buttons = [
-    ['addRowAfter', ICONS.addRow, '下方插行', (ed) => ed.chain().focus().addRowAfter().run()],
-    ['deleteRow', ICONS.delRow, '删除当前行', (ed) => ed.chain().focus().deleteRow().run()],
-    ['addColumnAfter', ICONS.addCol, '右侧插列', (ed) => ed.chain().focus().addColumnAfter().run()],
-    ['deleteColumn', ICONS.delCol, '删除当前列', (ed) => ed.chain().focus().deleteColumn().run()],
+    ['addRowAfter', UI_ICONS.addRow, '下方插行', (ed) => ed.chain().focus().addRowAfter().run()],
+    ['deleteRow', UI_ICONS.delRow, '删除当前行', (ed) => ed.chain().focus().deleteRow().run()],
+    ['addColumnAfter', UI_ICONS.addCol, '右侧插列', (ed) => ed.chain().focus().addColumnAfter().run()],
+    ['deleteColumn', UI_ICONS.delCol, '删除当前列', (ed) => ed.chain().focus().deleteColumn().run()],
     ['sep1'],
-    ['alignLeft', ICONS.alignLeft, '左对齐', (ed) => setColumnAlign(ed, 'left')],
-    ['alignCenter', ICONS.alignCenter, '居中对齐', (ed) => setColumnAlign(ed, 'center')],
-    ['alignRight', ICONS.alignRight, '右对齐', (ed) => setColumnAlign(ed, 'right')],
+    ['alignLeft', UI_ICONS.alignLeft, '左对齐', (ed) => setColumnAlign(ed, 'left')],
+    ['alignCenter', UI_ICONS.alignCenter, '居中对齐', (ed) => setColumnAlign(ed, 'center')],
+    ['alignRight', UI_ICONS.alignRight, '右对齐', (ed) => setColumnAlign(ed, 'right')],
     ['sep2'],
-    ['deleteTable', ICONS.delTable, '删除表格', (ed) => ed.chain().focus().deleteTable().run()],
+    ['deleteTable', UI_ICONS.delTable, '删除表格', (ed) => ed.chain().focus().deleteTable().run()],
   ];
 
   for (const spec of buttons) {
@@ -241,12 +231,7 @@ export function createTableToolbarController({ getEditor }) {
       return;
     }
     bar.hidden = false;
-    const w = bar.offsetWidth || 240;
-    const h = bar.offsetHeight || 30;
-    const left = Math.max(12, Math.min(rect.right - w, window.innerWidth - w - 12));
-    const top = Math.max(54, rect.top - h - 6);
-    bar.style.left = `${left}px`;
-    bar.style.top = `${top}px`;
+    positionFloating(bar, rect, { prefer: 'above', align: 'right', margin: 12, gap: 6, minTop: 54, fallbackWidth: 240, fallbackHeight: 30 });
   };
 
   return {

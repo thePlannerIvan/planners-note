@@ -1,15 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { buildSurface } from '../scripts/planners-note.mjs';
-import { acquireLease } from '../scripts/lib/lease.mjs';
-import { addNote, completeTask, listNotes, listSuggestions, listTasks, pushSuggestions } from '../scripts/lib/review-queue.mjs';
+import { acquireLease, leasePathFor, presencePathFor } from '../scripts/lib/lease.mjs';
+import {
+  addNote,
+  baselinePathFor,
+  completeTask,
+  listNotes,
+  listSuggestions,
+  listTasks,
+  pushSuggestions,
+  suggestionsPathFor,
+  takeNextTask,
+} from '../scripts/lib/review-queue.mjs';
 import { startServer } from '../scripts/lib/server.mjs';
+import { waitForTask } from '../scripts/lib/wait.mjs';
 
 function loadPlaywright() {
   const req = createRequire(import.meta.url);
@@ -640,10 +651,9 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       // 3. TOCTOU race: start adoptDisk while clean, type mid-flight -> must NOT clobber!
       let releaseDocFetch;
       const docFetchGate = new Promise((r) => { releaseDocFetch = r; });
-      let interceptOnce = true;
+      let gateOpen = true;
       await page.route('**/api/doc*', async (route) => {
-        if (interceptOnce) {
-          interceptOnce = false;
+        if (gateOpen) {
           await docFetchGate;
         }
         await route.continue();
@@ -654,6 +664,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.evaluate(() => {
         window.__plannersNoteApp.editor.pmEditor.chain().focus().insertContent('MID_FLIGHT_EDIT ').run();
       });
+      gateOpen = false;
       releaseDocFetch();
       assert.equal(await adoptPromise, false);
       assert.ok((await page.evaluate(() => window.__plannersNoteApp.editor.getContent())).includes('MID_FLIGHT_EDIT'));
@@ -1957,7 +1968,11 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
         && document.querySelector('#notesList .note-row:not(.note-draft):not(.is-handled) .note-text')?.textContent === '初版意见：语气太生硬'
       ));
 
-      // Clicking draft note re-enters inline editing; editing + Cmd+Enter saves via addNote+deleteNote & submits new task
+      // Clicking draft note re-enters inline editing; editing + Cmd+Enter saves in-place via note_update & submits new task
+      const reopenedNoteId = await page.evaluate(() => (
+        document.querySelector('#notesList .note-row:not(.note-draft):not(.is-handled)')?.dataset?.noteId ?? ''
+      ));
+      assert.ok(reopenedNoteId, 'Reopened draft row must have data-note-id');
       await page.click('#notesList .note-row:not(.note-draft):not(.is-handled) .note-jump');
       await page.waitForSelector('#notesList .note-edit-text');
       await page.fill('#notesList .note-edit-text', '追改后的精准意见：改用用户视角表达');
@@ -1972,9 +1987,10 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       });
 
       const diskNotesAfterEdit = (await listNotes(docPath)).notes;
-      assert.equal(diskNotesAfterEdit.some((n) => n.text === '初版意见：语气太生硬'), false, 'Old note must be replaced cleanly');
+      assert.equal(diskNotesAfterEdit.some((n) => n.text === '初版意见：语气太生硬'), false, 'Old note text must be updated cleanly');
       const editedDisk = diskNotesAfterEdit.find((n) => n.text === '追改后的精准意见：改用用户视角表达');
       assert.ok(editedDisk, 'Edited note must be persisted on disk');
+      assert.equal(editedDisk.id, reopenedNoteId, 'In-place note_update must preserve original note ID');
       assert.equal(editedDisk.status, 'submitted');
       assert.equal(editedDisk.anchor?.exact, '需要打磨的一段话。', 'Edited note must preserve original anchor');
 
@@ -2010,6 +2026,1281 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
     } finally {
       await context.close();
       await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('View-state isolation (CE-6c: fold/callout/image resize = 0 dirty & 0 writes), link ref badge (CE-6a), mixed list writeback (CE-6b) & metachar escaping (CE-6d)', async () => {
+    const initial = [
+      '# View State & Lossless Fidelity',
+      '',
+      'Section intro paragraph.',
+      '',
+      '> [!note]- Initial Collapsed',
+      '> Hidden body line',
+      '',
+      '> [!tip] Open Tip',
+      '> Visible tip line',
+      '',
+      '![Diagram](media/keep.png)',
+      '',
+      '- bullet alpha',
+      '- [x] task beta',
+      '* bullet gamma',
+      '',
+      'See [docs][d] and [guide][g].',
+      '',
+      '[d]: https://example.com/docs "Docs"',
+      '[g]: https://example.com/guide',
+      '',
+      'Tail paragraph before edit.',
+      '',
+    ].join('\n');
+    const { dir, docPath } = makeTempDoc(initial);
+    mkdirSync(join(dir, 'media'), { recursive: true });
+    writeFileSync(join(dir, 'media', 'keep.png'), VALID_PNG);
+
+    const srv = await startServer({ docPath, port: 0, sessionId: 'sess-e2e-t06', idleExitGraceMs: 0 });
+    const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+    const page = await context.newPage();
+    let syncRequests = 0;
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && req.url().includes('/api/sync')) {
+        syncRequests += 1;
+      }
+    });
+
+    try {
+      await page.goto(srv.url, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
+      await page.waitForSelector('.pm-link-ref-def');
+      await page.waitForSelector('.pm-image-figure img.pm-image-el');
+
+      // 1. CE-6a: Link reference definitions render as visible read-only badge (NOT invisible blank paragraph)
+      const refBadge = await page.evaluate(() => {
+        const el = document.querySelector('.pm-link-ref-def');
+        const rect = el?.getBoundingClientRect();
+        return {
+          exists: Boolean(el),
+          height: rect?.height ?? 0,
+          text: el?.textContent ?? '',
+          refCount: el?.dataset?.refCount ?? '',
+        };
+      });
+      assert.equal(refBadge.exists, true);
+      assert.ok(refBadge.height > 12, 'Link ref badge must have visible height');
+      assert.equal(refBadge.refCount, '2');
+      assert.ok(refBadge.text.includes('[d]') && refBadge.text.includes('[g]'));
+
+      // 2. Verify initial callout states before any toggle
+      const initialCallouts = await page.evaluate(() => [...document.querySelectorAll('.pm-callout')].map((c) => ({
+        collapsed: c.classList.contains('is-collapsed'),
+        bodyHidden: c.querySelector('.pm-callout-body')?.hidden ?? false,
+      })));
+      assert.deepEqual(initialCallouts, [
+        { collapsed: true, bodyHidden: true },
+        { collapsed: false, bodyHidden: false },
+      ]);
+
+      // 3. CE-6c: Toggle callout collapse/expand (both callouts) -> ZERO dirty, ZERO changeCounter, ZERO sync!
+      const calloutFolds = page.locator('.pm-callout-fold');
+      await calloutFolds.nth(0).click();
+      await calloutFolds.nth(1).click();
+      const toggledCallouts = await page.evaluate(() => [...document.querySelectorAll('.pm-callout')].map((c) => ({
+        collapsed: c.classList.contains('is-collapsed'),
+        bodyHidden: c.querySelector('.pm-callout-body')?.hidden ?? false,
+      })));
+      assert.deepEqual(toggledCallouts, [
+        { collapsed: false, bodyHidden: false },
+        { collapsed: true, bodyHidden: true },
+      ]);
+
+      // 4. CE-6c: Drag image resize handle -> width changes locally, ZERO dirty, ZERO changeCounter, ZERO sync!
+      const handleBox = await page.locator('.pm-image-resize-handle').boundingBox();
+      assert.ok(handleBox, 'Resize handle must have bounding box');
+      await page.mouse.move(handleBox.x + handleBox.width / 2, handleBox.y + handleBox.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(handleBox.x + handleBox.width / 2 + 180, handleBox.y + handleBox.height / 2, { steps: 5 });
+      await page.mouse.up();
+      const resizedWidth = await page.evaluate(() => document.querySelector('.pm-image-frame')?.style?.width || '');
+      assert.match(resizedWidth, /^\d+px$/, 'Image frame must have resized px width');
+
+      // 5. CE-6c: Toggle heading fold -> folds children locally, ZERO dirty, ZERO changeCounter, ZERO sync!
+      await page.click('.pm-heading-fold-btn', { force: true });
+      await page.waitForSelector('.pm-folded-hidden', { state: 'attached' });
+
+      // Wait longer than autosaveMs (350ms) to confirm ZERO background syncs were triggered
+      await page.waitForTimeout(550);
+      const viewOnlyMetrics = await page.evaluate(() => ({
+        isDirty: window.__plannersNoteApp.editor.isDirty(),
+        changeCounter: window.__plannersNoteApp.editor.getChangeCounter(),
+      }));
+      assert.equal(viewOnlyMetrics.isDirty, false, 'Pure view-state actions must NEVER mark document dirty');
+      assert.equal(viewOnlyMetrics.changeCounter, 0, 'Pure view-state actions must NEVER bump changeCounter');
+      assert.equal(syncRequests, 0, 'Pure view-state actions must produce ZERO /api/sync calls');
+      assert.equal(readFileSync(docPath, 'utf8'), initial, 'Disk .md bytes must be 100% unchanged after view-state actions');
+
+      // 6. Reload page -> ALL THREE client-local view states persist via localStorage while disk stays untouched!
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
+      await page.waitForSelector('.pm-folded-hidden', { state: 'attached' });
+      // Unfold heading so we can inspect callouts & image
+      await page.click('.pm-heading-fold-btn.is-folded', { force: true });
+      await page.waitForFunction(() => document.querySelectorAll('.pm-heading-fold-btn.is-folded').length === 0);
+
+      const persistedAfterReload = await page.evaluate(() => ({
+        callouts: [...document.querySelectorAll('.pm-callout')].map((c) => ({
+          collapsed: c.classList.contains('is-collapsed'),
+          bodyHidden: c.querySelector('.pm-callout-body')?.hidden ?? false,
+        })),
+        imgWidth: document.querySelector('.pm-image-frame')?.style?.width || '',
+        isDirty: window.__plannersNoteApp.editor.isDirty(),
+      }));
+      assert.deepEqual(persistedAfterReload.callouts, [
+        { collapsed: false, bodyHidden: false },
+        { collapsed: true, bodyHidden: true },
+      ]);
+      assert.equal(persistedAfterReload.imgWidth, resizedWidth);
+      assert.equal(persistedAfterReload.isDirty, false);
+      assert.equal(syncRequests, 0);
+      assert.equal(readFileSync(docPath, 'utf8'), initial);
+
+      // 7. CE-6d + CE-6b + CE-6a: Edit ONLY tail paragraph with literal Markdown metacharacters, save, reload!
+      await page.evaluate(() => {
+        const ed = window.__plannersNoteApp.editor.pmEditor;
+        const { doc } = ed.state;
+        const lastPos = doc.content.size - doc.lastChild.nodeSize;
+        ed.chain()
+          .setTextSelection({ from: lastPos + 1, to: lastPos + doc.lastChild.nodeSize - 1 })
+          .insertContent('Use *foo* and [bar](baz) literally')
+          .run();
+      });
+      await page.evaluate(() => window.__plannersNoteApp.editor.flushSync());
+
+      const diskAfterEdit1 = readFileSync(docPath, 'utf8');
+      assert.ok(diskAfterEdit1.includes('> [!note]- Initial Collapsed\n> Hidden body line'), 'Callout fold syntax must stay untouched');
+      assert.ok(diskAfterEdit1.includes('> [!tip] Open Tip\n> Visible tip line'), 'Open callout must stay untouched');
+      assert.ok(diskAfterEdit1.includes('![Diagram](media/keep.png)'), 'Image markdown must stay untouched without width');
+      assert.ok(diskAfterEdit1.includes('- bullet alpha\n- [x] task beta\n* bullet gamma'), 'Mixed list block group must stay byte-for-byte untouched');
+      assert.ok(diskAfterEdit1.includes('[d]: https://example.com/docs "Docs"\n[g]: https://example.com/guide'), 'Link ref defs must stay byte-for-byte untouched');
+
+      // Second consecutive edit (exercises refreshSnapshotStoreFromSynced on multi-node block groups!)
+      await page.waitForTimeout(120);
+      await page.evaluate(() => {
+        const ed = window.__plannersNoteApp.editor.pmEditor;
+        const { doc } = ed.state;
+        const lastPos = doc.content.size - doc.lastChild.nodeSize;
+        ed.chain()
+          .setTextSelection({ from: lastPos + 1, to: lastPos + doc.lastChild.nodeSize - 1 })
+          .insertContent('Use *foo* and [bar](baz) literally!')
+          .run();
+      });
+      await page.evaluate(() => window.__plannersNoteApp.editor.flushSync());
+
+      const diskAfterEdit2 = readFileSync(docPath, 'utf8');
+      assert.ok(diskAfterEdit2.includes('- bullet alpha\n- [x] task beta\n* bullet gamma'), 'Mixed list must survive 2nd consecutive save byte-for-byte');
+      assert.ok(diskAfterEdit2.includes('[d]: https://example.com/docs "Docs"\n[g]: https://example.com/guide'), 'Link ref defs must survive 2nd consecutive save byte-for-byte');
+
+      // Reload and confirm literal metacharacters rendered as plain text (ZERO <em>, ZERO <a>!)
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
+      const tailDom = await page.evaluate(() => {
+        const paras = [...document.querySelectorAll('.ProseMirror > p')];
+        const lastP = paras[paras.length - 1];
+        return {
+          text: lastP?.textContent ?? '',
+          emCount: lastP?.querySelectorAll('em').length ?? 0,
+          linkCount: lastP?.querySelectorAll('a').length ?? 0,
+        };
+      });
+      assert.equal(tailDom.text, 'Use *foo* and [bar](baz) literally!');
+      assert.equal(tailDom.emCount, 0, 'Literal *foo* must NOT become <em> on reload');
+      assert.equal(tailDom.linkCount, 0, 'Literal [bar](baz) must NOT become <a> on reload');
+    } finally {
+      await context.close();
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('CE-5: baseline_missing shows non-native conflict banner with version summaries and all 3 choices (Compare / Reload / Overwrite)', async () => {
+    const { dir, docPath } = makeTempDoc('# Baseline Guard\n\nOriginal line.\n');
+    const srv = await startServer({ docPath, port: 0, idleExitGraceMs: 0 });
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    let dialogTriggered = false;
+    page.on('dialog', async (d) => {
+      dialogTriggered = true;
+      await d.dismiss();
+    });
+    try {
+      await page.goto(srv.baseUrl, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
+
+      // 1. Make editor dirty locally, then simulate missing baseline + external disk rewrite
+      await page.evaluate(() => {
+        window.__plannersNoteApp.editor.pmEditor.chain().focus().insertContent('Local draft A. ').run();
+      });
+      const externalDiskV1 = '# Baseline Guard\n\nExternal rewrite V1.\n';
+      rmSync(baselinePathFor(docPath), { force: true });
+      writeFileSync(docPath, externalDiskV1, 'utf8');
+
+      // Flush save -> server returns 409 baseline_missing -> banner appears with summaries & 3 explicit buttons; disk untouched
+      const res1 = await page.evaluate(() => window.__plannersNoteApp.flushSaves());
+      assert.equal(res1.ok, false);
+      assert.equal(res1.code, 'baseline_missing');
+      assert.equal(readFileSync(docPath, 'utf8'), externalDiskV1, 'Disk must remain untouched on baseline_missing');
+      await page.waitForSelector('#syncConflictBanner:not([hidden])');
+      await page.waitForSelector('#conflictCompareBtn');
+      await page.waitForSelector('#conflictReloadBtn');
+      await page.waitForSelector('#conflictOverwriteBtn');
+      const summaryText = await page.locator('#syncConflictBanner .sync-conflict-summary').innerText();
+      assert.ok(summaryText.includes('当前编辑') && summaryText.includes('磁盘版本'), `Expected version summaries in banner, got: ${summaryText}`);
+      assert.ok(summaryText.includes('External rewrite V1'), `Expected disk preview in summary, got: ${summaryText}`);
+
+      // 2. Choice A ("保留对比"): keeps disk intact and turns editor diff into reviewable external suggestion!
+      await page.click('#conflictCompareBtn');
+      await page.waitForFunction(() => (
+        document.querySelector('#syncConflictBanner')?.hidden === true
+        && !window.__plannersNoteApp.editor.isDirty()
+        && document.querySelectorAll('.cm-pmd-replace, .pm-pmd-stack-ins').length > 0
+      ), undefined, { timeout: 6000 });
+      assert.equal(readFileSync(docPath, 'utf8'), externalDiskV1, '保留对比 must keep disk intact without overwriting');
+
+      // 3. Trigger baseline_missing again -> Choice B ("重新加载磁盘") adopts disk V2 and hides banner
+      await page.evaluate(() => {
+        window.__plannersNoteApp.editor.pmEditor.chain().focus().insertContent('Local draft B. ').run();
+      });
+      const externalDiskV2 = '# Baseline Guard\n\nExternal rewrite V2.\n';
+      rmSync(baselinePathFor(docPath), { force: true });
+      writeFileSync(docPath, externalDiskV2, 'utf8');
+
+      const res2 = await page.evaluate(() => window.__plannersNoteApp.flushSaves());
+      assert.equal(res2.ok, false);
+      assert.equal(res2.code, 'baseline_missing');
+      assert.equal(readFileSync(docPath, 'utf8'), externalDiskV2);
+      await page.waitForSelector('#syncConflictBanner:not([hidden])');
+
+      await page.click('#conflictReloadBtn');
+      await page.waitForFunction(() => (
+        document.querySelector('#syncConflictBanner')?.hidden === true
+        && window.__plannersNoteApp.editor.getContent().includes('External rewrite V2.')
+        && !window.__plannersNoteApp.editor.isDirty()
+      ));
+      assert.equal(readFileSync(docPath, 'utf8'), externalDiskV2);
+
+      // 4. Trigger baseline_missing again -> Choice C ("覆盖磁盘") sends force: true and updates disk
+      await page.evaluate(() => {
+        window.__plannersNoteApp.editor.pmEditor.chain().focus().insertContent('Forced local text. ').run();
+      });
+      const externalDiskV3 = '# Baseline Guard\n\nExternal rewrite V3.\n';
+      rmSync(baselinePathFor(docPath), { force: true });
+      writeFileSync(docPath, externalDiskV3, 'utf8');
+
+      const res3 = await page.evaluate(() => window.__plannersNoteApp.flushSaves());
+      assert.equal(res3.ok, false);
+      assert.equal(res3.code, 'baseline_missing');
+      assert.equal(readFileSync(docPath, 'utf8'), externalDiskV3);
+      await page.waitForSelector('#syncConflictBanner:not([hidden])');
+
+      await page.click('#conflictOverwriteBtn');
+      await page.waitForFunction(() => (
+        document.querySelector('#syncConflictBanner')?.hidden === true
+        && !window.__plannersNoteApp.editor.isDirty()
+      ));
+      assert.ok(readFileSync(docPath, 'utf8').includes('Forced local text.'));
+      assert.equal(dialogTriggered, false, 'Zero native confirm/alert dialogs allowed');
+    } finally {
+      await context.close();
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('CE-15 + I-13 + P15: single-request atomic sync accept/accept-all/undo/redo, zero flash, and symmetric red/green Cmd+Z/Cmd+Shift+Z with reload persistence', async () => {
+    const initial = [
+      '# Atomic & Symmetric Undo',
+      '',
+      'Sentence with teh typo and weak wording.',
+      '',
+      '- Stacked old item 1',
+      '- Stacked old item 2',
+      '',
+      'Batch alpha word and beta word.',
+      '',
+      'Guard target phrase here.',
+      '',
+    ].join('\n');
+    const { dir, docPath } = makeTempDoc(initial);
+    const srv = await startServer({ docPath, port: 0, idleExitGraceMs: 0 });
+    const context = await browser.newContext({ viewport: { width: 1360, height: 860 } });
+    const page = await context.newPage();
+
+    const apiLog = [];
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && req.url().includes('/api/')) {
+        const pathname = new URL(req.url()).pathname;
+        let body = null;
+        try { body = req.postDataJSON(); } catch { /* ignore */ }
+        apiLog.push({ pathname, body });
+      }
+    });
+
+    try {
+      await page.goto(srv.baseUrl, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
+
+      await pushSuggestions(docPath, [
+        { id: 's_at_inline', kind: 'replace', source: 'agent', anchor: { exact: 'teh' }, replacement: 'the', reason: 'typo' },
+        { id: 's_at_rej_inline', kind: 'replace', source: 'agent', anchor: { exact: 'weak' }, replacement: 'strong', reason: 'tone' },
+        {
+          id: 's_at_rej_stack',
+          kind: 'replace',
+          source: 'agent',
+          anchor: { exact: '- Stacked old item 1\n- Stacked old item 2' },
+          replacement: '- Stacked new item A\n- Stacked new item B',
+          reason: 'restructure',
+        },
+      ]);
+      await page.waitForSelector('.cm-pmd-replace[data-suggestion-id="s_at_inline"]');
+      await page.waitForSelector('.cm-pmd-replace[data-suggestion-id="s_at_rej_inline"]');
+      await page.waitForSelector('.pm-pmd-stack-ins[data-suggestion-id="s_at_rej_stack"]');
+
+      // 1. CE-15: Click green on inline suggestion -> SINGLE atomic POST /api/sync with suggestion_ops, ZERO /api/suggest/decide, ZERO red/green flash!
+      apiLog.length = 0;
+      await page.evaluate(() => {
+        window.__reappearCount = 0;
+        let gone = false;
+        window.__flashObserver = new MutationObserver(() => {
+          const present = Boolean(document.querySelector('[data-suggestion-id="s_at_inline"]'));
+          if (!present) gone = true;
+          else if (gone && present) window.__reappearCount += 1;
+        });
+        window.__flashObserver.observe(document.querySelector('.ProseMirror'), { childList: true, subtree: true });
+      });
+
+      await page.click('.cm-pmd-replace[data-suggestion-id="s_at_inline"] .cm-pmd-ins');
+      await page.waitForFunction(() => (
+        !document.querySelector('[data-suggestion-id="s_at_inline"]')
+        && !window.__plannersNoteApp.editor.isDirty()
+      ));
+      await page.waitForTimeout(100);
+
+      const flashCount = await page.evaluate(() => {
+        window.__flashObserver?.disconnect();
+        return window.__reappearCount;
+      });
+      assert.equal(flashCount, 0, 'Accepting green suggestion must produce ZERO red/green flash');
+      const syncCalls1 = apiLog.filter((r) => r.pathname === '/api/sync');
+      const decideCalls1 = apiLog.filter((r) => r.pathname === '/api/suggest/decide');
+      assert.equal(decideCalls1.length, 0, 'Green accept must NOT send a second /api/suggest/decide call');
+      assert.equal(syncCalls1.length, 1, `Expected exactly 1 atomic /api/sync call, got ${syncCalls1.length}`);
+      assert.deepEqual(syncCalls1[0].body?.suggestion_ops, [{ id: 's_at_inline', status: 'accepted' }]);
+      assert.ok(readFileSync(docPath, 'utf8').includes('Sentence with the typo'));
+      assert.equal((await listSuggestions(docPath)).suggestions.find((s) => s.id === 's_at_inline')?.status, 'accepted');
+
+      // 2. I-13: Click RED on inline suggestion -> 1-step Cmd+Z restores pending & syncs to disk -> reload preserves pending -> Red + Cmd+Z + Cmd+Shift+Z persists rejected!
+      apiLog.length = 0;
+      await page.click('.cm-pmd-replace[data-suggestion-id="s_at_rej_inline"] .cm-pmd-del');
+      await page.waitForFunction(() => (
+        !document.querySelector('[data-suggestion-id="s_at_rej_inline"]')
+        && !window.__plannersNoteApp.editor.isDirty()
+      ));
+      assert.equal((await listSuggestions(docPath)).suggestions.find((s) => s.id === 's_at_rej_inline')?.status, 'rejected');
+      assert.ok(readFileSync(docPath, 'utf8').includes('weak wording.'), 'Red reject keeps original text');
+
+      // 1-step Cmd+Z undoes red reject -> reappears & syncs pending to disk
+      await page.keyboard.press('ControlOrMeta+z');
+      await page.waitForSelector('.cm-pmd-replace[data-suggestion-id="s_at_rej_inline"]');
+      await page.waitForFunction(() => !window.__plannersNoteApp.editor.isDirty());
+      assert.equal((await listSuggestions(docPath)).suggestions.find((s) => s.id === 's_at_rej_inline')?.status, 'pending');
+
+      // 1-step Cmd+Shift+Z redoes red reject -> disappears & syncs rejected to disk
+      await page.keyboard.press('ControlOrMeta+Shift+z');
+      await page.waitForFunction(() => (
+        !document.querySelector('[data-suggestion-id="s_at_rej_inline"]')
+        && !window.__plannersNoteApp.editor.isDirty()
+      ));
+      assert.equal((await listSuggestions(docPath)).suggestions.find((s) => s.id === 's_at_rej_inline')?.status, 'rejected');
+
+      // Reload confirms persisted rejected state
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
+      await page.waitForSelector('.pm-pmd-stack-ins[data-suggestion-id="s_at_rej_stack"]');
+      assert.equal(await page.locator('[data-suggestion-id="s_at_rej_inline"]').count(), 0);
+      assert.equal(await page.locator('[data-suggestion-id="s_at_inline"]').count(), 0);
+
+      // 3. I-13: Click RED on STACKED suggestion -> 1-step Cmd+Z restores pending -> reload preserves pending!
+      await page.click('.pm-pmd-stack-del[data-suggestion-id="s_at_rej_stack"] li');
+      await page.waitForFunction(() => (
+        !document.querySelector('[data-suggestion-id="s_at_rej_stack"]')
+        && !window.__plannersNoteApp.editor.isDirty()
+      ));
+      assert.equal((await listSuggestions(docPath)).suggestions.find((s) => s.id === 's_at_rej_stack')?.status, 'rejected');
+
+      await page.keyboard.press('ControlOrMeta+z');
+      await page.waitForSelector('.pm-pmd-stack-ins[data-suggestion-id="s_at_rej_stack"]');
+      await page.waitForFunction(() => !window.__plannersNoteApp.editor.isDirty());
+      assert.equal((await listSuggestions(docPath)).suggestions.find((s) => s.id === 's_at_rej_stack')?.status, 'pending');
+
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
+      await page.waitForSelector('.pm-pmd-stack-ins[data-suggestion-id="s_at_rej_stack"]');
+
+      // 4. CE-15: Accept All sends SINGLE atomic /api/sync with all accepted IDs & ZERO /api/suggest/accept-all calls!
+      await pushSuggestions(docPath, [
+        { id: 's_all_1', kind: 'replace', source: 'agent', anchor: { exact: 'alpha word' }, replacement: 'ALPHA', reason: 'b1' },
+        { id: 's_all_2', kind: 'replace', source: 'agent', anchor: { exact: 'beta word' }, replacement: 'BETA', reason: 'b2' },
+      ]);
+      await page.waitForSelector('.cm-pmd-replace[data-suggestion-id="s_all_1"]');
+      await page.waitForSelector('.cm-pmd-replace[data-suggestion-id="s_all_2"]');
+      apiLog.length = 0;
+
+      await page.click('#reviewDock #acceptAllBtn');
+      await page.waitForFunction(() => (
+        !document.querySelector('[data-suggestion-id="s_all_1"]')
+        && !document.querySelector('[data-suggestion-id="s_all_2"]')
+        && !document.querySelector('[data-suggestion-id="s_at_rej_stack"]')
+        && !window.__plannersNoteApp.editor.isDirty()
+      ));
+      assert.equal(apiLog.filter((r) => r.pathname === '/api/suggest/accept-all').length, 0, 'Accept All must NOT send /api/suggest/accept-all');
+      const allSyncs = apiLog.filter((r) => r.pathname === '/api/sync');
+      assert.equal(allSyncs.length, 1, `Expected 1 atomic /api/sync for Accept All, got ${allSyncs.length}`);
+      const sentIds = (allSyncs[0].body?.suggestion_ops ?? []).map((o) => o.id).sort();
+      assert.deepEqual(sentIds, ['s_all_1', 's_all_2', 's_at_rej_stack']);
+      const diskAfterAll = readFileSync(docPath, 'utf8');
+      assert.ok(diskAfterAll.includes('Batch ALPHA and BETA.'));
+      assert.ok(diskAfterAll.includes('- Stacked new item A'));
+
+      // 5. P15: When /api/sync fails closed (baseline_missing), clicking green MUST NOT call /api/suggest/decide or mutate disk/suggestions.json!
+      await pushSuggestions(docPath, [
+        { id: 's_p15_guard', kind: 'replace', source: 'agent', anchor: { exact: 'Guard target phrase' }, replacement: 'Rewritten target', reason: 'p15' },
+      ]);
+      await page.waitForSelector('.cm-pmd-replace[data-suggestion-id="s_p15_guard"]');
+
+      // Make editor locally dirty first so fs.watch -> adoptDisk() cannot silently adopt the external disk write before click!
+      await page.evaluate(() => {
+        const ed = window.__plannersNoteApp.editor.pmEditor;
+        const end = ed.state.doc.content.size;
+        ed.chain().insertContentAt(end - 1, ' (unsaved)').run();
+      });
+      const externalOverwrite = `${readFileSync(docPath, 'utf8')}\nExternal line preventing merge.\n`;
+      rmSync(baselinePathFor(docPath), { force: true });
+      writeFileSync(docPath, externalOverwrite, 'utf8');
+      const sugsRawBefore = readFileSync(suggestionsPathFor(docPath), 'utf8');
+      apiLog.length = 0;
+
+      await page.click('.cm-pmd-replace[data-suggestion-id="s_p15_guard"] .cm-pmd-ins');
+      await page.waitForSelector('#syncConflictBanner:not([hidden])');
+      await page.waitForTimeout(80);
+
+      assert.equal(apiLog.filter((r) => r.pathname === '/api/suggest/decide').length, 0, 'Failed sync must NEVER call /api/suggest/decide');
+      assert.equal(readFileSync(docPath, 'utf8'), externalOverwrite, 'Disk .md must stay untouched on failed sync');
+      assert.equal(readFileSync(suggestionsPathFor(docPath), 'utf8'), sugsRawBefore, 'suggestions.json must stay untouched on failed sync');
+    } finally {
+      await context.close();
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('Q4 / CE-9: in-place note_update preserves ID & order; pending submitted editable/reopenable/deletable; claimed live SSE locks UI (处理中, 0 actions) & 409 guards', async () => {
+    const initial = [
+      '# 批注分级锁定端到端测试',
+      '',
+      '第一段待批注正文。',
+      '',
+      '第二段待批注正文。',
+      '',
+    ].join('\n');
+    const { dir, docPath } = makeTempDoc(initial);
+    const nA = await addNote(docPath, { text: '首条草稿原文', anchor: { exact: '第一段待批注正文。' } });
+    const nB = await addNote(docPath, { text: '次条草稿原文', anchor: { exact: '第二段待批注正文。' } });
+
+    const srv = await startServer({ docPath, port: 0, idleExitGraceMs: 0 });
+    const context = await browser.newContext({ viewport: { width: 1360, height: 860 } });
+    const page = await context.newPage();
+
+    const noteApiCalls = [];
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && req.url().includes('/api/note')) {
+        noteApiCalls.push(new URL(req.url()).pathname);
+      }
+    });
+
+    try {
+      await page.goto(srv.baseUrl, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
+      await page.waitForSelector(`#notesList .note-row[data-note-id="${nA.note.id}"]`);
+      await page.waitForSelector(`#notesList .note-row[data-note-id="${nB.note.id}"]`);
+
+      // 1. Edit first draft note IN-PLACE by clicking .note-text directly (DESIGN.md §3.1: zero explicit note-edit-btn) -> uses POST /api/note/update!
+      noteApiCalls.length = 0;
+      const rowA = page.locator(`#notesList .note-row[data-note-id="${nA.note.id}"]`);
+      assert.equal(await rowA.locator('.note-edit-btn').count(), 0, 'Must NOT render explicit .note-edit-btn button');
+      assert.equal(await rowA.locator('.note-text').getAttribute('title'), '点击文字编辑');
+      await rowA.locator('.note-text').click();
+      await page.waitForSelector(`#notesList .note-row[data-note-id="${nA.note.id}"] .note-edit-text`);
+      await page.fill(`#notesList .note-row[data-note-id="${nA.note.id}"] .note-edit-text`, '首条草稿原地改写');
+      await page.keyboard.press('Enter');
+      await page.waitForFunction((id) => (
+        !document.querySelector('#notesList .note-edit-text')
+        && document.querySelector(`#notesList .note-row[data-note-id="${id}"] .note-text`)?.textContent === '首条草稿原地改写'
+      ), nA.note.id);
+
+      assert.deepEqual(noteApiCalls, ['/api/note/update'], `Expected ONLY /api/note/update, got ${JSON.stringify(noteApiCalls)}`);
+      const diskAfterDraftEdit = (await listNotes(docPath)).notes;
+      assert.deepEqual(diskAfterDraftEdit.map((n) => n.id), [nA.note.id, nB.note.id], 'Draft note_update must preserve ID and exact list order');
+      assert.equal(diskAfterDraftEdit[0].text, '首条草稿原地改写');
+
+      // 2. Submit both notes -> task1 is pending; both submitted rows expose reopen & delete (and click-text inline edit, NO .note-edit-btn)
+      await page.click('#notesSubmit');
+      await page.waitForFunction(() => {
+        const rows = [...document.querySelectorAll('#notesList .note-row:not(.note-draft):not(.is-handled)')];
+        return rows.length === 2 && rows.every((r) => r.textContent.includes('已派发'));
+      });
+      const task1 = (await listTasks(docPath, { status: 'pending' })).tasks[0];
+      assert.ok(task1 && task1.items.length === 2);
+
+      const pendingRowBtns = await page.evaluate((id) => {
+        const row = document.querySelector(`#notesList .note-row[data-note-id="${id}"]`);
+        return {
+          edit: row?.querySelectorAll('.note-edit-btn').length ?? 0,
+          reopen: row?.querySelectorAll('.note-reopen-btn').length ?? 0,
+          del: row?.querySelectorAll('.note-delete-btn').length ?? 0,
+          locked: row?.classList.contains('is-locked') ?? false,
+        };
+      }, nA.note.id);
+      assert.deepEqual(pendingRowBtns, { edit: 0, reopen: 1, del: 1, locked: false });
+
+      // 3. Edit submitted (pending) note A inline by clicking .note-text directly -> updates BOTH notes.json and tasks.json item!
+      await rowA.locator('.note-text').click();
+      await page.waitForSelector(`#notesList .note-row[data-note-id="${nA.note.id}"] .note-edit-text`);
+      await page.fill(`#notesList .note-row[data-note-id="${nA.note.id}"] .note-edit-text`, '已派发待认领时原地追改');
+      await page.keyboard.press('Enter');
+      await page.waitForFunction((id) => (
+        !document.querySelector('#notesList .note-edit-text')
+        && document.querySelector(`#notesList .note-row[data-note-id="${id}"] .note-text`)?.textContent === '已派发待认领时原地追改'
+      ), nA.note.id);
+      const t1AfterEdit = (await listTasks(docPath)).tasks.find((t) => t.id === task1.id);
+      assert.equal(t1AfterEdit.items.find((i) => i.note_id === nA.note.id)?.text, '已派发待认领时原地追改');
+
+      // 4. Reopen submitted (pending) note B -> moves back to draft & removes B from task1; then delete A -> auto-cancels empty task1!
+      const rowB = page.locator(`#notesList .note-row[data-note-id="${nB.note.id}"]`);
+      await rowB.hover();
+      await rowB.locator('.note-reopen-btn').click();
+      await page.waitForSelector(`#notesList .note-row[data-note-id="${nB.note.id}"] .note-edit-text`);
+      await page.keyboard.press('Escape');
+      await page.waitForFunction(() => !document.querySelector('#notesList .note-edit-text'));
+      assert.deepEqual(
+        (await listTasks(docPath)).tasks.find((t) => t.id === task1.id).items.map((i) => i.note_id),
+        [nA.note.id],
+      );
+
+      await rowA.hover();
+      await rowA.locator('.note-delete-btn').click();
+      await page.waitForFunction((id) => !document.querySelector(`#notesList .note-row[data-note-id="${id}"]`), nA.note.id);
+      assert.equal((await listTasks(docPath)).tasks.find((t) => t.id === task1.id).status, 'cancelled', 'Deleting last pending note must auto-cancel empty task');
+
+      // 5. Re-submit note B -> agent claims task2 -> SSE transitions UI to locked 处理中 with 0 edit/reopen/delete buttons!
+      await page.click('#notesSubmit');
+      await page.waitForFunction((id) => (
+        document.querySelector(`#notesList .note-row[data-note-id="${id}"]`)?.textContent?.includes('已派发')
+      ), nB.note.id);
+      const taken = await takeNextTask(docPath);
+      assert.equal(taken.task?.status, 'claimed');
+
+      await page.waitForFunction((id) => {
+        const row = document.querySelector(`#notesList .note-row[data-note-id="${id}"]`);
+        return Boolean(
+          row
+          && row.classList.contains('is-locked')
+          && row.textContent.includes('处理中')
+          && row.querySelectorAll('.note-edit-btn, .note-reopen-btn, .note-delete-btn').length === 0,
+        );
+      }, nB.note.id);
+
+      // Clicking locked note text must NOT open inline editor
+      await page.click(`#notesList .note-row[data-note-id="${nB.note.id}"] .note-jump`);
+      await page.waitForTimeout(80);
+      assert.equal(await page.locator('#notesList .note-edit-text').count(), 0, 'Locked claimed note must not open inline editor');
+
+      // 6. Complete task2 -> SSE moves note B to 已处理 (1) and restores reopen + delete buttons!
+      await completeTask(docPath, { task_id: taken.task.id, summary: 'completed' });
+      await page.waitForSelector('#notesHandledGroup', { state: 'attached' });
+      await page.click('#notesCollapse');
+      await page.click('#notesHandledToggle');
+      await page.waitForSelector(`#notesHandledList .note-row.is-handled[data-note-id="${nB.note.id}"]`);
+      const handledBtns = await page.evaluate((id) => {
+        const row = document.querySelector(`#notesHandledList .note-row.is-handled[data-note-id="${id}"]`);
+        return {
+          reopen: row?.querySelectorAll('.note-reopen-btn').length ?? 0,
+          del: row?.querySelectorAll('.note-delete-btn').length ?? 0,
+          locked: row?.classList.contains('is-locked') ?? false,
+        };
+      }, nB.note.id);
+      assert.deepEqual(handledBtns, { reopen: 1, del: 1, locked: false });
+    } finally {
+      await context.close();
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('CE-10: 6s idle browser + live wait produces zero lease/presence mtime drift, zero SSE/lease fetches, zero Review Dock teardown, and preserves offline saving until superseded', async () => {
+    const { dir, docPath } = makeTempDoc('# Idle Guard\n\nAlpha target text for suggestion.\n');
+    const srv = await startServer({ docPath, port: 0, sessionId: 'sess-e2e-idle', idleExitGraceMs: 0 });
+    await pushSuggestions(docPath, [{
+      kind: 'replace',
+      source: 'agent',
+      anchor: { exact: 'Alpha target text' },
+      replacement: 'Beta refined text',
+      reason: 'keep review dock visible during idle',
+    }]);
+
+    const waitAbort = new AbortController();
+    let waitPromise = null;
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+
+    try {
+      waitPromise = waitForTask({
+        docPath,
+        sessionId: srv.sessionId,
+        bindToken: srv.bindToken,
+        signal: waitAbort.signal,
+        fallbackMs: 1000,
+      });
+
+      await page.goto(srv.url, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
+      await page.waitForSelector('#sessionState.is-online');
+      await page.waitForSelector('#reviewDock:not([hidden])');
+      await page.waitForFunction(() => document.querySelector('#reviewDock .review-dock-count')?.textContent?.trim() === '1 / 1');
+
+      // Let initial boot settle
+      await new Promise((r) => setTimeout(r, 120));
+
+      const leaseFile = leasePathFor(docPath);
+      const presenceFile = presencePathFor(docPath);
+      const leaseMtimeBefore = statSync(leaseFile).mtimeMs;
+      const presenceMtimeBefore = statSync(presenceFile).mtimeMs;
+
+      let leaseFetchCount = 0;
+      const onReq = (req) => {
+        if (req.url().includes('/api/lease')) leaseFetchCount += 1;
+      };
+      page.on('request', onReq);
+
+      await page.evaluate(() => {
+        window.__idleMutations = { dock: 0, status: 0 };
+        const dock = document.querySelector('#reviewDock');
+        const pill = document.querySelector('#sessionState');
+        window.__dockObs = new MutationObserver((records) => {
+          window.__idleMutations.dock += records.length;
+        });
+        window.__pillObs = new MutationObserver((records) => {
+          window.__idleMutations.status += records.length;
+        });
+        window.__dockObs.observe(dock, { childList: true, subtree: true, attributes: true });
+        window.__pillObs.observe(pill, { childList: true, subtree: true, attributes: true });
+      });
+
+      // Hold completely idle for 6.1s (> old 5s fake TTL and > 2x old 2.5s heartbeat storm),
+      // plus send a backward-compatible heartbeat mid-window to verify zero writes / zero SSE storm.
+      await new Promise((r) => setTimeout(r, 3000));
+      const hbRes = await fetch(`${srv.baseUrl}/api/lease/heartbeat`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: srv.baseUrl },
+        body: JSON.stringify({ session_id: srv.sessionId, bind_token: srv.bindToken, role: 'client' }),
+      });
+      assert.equal(hbRes.status, 200);
+      await new Promise((r) => setTimeout(r, 3100));
+
+      const idleStats = await page.evaluate(() => ({
+        mutations: { ...window.__idleMutations },
+        pillClass: document.querySelector('#sessionState')?.className ?? '',
+        dockCount: document.querySelector('#reviewDock .review-dock-count')?.textContent?.trim() ?? '',
+      }));
+
+      assert.equal(statSync(leaseFile).mtimeMs, leaseMtimeBefore, 'lease.json mtime must NOT change during 6s idle window');
+      assert.equal(statSync(presenceFile).mtimeMs, presenceMtimeBefore, 'presence.json mtime must NOT change during 6s idle window');
+      assert.equal(leaseFetchCount, 0, `Expected 0 /api/lease fetches during 6s idle, got ${leaseFetchCount}`);
+      assert.equal(idleStats.mutations.dock, 0, `Expected 0 #reviewDock DOM mutations during 6s idle, got ${idleStats.mutations.dock}`);
+      assert.equal(idleStats.mutations.status, 0, `Expected 0 #sessionState DOM mutations during 6s idle, got ${idleStats.mutations.status}`);
+      assert.ok(idleStats.pillClass.includes('is-online'), `Expected #sessionState still online after 6s idle, got ${idleStats.pillClass}`);
+      assert.equal(idleStats.dockCount, '1 / 1');
+
+      // Stop waiter -> presence transitions to offline, #reviewDock STILL undergoes ZERO redundant teardown,
+      // and user can still write & save freely because lease ownership is independent of waiter presence!
+      waitAbort.abort();
+      await waitPromise;
+      waitPromise = null;
+
+      await page.waitForSelector('#sessionState.is-offline');
+      const afterOffline = await page.evaluate(() => ({
+        dockMutations: window.__idleMutations.dock,
+        bannerHidden: document.querySelector('#leaseBanner')?.hidden,
+      }));
+      assert.equal(afterOffline.dockMutations, 0, 'Waiter offline transition must NOT teardown/rebuild #reviewDock');
+      assert.equal(afterOffline.bannerHidden, true, 'Waiter offline must NOT show superseded banner');
+      assert.equal(statSync(leaseFile).mtimeMs, leaseMtimeBefore, 'Waiter exit must NOT rewrite lease.json');
+
+      await page.click('.ProseMirror h1');
+      await page.keyboard.type(' SavedOffline');
+      await page.waitForFunction(() => !window.__plannersNoteApp.editor.isDirty());
+      assert.ok(readFileSync(docPath, 'utf8').includes('SavedOffline'), 'User must still save cleanly when waiter is offline');
+
+      // Explicit takeover by another session -> transitions to superseded and disables Review Dock actions
+      await acquireLease(docPath, { sessionId: 'sess-e2e-takeover', runtime: 'local' });
+      await page.waitForSelector('#sessionState.is-superseded');
+      await page.waitForSelector('#leaseBanner:not([hidden])');
+      const acceptAllDisabled = await page.evaluate(() => Boolean(document.querySelector('#reviewDock #acceptAllBtn')?.disabled));
+      assert.equal(acceptAllDisabled, true, 'Superseded takeover must disable Review Dock actions');
+
+      page.off('request', onReq);
+    } finally {
+      waitAbort.abort();
+      if (waitPromise) await waitPromise.catch(() => {});
+      await context.close();
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('Ticket #07: CE-14 cross-mark Cmd+F find/replace, CE-8 multiline codeBlock replace, CE-2 overlap deferral & DOMSerializer delegated interactions', async () => {
+    const initial = [
+      '# 跨格式检索与代码块替换验收',
+      '',
+      '核心看板追踪用户**增长**率与留存，示例 Hello foo**bar** and *foo*`bar` world。',
+      '',
+      'Alpha beta gamma delta epsilon zeta.',
+      '',
+      '```python',
+      'a = 1',
+      'def run():',
+      '    return a',
+      '```',
+      '',
+      '待升级为结构化提示与待办的段落。',
+      '',
+    ].join('\n');
+
+    const { dir, docPath } = makeTempDoc(initial);
+    const srv = await startServer({ docPath, port: 0, idleExitGraceMs: 0 });
+    const context = await browser.newContext({ viewport: { width: 1360, height: 860 } });
+    const page = await context.newPage();
+    try {
+      await page.goto(srv.baseUrl, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
+
+      // 1. CE-14: Cmd+F search & replace across inline mark boundaries (**bold**, *italic*, `code`)
+      await page.click('.ProseMirror h1');
+      await page.keyboard.press('ControlOrMeta+f');
+      await page.waitForSelector('#searchBar:not([hidden])');
+      await page.fill('#searchFindInput', '用户增长率');
+      await page.waitForFunction(() => document.querySelector('#searchMatchCount')?.textContent?.trim() === '1/1');
+      const cnMatchSpanText = await page.evaluate(() => (
+        [...document.querySelectorAll('.pm-search-match.is-active')].map((el) => el.textContent).join('')
+      ));
+      assert.equal(cnMatchSpanText, '用户增长率', 'Cross-bold match must highlight full phrase across mark boundary');
+
+      // Multi-match across bold + italic+code boundaries + Next + Replace
+      await page.fill('#searchFindInput', 'foobar');
+      await page.waitForFunction(() => document.querySelector('#searchMatchCount')?.textContent?.trim() === '1/2');
+      await page.click('#searchNextBtn');
+      await page.waitForFunction(() => document.querySelector('#searchMatchCount')?.textContent?.trim() === '2/2');
+      await page.click('#searchToggleReplaceBtn');
+      await page.waitForSelector('#searchReplaceRow:not([hidden])');
+      await page.fill('#searchReplaceInput', 'QUX');
+      await page.click('#searchReplaceOneBtn');
+      await page.waitForFunction(() => document.querySelector('#searchMatchCount')?.textContent?.trim() === '1/1');
+      const afterCrossReplace = await page.evaluate(() => document.querySelector('.ProseMirror')?.textContent ?? '');
+      assert.ok(afterCrossReplace.includes('QUX'), 'Cross-mark replace must insert replacement cleanly');
+      await page.click('#searchCloseBtn');
+      await page.waitForFunction(() => !window.__plannersNoteApp.editor.isDirty());
+
+      // 2. CE-8 (codeBlock multiline replace) + CE-2 (overlapping ranges) + DOMSerializer rich block preview
+      await pushSuggestions(docPath, [
+        {
+          id: 's_ce8_code',
+          kind: 'replace',
+          source: 'agent',
+          anchor: { exact: 'a = 1' },
+          replacement: 'a = 1\n# compute **power**\nb = a ** 2',
+          reason: '补充平方计算行',
+          severity: 'medium',
+        },
+        {
+          id: 's_ce2_first',
+          kind: 'replace',
+          source: 'agent',
+          anchor: { exact: 'beta gamma' },
+          replacement: 'BETA GAMMA',
+          reason: '首条重叠建议',
+          severity: 'low',
+        },
+        {
+          id: 's_ce2_overlap',
+          kind: 'replace',
+          source: 'agent',
+          anchor: { exact: 'gamma delta' },
+          replacement: 'GAMMA DELTA',
+          reason: '次条重叠建议应兜底到右栏',
+          severity: 'low',
+        },
+        {
+          id: 's_domser_rich',
+          kind: 'replace',
+          source: 'agent',
+          anchor: { exact: '待升级为结构化提示与待办的段落。' },
+          replacement: '> [!tip] 核心结论\n> 请核查 [官方口径](https://demyth.info) 并勾选：\n\n- [x] 已完成 **DOMSerializer** 校验',
+          reason: '验证 DOMSerializer 渲染 Callout 与任务列表',
+          severity: 'medium',
+        },
+      ]);
+
+      await page.waitForSelector('.cm-pmd-replace[data-suggestion-id="s_ce8_code"]');
+      await page.waitForSelector('.cm-pmd-replace[data-suggestion-id="s_ce2_first"]');
+      await page.waitForSelector('.pm-pmd-stack-ins[data-suggestion-id="s_domser_rich"]');
+      await page.waitForSelector('#suggestionsDrawer:not([hidden]) .unmapped-row[data-suggestion-id="s_ce2_overlap"]');
+
+      const domAudit = await page.evaluate(() => {
+        const codeRep = document.querySelector('.cm-pmd-replace[data-suggestion-id="s_ce8_code"]');
+        const richBox = document.querySelector('.pm-pmd-stack-ins[data-suggestion-id="s_domser_rich"]');
+        const cb = richBox?.querySelector('input[type="checkbox"]');
+        const link = richBox?.querySelector('a[href]');
+        return {
+          codeInsidePre: Boolean(codeRep?.closest('pre')),
+          codeInsWhiteSpace: codeRep?.querySelector('.cm-pmd-ins') ? getComputedStyle(codeRep.querySelector('.cm-pmd-ins')).whiteSpace : '',
+          codeHasStackedWidget: Boolean(document.querySelector('.pm-pmd-stack-ins[data-suggestion-id="s_ce8_code"]')),
+          overlapRenderedInline: Boolean(document.querySelector('.cm-pmd-replace[data-suggestion-id="s_ce2_overlap"]')),
+          richCalloutTitle: richBox?.querySelector('.pm-callout-title')?.textContent ?? null,
+          richCheckboxDisabled: Boolean(cb && cb.disabled),
+          richHasStrong: richBox?.querySelector('strong')?.textContent ?? null,
+          richSafeLink: link?.getAttribute('href') ?? null,
+          richButtons: richBox?.querySelectorAll('button').length ?? -1,
+          richRawLeak: /\*\*|\[!tip\]|- \[x\]/.test(richBox?.textContent ?? ''),
+        };
+      });
+
+      assert.equal(domAudit.codeInsidePre, true, 'CE-8 multiline codeBlock replace must render inline inside <pre>');
+      assert.ok(domAudit.codeInsWhiteSpace === 'pre-wrap' || domAudit.codeInsWhiteSpace === 'pre',
+        `CE-8 codeBlock diff must preserve newlines/indentation (expected pre-wrap/pre, got ${domAudit.codeInsWhiteSpace})`);
+      assert.equal(domAudit.codeHasStackedWidget, false, 'CE-8 must never render stacked Markdown widget for codeBlock edit');
+      assert.equal(domAudit.overlapRenderedInline, false, 'CE-2 overlapping suggestion must NOT render inline over sibling');
+      assert.equal(domAudit.richCalloutTitle, '核心结论');
+      assert.equal(domAudit.richCheckboxDisabled, true, 'DOMSerializer taskItem checkbox in preview must be disabled');
+      assert.equal(domAudit.richHasStrong, 'DOMSerializer');
+      assert.equal(domAudit.richSafeLink, 'https://demyth.info');
+      assert.equal(domAudit.richButtons, 0);
+      assert.equal(domAudit.richRawLeak, false);
+
+      // 3. Hover + drag-copy guard on DOMSerializer stacked preview (single-point container delegation)
+      await page.hover('.pm-pmd-stack-ins[data-suggestion-id="s_domser_rich"]');
+      await page.waitForFunction(() => (
+        document.querySelector('#suggestionPopover')?.hidden === false
+        && document.querySelector('#suggestionPopover')?.innerText?.includes('DOMSerializer')
+      ));
+
+      const richBoxRect = await page.locator('.pm-pmd-stack-ins[data-suggestion-id="s_domser_rich"] .pm-callout').boundingBox();
+      assert.ok(richBoxRect && richBoxRect.width > 30);
+      const dragY = richBoxRect.y + richBoxRect.height / 2;
+      await page.mouse.move(richBoxRect.x + 12, dragY);
+      await page.mouse.down();
+      await page.mouse.move(richBoxRect.x + Math.min(richBoxRect.width - 12, 110), dragY, { steps: 6 });
+      await page.mouse.up();
+      assert.equal(await page.locator('.pm-pmd-stack-ins[data-suggestion-id="s_domser_rich"]').count(), 1, 'Drag-select inside DOMSerializer widget must NOT trigger accept');
+      await page.evaluate(() => window.getSelection()?.removeAllRanges());
+
+      // 4. Click green on CE-8 multiline codeBlock replace -> single intact python codeBlock on disk + 1-step Cmd+Z undo!
+      await page.click('.cm-pmd-replace[data-suggestion-id="s_ce8_code"] .cm-pmd-ins');
+      await page.waitForFunction(() => !document.querySelector('[data-suggestion-id="s_ce8_code"]'));
+      await page.waitForFunction(() => !window.__plannersNoteApp.editor.isDirty());
+
+      const diskAfterCode = readFileSync(docPath, 'utf8');
+      assert.ok(
+        diskAfterCode.includes('```python\na = 1\n# compute **power**\nb = a ** 2\ndef run():\n    return a\n```'),
+        `CE-8 must keep intact python codeBlock with newlines, got:\n${diskAfterCode}`,
+      );
+
+      await page.keyboard.press('ControlOrMeta+z');
+      await page.waitForSelector('.cm-pmd-replace[data-suggestion-id="s_ce8_code"]');
+      await page.waitForFunction(() => !window.__plannersNoteApp.editor.isDirty());
+      assert.ok(readFileSync(docPath, 'utf8').includes('```python\na = 1\ndef run():\n    return a\n```'));
+
+      // 5. Click green on DOMSerializer stacked preview -> applies callout + taskList cleanly
+      await page.click('.pm-pmd-stack-ins[data-suggestion-id="s_domser_rich"]');
+      await page.waitForFunction(() => !document.querySelector('[data-suggestion-id="s_domser_rich"]'));
+      await page.waitForFunction(() => !window.__plannersNoteApp.editor.isDirty());
+      const diskAfterRich = readFileSync(docPath, 'utf8');
+      assert.ok(diskAfterRich.includes('> [!tip] 核心结论'));
+      assert.ok(diskAfterRich.includes('- [x] 已完成 **DOMSerializer** 校验'));
+    } finally {
+      await context.close();
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('Ticket #08: On-demand Mermaid (0 fetch on plain doc, lazy SSE render, DSH slim HTML + offline reload hint + suggest auto-upgrade), 12-lang highlight & native <dialog> lightbox', async () => {
+    const md = [
+      '# Plain Doc Without Mermaid',
+      '',
+      '待替换为流程图。',
+      '',
+      '```js',
+      'const total = 42;',
+      '```',
+      '',
+      '```go',
+      'func main() { println("hi") }',
+      '```',
+      '',
+      '```rust',
+      'fn main() { println!("plain fallback"); }',
+      '```',
+      '',
+      '![示例图](assets/pic.png)',
+      '',
+    ].join('\n');
+    const { dir, docPath } = makeTempDoc(md);
+    mkdirSync(join(dir, 'assets'), { recursive: true });
+    writeFileSync(join(dir, 'assets', 'pic.png'), VALID_PNG);
+    const srv = await startServer({ docPath, port: 0, idleExitGraceMs: 0 });
+    const context = await browser.newContext({ viewport: { width: 1280, height: 820 } });
+    const page = await context.newPage();
+    const mermaidRequests = [];
+    const pageErrors = [];
+    const httpErrors = [];
+    const consoleErrors = [];
+    page.on('request', (req) => {
+      if (req.url().includes('/mermaid.bundle.js')) mermaidRequests.push(req.url());
+    });
+    page.on('response', (res) => {
+      if (res.status() >= 400) httpErrors.push(`${res.status()} ${res.url()}`);
+    });
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => pageErrors.push(String(err)));
+    try {
+      await page.goto(srv.baseUrl, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
+      await page.waitForSelector('.pm-code-wrap');
+      await page.waitForFunction(() => {
+        const img = document.querySelector('.pm-image-el');
+        return Boolean(img && img.complete && img.naturalWidth > 0);
+      });
+
+      // 1. Plain doc MUST NOT fetch /mermaid.bundle.js AND relative docImage must trigger 0 spurious 404s
+      assert.equal(mermaidRequests.length, 0, 'Non-Mermaid doc must trigger 0 /mermaid.bundle.js requests');
+      assert.equal(httpErrors.length, 0, `Cold open with local image must trigger 0 HTTP >=400 responses, got: ${httpErrors.join(', ')}`);
+      assert.equal(consoleErrors.length, 0, `Cold open with local image must trigger 0 console errors, got: ${consoleErrors.join(', ')}`);
+      // Clicking an atom image node must NOT pop up the text inline formatting toolbar
+      await page.locator('.pm-image-el').first().click();
+      await page.waitForTimeout(100);
+      assert.equal(await page.evaluate(() => Boolean(document.querySelector('#inlineToolbar')?.hidden)), true,
+        'Selecting an atom docImage node must keep #inlineToolbar hidden');
+      assert.equal(await page.evaluate(() => Boolean(window.PlannersMermaid)), false);
+
+      // 2. 12-lang highlighting works on js & go; unregistered rust falls back cleanly to plain monospace with 0 errors
+      const codeAudit = await page.evaluate(() => {
+        const wraps = [...document.querySelectorAll('.pm-code-wrap')];
+        return wraps.map((w) => ({
+          lang: w.querySelector('.pm-code-lang-select')?.value ?? '',
+          hljsCount: w.querySelectorAll('.hljs-keyword, .hljs-number, .hljs-string, .hljs-title, .hljs-built_in').length,
+          text: w.querySelector('code')?.textContent ?? '',
+        }));
+      });
+      const jsBlock = codeAudit.find((b) => b.lang === 'javascript' || b.lang === 'js');
+      const goBlock = codeAudit.find((b) => b.lang === 'go');
+      const rustBlock = codeAudit.find((b) => b.lang === 'rust');
+      assert.ok(jsBlock && jsBlock.hljsCount > 0, 'js codeBlock should be highlighted');
+      assert.ok(goBlock && goBlock.hljsCount > 0, 'go codeBlock should be highlighted');
+      assert.ok(rustBlock && rustBlock.hljsCount === 0, 'unregistered rust language must render clean plain text');
+      assert.ok(rustBlock.text.includes('plain fallback'));
+      assert.equal(pageErrors.length, 0);
+
+      // 3. Native <dialog> lightbox opens via showModal(), zooms, and closes on Escape
+      await page.waitForSelector('.pm-image-zoom-btn');
+      await page.click('.pm-image-zoom-btn', { force: true });
+      const dialogOpen = await page.evaluate(() => {
+        const dlg = document.querySelector('dialog.image-viewer');
+        return Boolean(dlg && dlg.tagName === 'DIALOG' && dlg.open);
+      });
+      assert.equal(dialogOpen, true, 'Image lightbox must use native <dialog>.showModal()');
+      await page.click('.image-viewer-button[aria-label="放大"]');
+      assert.ok((await page.textContent('.image-viewer-scale'))?.includes('%'));
+      await page.keyboard.press('Escape');
+      await page.waitForFunction(() => document.querySelector('dialog.image-viewer')?.open === false);
+
+      // 4. Push a Mermaid replace suggestion via SSE -> lazy-loads /mermaid.bundle.js ONCE with zero reload!
+      let navCount = 0;
+      page.on('framenavigated', (frame) => {
+        if (frame === page.mainFrame()) navCount += 1;
+      });
+      await pushSuggestions(docPath, [
+        {
+          id: 's_t08_mermaid',
+          kind: 'replace',
+          source: 'agent',
+          anchor: { exact: '待替换为流程图。' },
+          replacement: '```mermaid\nflowchart LR\n  Start --> End\n```',
+          reason: '补入流程图',
+          severity: 'medium',
+        },
+      ]);
+      await page.waitForSelector('.pm-pmd-stack-ins[data-suggestion-id="s_t08_mermaid"] .pm-mermaid-stage svg', { timeout: 10000 });
+      assert.equal(mermaidRequests.length, 1, 'Mermaid bundle should be lazily fetched exactly once');
+      assert.equal(navCount, 0, 'Lazy Mermaid rendering must not reload the page');
+
+      // Accept the Mermaid suggestion -> live Mermaid block renders SVG without re-fetching bundle
+      await page.click('.pm-pmd-stack-ins[data-suggestion-id="s_t08_mermaid"]');
+      await page.waitForSelector('.pm-code-wrap.is-mermaid .pm-mermaid-stage svg', { timeout: 10000 });
+      assert.equal(mermaidRequests.length, 1, 'Accepting Mermaid suggestion must reuse cached Mermaid singleton');
+
+      // 5. DSH offline surface: slim HTML without Mermaid + graceful offline reload hint + suggest auto-upgrade!
+      const plainDir = mkdtempSync(join(tmpdir(), 'planners-note-dsh-t08-'));
+      const plainDocPath = join(plainDir, 'plain.md');
+      writeFileSync(plainDocPath, '# Slim Surface\n\n普通正文段落。\n', 'utf8');
+      try {
+        const slimOut = await buildSurface({ docPath: plainDocPath });
+        assert.equal(slimOut.mermaid_inlined, false);
+        const slimBytes = statSync(slimOut.entry_path).size;
+        assert.ok(slimBytes < 1_200_000, `Expected slim DSH HTML < 1.2 MB, got ${slimBytes}`);
+
+        // Open slim surface offline when doc content already has a Mermaid block -> editable code + reload hint button
+        const dshPage = await context.newPage();
+        try {
+          const slimHtml = readFileSync(slimOut.entry_path, 'utf8');
+          const offlineBridge = `<script>
+            window.__REVIEW_BASE__ = 'http://localhost';
+            window.ReviewBridge = {
+              connect: async () => ({
+                capabilities: ['command'],
+                command: async (req) => {
+                  if (req.route === 'open') {
+                    return {
+                      ok: true,
+                      path: 'plain.md',
+                      content: '# Slim Surface\\n\\n\`\`\`mermaid\\nflowchart LR\\n  X --> Y\\n\`\`\`\\n',
+                      sha256: 'slim123',
+                      lease: { status: 'unbound' },
+                      notes: [],
+                      suggestions: [],
+                      tasks: [],
+                    };
+                  }
+                  return { ok: true };
+                },
+                on: () => {},
+                wake: async () => ({ ok: true }),
+                asset: async (p) => p,
+              }),
+            };
+          </script>`;
+          await dshPage.setContent(slimHtml.replace('{{REVIEW_BRIDGE}}', offlineBridge), { waitUntil: 'domcontentloaded' });
+          await dshPage.waitForSelector('.pm-code-wrap.is-mermaid.is-mermaid-unavailable .pm-mermaid-reload-btn');
+          const fallbackAudit = await dshPage.evaluate(() => {
+            const wrap = document.querySelector('.pm-code-wrap.is-mermaid.is-mermaid-unavailable');
+            const pre = wrap?.querySelector('.pm-code-pre');
+            const btn = wrap?.querySelector('.pm-mermaid-reload-btn');
+            return {
+              preVisible: Boolean(pre && pre.getBoundingClientRect().height > 10),
+              btnText: btn?.textContent?.trim() ?? '',
+              hasMermaidGlobal: Boolean(window.PlannersMermaid),
+            };
+          });
+          assert.equal(fallbackAudit.preVisible, true, 'Unrendered offline Mermaid block must stay visible & editable');
+          assert.equal(fallbackAudit.btnText, '重载页面以渲染图表');
+          assert.equal(fallbackAudit.hasMermaidGlobal, false);
+        } finally {
+          await dshPage.close();
+        }
+
+        // Run CLI `suggest` with Mermaid replacement -> auto-upgrades DSH surface & emits mermaid_upgraded: true
+        const cliPath = join(import.meta.dirname, '..', 'scripts', 'planners-note.mjs');
+        const payload = JSON.stringify([{
+          id: 's_dsh_upgrade',
+          kind: 'replace',
+          anchor: { exact: '普通正文段落。' },
+          replacement: '```mermaid\nflowchart TD\n  Upgraded --> Works\n```',
+          reason: '自动升级 DSH Mermaid 渲染引擎',
+        }]);
+        const stdout = execFileSync(process.execPath, [cliPath, 'suggest', plainDocPath, '--json'], {
+          input: payload,
+          encoding: 'utf8',
+        });
+        const receipt = JSON.parse(stdout);
+        assert.equal(receipt.mermaid_upgraded, true);
+        const binding = JSON.parse(readFileSync(slimOut.binding_path, 'utf8'));
+        assert.equal(binding.mermaid_inlined, true);
+
+        // Re-open the auto-upgraded offline HTML -> renders Mermaid SVG completely offline!
+        const upgradedPage = await context.newPage();
+        try {
+          const upgradedHtml = readFileSync(slimOut.entry_path, 'utf8');
+          assert.ok(upgradedHtml.includes('var PlannersMermaid='));
+          const upgradedBridge = `<script>
+            window.__REVIEW_BASE__ = 'http://localhost';
+            window.ReviewBridge = {
+              connect: async () => ({
+                capabilities: ['command'],
+                command: async (req) => {
+                  if (req.route === 'open') {
+                    return {
+                      ok: true,
+                      path: 'plain.md',
+                      content: '# Slim Surface\\n\\n\`\`\`mermaid\\nflowchart TD\\n  Upgraded --> Works\\n\`\`\`\\n',
+                      sha256: 'up123',
+                      lease: { status: 'unbound' },
+                      notes: [],
+                      suggestions: [],
+                      tasks: [],
+                    };
+                  }
+                  return { ok: true };
+                },
+                on: () => {},
+                wake: async () => ({ ok: true }),
+                asset: async (p) => p,
+              }),
+            };
+          </script>`;
+          await upgradedPage.setContent(upgradedHtml.replace('{{REVIEW_BRIDGE}}', upgradedBridge), { waitUntil: 'domcontentloaded' });
+          await upgradedPage.waitForSelector('.pm-code-wrap.is-mermaid .pm-mermaid-stage svg', { timeout: 10000 });
+        } finally {
+          await upgradedPage.close();
+        }
+      } finally {
+        rmSync(plainDir, { recursive: true, force: true });
+      }
+    } finally {
+      await context.close();
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('Ticket #08: 300-block incremental caching (0 cursor-move DOM mutations on right drawer / review dock / TOC & responsive typing)', async () => {
+    const blocks = [];
+    for (let i = 0; i < 300; i += 1) {
+      if (i % 30 === 0) blocks.push(`## 章节 ${i / 30 + 1}`);
+      else blocks.push(`第 ${i} 段业务分析正文内容，记录核心口径与数据判断 token_${i}。`);
+    }
+    const { dir, docPath } = makeTempDoc(`${blocks.join('\n\n')}\n`);
+    await pushSuggestions(docPath, [
+      { id: 's_300_1', kind: 'replace', anchor: { exact: 'token_40' }, replacement: 'TOKEN_40', reason: 'r1' },
+      { id: 's_300_2', kind: 'replace', anchor: { exact: 'token_120' }, replacement: 'TOKEN_120', reason: 'r2' },
+      { id: 's_300_3', kind: 'replace', anchor: { exact: 'token_220' }, replacement: 'TOKEN_220', reason: 'r3' },
+    ]);
+    await addNote(docPath, { scope: 'fragment', text: '批注 A', anchor: { exact: 'token_50' } });
+    await addNote(docPath, { scope: 'fragment', text: '批注 B', anchor: { exact: 'token_150' } });
+
+    const srv = await startServer({ docPath, port: 0, idleExitGraceMs: 0 });
+    const context = await browser.newContext({ viewport: { width: 1400, height: 840 } });
+    const page = await context.newPage();
+    try {
+      await page.goto(srv.baseUrl, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
+      await page.waitForSelector('#reviewDock:not([hidden])');
+      await page.waitForSelector('#notesList .note-row');
+      await page.waitForSelector('#toc button.toc-heading');
+
+      // Click into paragraph 5 (away from suggestions) and settle initial render
+      await page.locator('.ProseMirror p').nth(4).click();
+      await page.waitForTimeout(80);
+
+      // Attach MutationObservers counting childList teardown/rebuilds across UI chrome
+      await page.evaluate(() => {
+        window.__t08Mutations = { reviewDock: 0, notesList: 0, suggestionsDrawer: 0, tocList: 0 };
+        const watch = (id, key) => {
+          const el = document.getElementById(id);
+          if (!el) return;
+          new MutationObserver((records) => {
+            for (const r of records) {
+              if (r.type === 'childList') window.__t08Mutations[key] += 1;
+            }
+          }).observe(el, { childList: true, subtree: true });
+        };
+        watch('reviewDock', 'reviewDock');
+        watch('notesList', 'notesList');
+        watch('suggestionsDrawer', 'suggestionsDrawer');
+        watch('toc', 'tocList');
+      });
+
+      // Move cursor 12 times inside the same section -> ZERO childList mutations!
+      for (let i = 0; i < 6; i += 1) await page.keyboard.press('ArrowRight');
+      for (let i = 0; i < 4; i += 1) await page.keyboard.press('ArrowDown');
+      for (let i = 0; i < 2; i += 1) await page.keyboard.press('ArrowLeft');
+      await page.waitForTimeout(80);
+
+      const mutAfterCursor = await page.evaluate(() => ({ ...window.__t08Mutations }));
+      assert.equal(mutAfterCursor.reviewDock, 0, 'Cursor moves must not rebuild #reviewDock');
+      assert.equal(mutAfterCursor.notesList, 0, 'Cursor moves must not rebuild #notesList');
+      assert.equal(mutAfterCursor.suggestionsDrawer, 0, 'Cursor moves must not rebuild #suggestionsDrawer');
+      assert.equal(mutAfterCursor.tocList, 0, 'Cursor moves must not rebuild #tocList');
+
+      // Type 15 chars on 300-block doc -> fast response & clean save
+      const t0 = Date.now();
+      await page.keyboard.type('FAST_TYPING_OK ', { delay: 5 });
+      const elapsedMs = Date.now() - t0;
+      assert.ok(elapsedMs < 2000, `Expected responsive 15-char typing on 300-block doc, took ${elapsedMs}ms`);
+      await page.waitForFunction(() => !window.__plannersNoteApp.editor.isDirty(), undefined, { timeout: 5000 });
+      const saved = readFileSync(docPath, 'utf8');
+      assert.ok(saved.includes('FAST_TYPING_OK'));
+      assert.ok(saved.includes('token_299'));
+    } finally {
+      await context.close();
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('Live trial hardening: Cmd+S intercepts native Save Page and flushes save, relative .md link popover preserves href, and server stop surfaces disconnect notice', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'planners-note-e2e-livefix-'));
+    const docPath = join(dir, 'trial.md');
+    writeFileSync(docPath, '# 试跑标题\n\n常用调用：[方法页](brand-strategy-os-and-moat-spectrum.md)。\n\n末尾段落。\n');
+    const srv = await startServer({ docPath, port: 0, sessionId: 'sess-livefix', idleExitGraceMs: 0 });
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    try {
+      await page.goto(srv.url, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor), undefined, { timeout: 5000 });
+      await page.waitForSelector('.ProseMirror p');
+
+      // 1. Click relative .md link to open popover and hit Enter -> MUST preserve relative path without https://
+      await page.locator('.ProseMirror a').first().click();
+      await page.waitForSelector('.pm-link-popover:not([hidden])');
+      await page.locator('.pm-link-url-input').press('Enter');
+      await page.waitForTimeout(150);
+      const hrefAfter = await page.locator('.ProseMirror a').first().getAttribute('href');
+      assert.equal(hrefAfter, 'brand-strategy-os-and-moat-spectrum.md');
+
+      // 2. Edit paragraph and press Meta+S -> MUST call preventDefault() (no browser Save dialog) and flush save immediately
+      await page.locator('.ProseMirror p').last().click();
+      await page.keyboard.type('立即保存测试');
+      const cmdSPrevented = await page.evaluate(() => {
+        const ev = new KeyboardEvent('keydown', { key: 's', metaKey: true, bubbles: true, cancelable: true });
+        document.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      });
+      assert.equal(cmdSPrevented, true, 'Cmd+S must call preventDefault() to block browser Save Webpage dialog');
+      await page.waitForFunction(() => !window.__plannersNoteApp.editor.isDirty(), undefined, { timeout: 3000 });
+      const diskAfter = readFileSync(docPath, 'utf8');
+      assert.ok(diskAfter.includes('立即保存测试'));
+      assert.ok(diskAfter.includes('(brand-strategy-os-and-moat-spectrum.md)'), `Relative link corrupted: ${diskAfter}`);
+      assert.ok(!diskAfter.includes('https://brand-strategy-os-and-moat-spectrum.md'));
+
+      // 3. When local server stops unexpectedly, SSE error + health probe surfaces #bridgeNotice cleanly
+      await srv.close();
+      await page.waitForSelector('#bridgeNotice:not([hidden])', { timeout: 6000 });
+      const noticeText = await page.locator('#bridgeNotice').textContent();
+      assert.ok(noticeText && noticeText.includes('连接'), `Expected disconnect notice, got: ${noticeText}`);
+    } finally {
+      await context.close();
+      await srv.close().catch(() => {});
       rmSync(dir, { recursive: true, force: true });
     }
   });

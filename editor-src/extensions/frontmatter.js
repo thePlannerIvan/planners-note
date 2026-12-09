@@ -3,10 +3,7 @@
  * expandable on click for inline key-value editing.
  */
 import { Node } from '@tiptap/core';
-
-const ICON_CHEVRON = '<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 2.5 3.5 3.5-3.5 3.5"/></svg>';
-const ICON_PLUS = '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9"/></svg>';
-const ICON_DEL = '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="m4.5 4.5 7 7M11.5 4.5l-7 7"/></svg>';
+import { UI_ICONS } from '../ui-utils.js';
 
 function splitFrontmatterLines(raw) {
   const lines = String(raw ?? '').split(/\r?\n/);
@@ -127,7 +124,7 @@ export const FrontmatterNode = Node.create({
 
       const chev = document.createElement('span');
       chev.className = 'pm-frontmatter-chev';
-      chev.innerHTML = ICON_CHEVRON;
+      chev.innerHTML = UI_ICONS.chevronRight;
 
       const summary = document.createElement('span');
       summary.className = 'pm-frontmatter-summary';
@@ -184,7 +181,7 @@ export const FrontmatterNode = Node.create({
           delBtn.className = 'pm-icon-btn pm-fm-del';
           delBtn.title = '移除属性';
           delBtn.setAttribute('aria-label', '移除属性');
-          delBtn.innerHTML = ICON_DEL;
+          delBtn.innerHTML = UI_ICONS.close;
 
           const syncRow = () => {
             if (kIn.value === entry.key && vIn.value === entry.value) return;
@@ -203,7 +200,7 @@ export const FrontmatterNode = Node.create({
         const addBtn = document.createElement('button');
         addBtn.type = 'button';
         addBtn.className = 'pm-fm-add';
-        addBtn.innerHTML = `${ICON_PLUS}<span>添加属性</span>`;
+        addBtn.innerHTML = `${UI_ICONS.plus}<span>添加属性</span>`;
         addBtn.addEventListener('click', () => {
           commitRaw(addYamlEntry(currentNode.attrs.raw, 'tag', ''));
         });

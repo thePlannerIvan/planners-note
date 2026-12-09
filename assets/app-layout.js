@@ -58,42 +58,6 @@
     return Math.min(FONT_SIZE_MAX, Math.max(FONT_SIZE_MIN, stepped));
   }
 
-  function containerCSS() {
-    const below = (v) => v - 0.02;
-    return `@container workbench (min-width: ${LAYOUT_WIDE}px) {
-  .toc-panel { flex-basis: 252px; width: 252px; }
-  .doc { flex: 0 1 var(--paper-w, 760px); width: var(--paper-w, 760px); min-width: 0; }
-  .notes-panel { flex-basis: 272px; width: 272px; }
-}
-@container workbench (max-width: ${below(LAYOUT_WIDE)}px) {
-  .toc-panel { flex-basis: 212px; width: 212px; padding: 26px 10px 32px; }
-  .doc { flex: 0 1 var(--paper-w, 760px); width: auto; min-width: 0; }
-  .notes-panel { flex-basis: 248px; width: 248px; }
-}
-@container workbench (max-width: ${below(LAYOUT_MEDIUM)}px) {
-  .notes-panel:not(.is-overlay) { display: none; }
-  .doc { flex: 1 1 auto; width: auto; min-width: 0; }
-}
-@container workbench (max-width: ${LAYOUT_COMPACT}px) {
-  .toc-panel:not(.is-overlay) { display: none; }
-  .doc { padding: 28px 20px 90px; }
-}
-`;
-  }
-
-  function installContainerCSS(doc = typeof document === 'undefined' ? null : document) {
-    if (!doc?.head || !doc.createElement) return null;
-    const existing = doc.getElementById?.('app-layout-container');
-    if (existing) return existing;
-    const style = doc.createElement('style');
-    style.id = 'app-layout-container';
-    style.textContent = containerCSS();
-    doc.head.append(style);
-    return style;
-  }
-
-  if (typeof document !== 'undefined') installContainerCSS();
-
   function layoutMode(width) {
     const v = Number(width);
     if (!Number.isFinite(v) || v <= 0) return 'wide';

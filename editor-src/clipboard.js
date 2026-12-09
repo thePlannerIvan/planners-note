@@ -4,8 +4,11 @@
  * - Converts pasted TSV spreadsheets, URLs onto selections, and multi-line Markdown text
  * - Serializes copied slices to clean standard Markdown (`text/plain`) alongside HTML (`text/html`)
  */
-import { tsvToMarkdownTable } from './blocks.js';
-import { parseMarkdownFragmentToPmNodes, serializeSliceToMarkdown } from './dirty-markdown.js';
+import {
+  parseMarkdownFragmentToPmNodes,
+  serializeSliceToMarkdown,
+  tsvToMarkdownTable,
+} from './dirty-markdown.js';
 import { isSafeLinkHref } from './link-popover.js';
 
 const REMOVE_TAGS = new Set(['SCRIPT', 'STYLE', 'META', 'LINK', 'NOSCRIPT', 'TITLE', 'XML', 'O:P']);

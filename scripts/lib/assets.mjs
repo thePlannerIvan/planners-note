@@ -5,7 +5,7 @@
  * - Reuses existing relative path when dropping an image already inside `<doc-dir>`
  * - In-memory static asset cache + SVG sandbox CSP headers
  */
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { atomicWrite, sha256 } from './doc-io.mjs';
@@ -66,11 +66,16 @@ export function isRelativeAssetPath(relPath) {
     && !/^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|\/|\\|~)/.test(relPath);
 }
 
+function isStrictlyInsideDir(childPath, parentDir) {
+  const prefix = parentDir.endsWith(sep) ? parentDir : parentDir + sep;
+  return childPath !== parentDir && childPath.startsWith(prefix);
+}
+
 export function resolveInside(docPath, relativePath) {
   if (!isRelativeAssetPath(relativePath)) return null;
   const root = dirname(resolve(docPath));
   const target = resolve(root, relativePath);
-  if (!target.startsWith(root + sep)) return null;
+  if (!isStrictlyInsideDir(target, root)) return null;
   return target;
 }
 
@@ -78,10 +83,76 @@ export function realPathInside(docPath, filePath) {
   try {
     const root = realpathSync(dirname(resolve(docPath)));
     const real = realpathSync(filePath);
-    return real.startsWith(root + sep);
+    return isStrictlyInsideDir(real, root);
   } catch {
     return false;
   }
+}
+
+function resolveCanonicalTarget(targetPath) {
+  try {
+    return { realPath: realpathSync(targetPath), exists: true };
+  } catch (err) {
+    if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') {
+      return { realPath: null, exists: false };
+    }
+  }
+  try {
+    if (lstatSync(targetPath).isSymbolicLink()) {
+      return { realPath: null, exists: false };
+    }
+  } catch {
+    // Not a symlink; resolve deepest existing ancestor.
+  }
+  const tail = [];
+  let cursor = targetPath;
+  while (true) {
+    const parent = dirname(cursor);
+    if (parent === cursor) return { realPath: null, exists: false };
+    tail.unshift(basename(cursor));
+    cursor = parent;
+    try {
+      const ancReal = realpathSync(cursor);
+      return { realPath: join(ancReal, ...tail), exists: false };
+    } catch (err) {
+      if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') {
+        return { realPath: null, exists: false };
+      }
+    }
+  }
+}
+
+function confineSourcePath(docPath, docRoot, sourcePath) {
+  if (typeof sourcePath !== 'string') {
+    throw Object.assign(Error('source_path must be a string'), { code: 'asset_request' });
+  }
+  const trimmed = sourcePath.trim();
+  if (!trimmed) return null;
+
+  if (
+    trimmed.includes('\0')
+    || trimmed.startsWith('\\')
+    || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+    || trimmed.split(/[\\/]/).includes('..')
+  ) {
+    throw Object.assign(Error('source_path must stay inside the document directory'), { code: 'asset_forbidden' });
+  }
+
+  const candidate = resolve(docRoot, trimmed);
+  const resolved = resolveCanonicalTarget(candidate);
+  if (!resolved.realPath || !isStrictlyInsideDir(resolved.realPath, docRoot)) {
+    throw Object.assign(Error('source_path must stay inside the document directory'), { code: 'asset_forbidden' });
+  }
+  if (!resolved.exists) {
+    throw Object.assign(Error(`Source image not found: ${sourcePath}`), { code: 'asset_missing' });
+  }
+  if (!realPathInside(docPath, candidate)) {
+    throw Object.assign(Error('source_path must stay inside the document directory'), { code: 'asset_forbidden' });
+  }
+  if (!statSync(resolved.realPath).isFile()) {
+    throw Object.assign(Error(`Source image is not a file: ${sourcePath}`), { code: 'asset_request' });
+  }
+  return resolved.realPath;
 }
 
 function formatUploadTimestamp(date = new Date()) {
@@ -110,26 +181,16 @@ export function saveUploadedAsset(docPath, {
 } = {}) {
   const docRoot = realpathSync(dirname(resolve(docPath)));
 
-  if (typeof sourcePath === 'string' && sourcePath.trim()) {
-    const candidate = resolve(docRoot, sourcePath.trim());
-    if (existsSync(candidate) && statSync(candidate).isFile() && realPathInside(docPath, candidate)) {
-      const real = realpathSync(candidate);
-      const mime = imageMime(real);
+  if (sourcePath !== null && sourcePath !== undefined) {
+    const confinedReal = confineSourcePath(docPath, docRoot, sourcePath);
+    if (confinedReal) {
+      const mime = imageMime(confinedReal);
       if (!mime) throw Object.assign(Error('Unsupported image type'), { code: 'asset_type' });
-      const raw = readFileSync(real);
-      assertImageBytes(extname(real), raw);
-      const rel = relative(docRoot, real).split(sep).join('/');
+      const raw = readFileSync(confinedReal);
+      assertImageBytes(extname(confinedReal), raw);
+      const rel = relative(docRoot, confinedReal).split(sep).join('/');
       return { ok: true, reused: true, path: rel, mime, bytes: raw.length };
     }
-    if (!existsSync(candidate)) {
-      throw Object.assign(Error(`Source image not found: ${sourcePath}`), { code: 'asset_missing' });
-    }
-    // If sourcePath is outside docDir, copy it safely into assets/
-    const raw = readFileSync(candidate);
-    const detected = detectImageExt(raw);
-    const chosenExt = extname(candidate).toLowerCase() || detected || '';
-    const validated = assertImageBytes(chosenExt, raw);
-    return writeAssetFile(docRoot, validated);
   }
 
   let buffer;

@@ -4,8 +4,9 @@
  * and clean whitespace/punctuation cleanup on accept.
  * Zero DOM/View dependency so both Node unit tests and browser bundle share one source of truth.
  */
-import { CALLOUT_FIRST_LINE_RE, HR_RE, isFenceOpen } from './blocks.js';
+import { CALLOUT_FIRST_LINE_RE, HR_RE, isFenceOpen } from '../scripts/lib/block-scanner.mjs';
 import { parseInlineMarkdownToPmNodes } from './dirty-markdown.js';
+import { dedentListFragment } from './pm-anchor.js';
 
 const DUP_PUNCT_PAIR = new Set([',', '，', '。', '；', ';', '：', ':', '、', '！', '!', '？', '?']);
 const SPACE_BEFORE_PUNCT_RE = /^[，。；：、！？,.!?;:]/;
@@ -15,7 +16,25 @@ const BULLET_SINGLE_LINE_RE = /^([ \t]*)([-+*])[ \t]+([\s\S]*)$/;
 const ORDERED_SINGLE_LINE_RE = /^([ \t]*)(\d{1,9})([.)])[ \t]+([\s\S]*)$/;
 const QUOTE_SINGLE_LINE_RE = /^([ \t]{0,3})>[ \t]?([\s\S]*)$/;
 const TABLE_PIPE_LINE_RE = /^\s*\|.*\|\s*$/;
-const LIST_LINE_START_RE = /^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+/;
+const SUGGESTION_LRU_MAX = 512;
+const inlineFmtCache = new Map();
+const classifyCache = new Map();
+const replAtomsCache = new Map();
+
+function sugLruGet(map, key) {
+  if (!map.has(key)) return undefined;
+  const val = map.get(key);
+  map.delete(key);
+  map.set(key, val);
+  return val;
+}
+
+function sugLruSet(map, key, val, max = SUGGESTION_LRU_MAX) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, val);
+  if (map.size > max) map.delete(map.keys().next().value);
+  return val;
+}
 
 export function spanHunk(before, after) {
   const a = String(before ?? '');
@@ -114,7 +133,7 @@ export function computeSuggestionDisplay(docText, rangeFrom, rangeTo, replacemen
       };
     }
   }
-  if (candidates.length > 0) {
+  if (candidates.length > 0 && otherRanges.length === 0) {
     return {
       ...candidates[0],
       hunkFrom,
@@ -271,19 +290,25 @@ function sameOuterMarker(a, b) {
 export function hasInlineMarkdownFormatting(text) {
   const s = String(text ?? '');
   if (!s) return false;
+  const cached = sugLruGet(inlineFmtCache, s);
+  if (cached !== undefined) return cached;
   const nodes = parseInlineMarkdownToPmNodes(s);
-  if (nodes.length === 0) return true;
+  let rich = true;
   if (nodes.length === 1 && nodes[0].type === 'text' && !(nodes[0].marks?.length) && nodes[0].text === s) {
-    return false;
+    rich = false;
   }
-  return true;
+  return sugLruSet(inlineFmtCache, s, rich);
 }
 
 function isInsideCodeBlock(pmDoc, pmResolved) {
   if (!pmDoc || typeof pmDoc.resolve !== 'function' || !pmResolved) return false;
-  const pos = Math.max(0, Math.min(pmResolved.pmFrom, pmDoc.content.size));
-  const $pos = pmDoc.resolve(pos);
-  return Boolean($pos.parent?.type?.spec?.code || $pos.parent?.type?.name === 'codeBlock');
+  const maxPos = pmDoc.content.size;
+  const fromPos = Math.max(0, Math.min(pmResolved.pmFrom, maxPos));
+  const toPos = Math.max(fromPos, Math.min(pmResolved.pmTo ?? fromPos, maxPos));
+  const $from = pmDoc.resolve(fromPos);
+  const $to = pmDoc.resolve(toPos);
+  if (!$from.sameParent($to)) return false;
+  return Boolean($from.parent?.type?.spec?.code || $from.parent?.type?.name === 'codeBlock');
 }
 
 /**
@@ -291,23 +316,9 @@ function isInsideCodeBlock(pmDoc, pmResolved) {
  * so CommonMark parses it as a list rather than an indented code block.
  */
 export function normalizeStackedMarkdownFragment(rawMd, pmResolved = null) {
-  const normalized = String(rawMd ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const normalized = String(rawMd ?? '').replace(/\r\n?/g, '\n');
   if (!normalized.trim()) return '';
-  const lines = normalized.split('\n');
-  const nonEmpty = lines.filter((l) => l.trim().length > 0);
-  if (nonEmpty.length === 0) return '';
-  const firstTrimmed = nonEmpty[0].trimStart();
-  const isListFragment = Boolean(pmResolved?.listItemRange) || LIST_LINE_START_RE.test(firstTrimmed);
-  if (!isListFragment) return normalized;
-
-  let minIndent = Infinity;
-  for (const line of nonEmpty) {
-    const m = line.match(/^[ ]*/);
-    const spaces = m ? m[0].length : 0;
-    if (spaces < minIndent) minIndent = spaces;
-  }
-  if (!Number.isFinite(minIndent) || minIndent < 2) return normalized;
-  return lines.map((l) => (l.trim().length === 0 ? '' : l.slice(minIndent))).join('\n');
+  return dedentListFragment(normalized, { forceList: Boolean(pmResolved?.listItemRange) });
 }
 
 /**
@@ -320,42 +331,52 @@ export function classifyReplaceSuggestion(pmDoc, pmResolved, replacement) {
   const rawExactNorm = String(pmResolved?.rawExact ?? pmResolved?.exact ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const replNorm = String(replacement ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const codeCtx = isInsideCodeBlock(pmDoc, pmResolved);
+  const spansMulti = Boolean(pmResolved?.spansMultipleTextblocks);
+  const cacheKey = `${spansMulti ? 1 : 0}:${codeCtx ? 1 : 0}:${rawExactNorm}\0${replNorm}`;
+  const cached = sugLruGet(classifyCache, cacheKey);
+  if (cached) return cached;
 
-  // 1. Multi-textblock original or multi-line replacement/rawExact -> stacked
-  if (pmResolved?.spansMultipleTextblocks) {
-    return {
+  const store = (val) => sugLruSet(classifyCache, cacheKey, Object.freeze(val));
+
+  // 1. Multi-textblock original -> stacked
+  if (spansMulti) {
+    return store({
       layout: 'stacked',
       inlineRawExact: rawExactNorm,
       inlineReplacement: replNorm,
       hasRichSyntax: false,
       isCodeContext: codeCtx,
       sharedMarkerKind: null,
-    };
-  }
-  if (replNorm.includes('\n') || rawExactNorm.includes('\n')) {
-    return {
-      layout: 'stacked',
-      inlineRawExact: rawExactNorm,
-      inlineReplacement: replNorm,
-      hasRichSyntax: false,
-      isCodeContext: codeCtx,
-      sharedMarkerKind: null,
-    };
+    });
   }
 
-  // 2. Single-line edit inside a codeBlock (without fence markers) -> plain inline
-  if (codeCtx && !isFenceOpen(rawExactNorm) && !isFenceOpen(replNorm)) {
-    return {
+  // 2. Edit inside a fenced codeBlock (single-line or multi-line, without outer fence markers) -> plain code text (CE-8)
+  const rawFirstLine = rawExactNorm.split('\n')[0] ?? '';
+  const replFirstLine = replNorm.split('\n')[0] ?? '';
+  if (codeCtx && !isFenceOpen(rawFirstLine) && !isFenceOpen(replFirstLine)) {
+    return store({
       layout: 'inline',
       inlineRawExact: rawExactNorm,
       inlineReplacement: replNorm,
       hasRichSyntax: false,
       isCodeContext: true,
       sharedMarkerKind: null,
-    };
+    });
   }
 
-  // 3. Unwrap identical outer single-block markers (e.g. `- ` / `### ` / `> ` / `1. ` / `- [ ] `)
+  // 3. Multi-line replacement or rawExact outside codeBlock -> stacked
+  if (replNorm.includes('\n') || rawExactNorm.includes('\n')) {
+    return store({
+      layout: 'stacked',
+      inlineRawExact: rawExactNorm,
+      inlineReplacement: replNorm,
+      hasRichSyntax: false,
+      isCodeContext: codeCtx,
+      sharedMarkerKind: null,
+    });
+  }
+
+  // 4. Unwrap identical outer single-block markers (e.g. `- ` / `### ` / `> ` / `1. ` / `- [ ] `)
   let unwrappedRaw = rawExactNorm;
   let unwrappedRepl = replNorm;
   let sharedMarkerKind = null;
@@ -376,25 +397,25 @@ export function classifyReplaceSuggestion(pmDoc, pmResolved, replacement) {
       continue;
     }
     // Block-level syntax present on one side or mismatched block types/levels/indent -> stacked
-    return {
+    return store({
       layout: 'stacked',
       inlineRawExact: rawExactNorm,
       inlineReplacement: replNorm,
       hasRichSyntax: false,
       isCodeContext: codeCtx,
       sharedMarkerKind: null,
-    };
+    });
   }
 
   const hasRich = hasInlineMarkdownFormatting(unwrappedRaw) || hasInlineMarkdownFormatting(unwrappedRepl);
-  return {
+  return store({
     layout: 'inline',
     inlineRawExact: unwrappedRaw,
     inlineReplacement: unwrappedRepl,
     hasRichSyntax: hasRich,
     isCodeContext: false,
     sharedMarkerKind,
-  };
+  });
 }
 
 function normalizeMarkJson(mark) {
@@ -562,7 +583,11 @@ export function computeRichInlineDiff(pmDoc, pmResolved, classification, sibling
   const origAtoms = pmDoc
     ? extractPmRangeAtoms(pmDoc, r.pmFrom, r.pmTo)
     : pmInlineJsonToAtoms(parseInlineMarkdownToPmNodes(classification.inlineRawExact));
-  const replAtoms = pmInlineJsonToAtoms(parseInlineMarkdownToPmNodes(classification.inlineReplacement));
+  const replKey = classification.inlineReplacement ?? '';
+  let replAtoms = sugLruGet(replAtomsCache, replKey);
+  if (!replAtoms) {
+    replAtoms = sugLruSet(replAtomsCache, replKey, pmInlineJsonToAtoms(parseInlineMarkdownToPmNodes(replKey)));
+  }
 
   let prefix = 0;
   while (prefix < origAtoms.length && prefix < replAtoms.length && atomsEqual(origAtoms[prefix], replAtoms[prefix])) {
@@ -647,7 +672,9 @@ export function computeRichInlineDiff(pmDoc, pmResolved, classification, sibling
         });
       }
     }
-    const chosen = candidates.find((c) => !overlapsAny(c.from, c.to, siblings)) ?? candidates[0] ?? null;
+    const chosen = candidates.find((c) => !overlapsAny(c.from, c.to, siblings))
+      ?? (siblings.length === 0 ? candidates[0] : null)
+      ?? null;
     if (chosen) {
       charFrom = chosen.from;
       charTo = chosen.to;

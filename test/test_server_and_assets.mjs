@@ -1,12 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-import { acquireLease } from '../scripts/lib/lease.mjs';
+import { acquireLease, leasePathFor, presencePathFor } from '../scripts/lib/lease.mjs';
 import { pushSuggestions } from '../scripts/lib/review-queue.mjs';
 import { startServer } from '../scripts/lib/server.mjs';
+import { waitForTask } from '../scripts/lib/wait.mjs';
+
+const CLI = fileURLToPath(new URL('../scripts/planners-note.mjs', import.meta.url));
 
 const VALID_PNG = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
@@ -81,9 +86,14 @@ test('SSE pushes file_changed, suggestions_updated, tasks_updated, lease_updated
     writeFileSync(docPath, '# Server Test\n\nAlpha paragraph.\n\nExternal addition.\n', 'utf8');
     // Trigger suggestions_updated
     await pushSuggestions(docPath, [{ kind: 'replace', anchor: { exact: 'Alpha paragraph.' }, replacement: 'Beta paragraph.', reason: 'test' }]);
-    // Trigger tasks_updated via cmdk
-    await postJson(srv.baseUrl, '/api/cmdk', {
-      prompt: 'Polish intro',
+    // Trigger tasks_updated via note_add + note_submit
+    await postJson(srv.baseUrl, '/api/note', {
+      text: 'Polish intro',
+      scope: 'doc',
+      session_id: srv.sessionId,
+      bind_token: srv.bindToken,
+    });
+    await postJson(srv.baseUrl, '/api/note/submit', {
       session_id: srv.sessionId,
       bind_token: srv.bindToken,
     });
@@ -187,9 +197,9 @@ test('superseded session is rejected on ALL mutating HTTP routes', async () => {
       ['/api/sync', { ...authA, content: '# Changed\n', base_sha256: docSnap.sha256 }],
       ['/api/suggest/decide', { ...authA, id: sugId, decision: 'accept' }],
       ['/api/suggest/accept-all', { ...authA }],
-      ['/api/cmdk', { ...authA, prompt: 'rewrite' }],
       ['/api/flags/verify', { ...authA, ids: [] }],
       ['/api/note', { ...authA, text: 'late note', scope: 'doc' }],
+      ['/api/note/update', { ...authA, id: nRes.data.note.id, text: 'late edit' }],
       ['/api/note/delete', { ...authA, id: nRes.data.note.id }],
       ['/api/note/reopen', { ...authA, id: nRes.data.note.id }],
       ['/api/note/submit', { ...authA }],
@@ -203,6 +213,258 @@ test('superseded session is rejected on ALL mutating HTTP routes', async () => {
       assert.equal(res.status, 409, `Expected 409 on ${route}, got ${res.status}: ${JSON.stringify(res.data)}`);
       assert.equal(res.data.code, 'session_superseded', `Expected session_superseded on ${route}, got ${res.data.code}`);
     }
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CE-10: idle server + live wait + repeated heartbeats produce zero lease.json/presence.json writes and zero SSE storm, while real presence transitions broadcast once', async () => {
+  const { dir, docPath } = makeTempDoc();
+  const srv = await startServer({ docPath, port: 0, sessionId: 'sess-idle-sse', idleExitGraceMs: 0 });
+  const sseAbort = new AbortController();
+  const waitAbort = new AbortController();
+  let waitPromise = null;
+
+  try {
+    const res = await fetch(`${srv.baseUrl}/api/events`, { signal: sseAbort.signal });
+    assert.equal(res.status, 200);
+    const events = [];
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const pump = (async () => {
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() ?? '';
+          for (const frame of frames) {
+            const evMatch = frame.match(/^event:\s*(.+)$/m);
+            const dataMatch = frame.match(/^data:\s*(.+)$/m);
+            if (evMatch && dataMatch) {
+              events.push({ event: evMatch[1].trim(), data: JSON.parse(dataMatch[1]) });
+            }
+          }
+        }
+      } catch {
+        /* aborted */
+      }
+    })();
+
+    const waitUntil = async (pred, timeoutMs = 2000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (pred()) return;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      throw new Error(`Timed out waiting for condition; events=${JSON.stringify(events)}`);
+    };
+
+    await waitUntil(() => events.some((e) => e.event === 'connected'));
+
+    const leaseFile = leasePathFor(docPath);
+    const presenceFile = presencePathFor(docPath);
+    const leaseMtimeInitial = statSync(leaseFile).mtimeMs;
+
+    // 1. Start live wait for the SAME session -> MUST broadcast ONE lease_updated (waiter_online: true)
+    waitPromise = waitForTask({
+      docPath,
+      sessionId: srv.sessionId,
+      bindToken: srv.bindToken,
+      signal: waitAbort.signal,
+      fallbackMs: 500,
+    });
+
+    await waitUntil(() => events.some((e) => e.event === 'lease_updated' && e.data?.lease?.waiter_online === true));
+    const onlineEvents = events.filter((e) => e.event === 'lease_updated');
+    assert.equal(onlineEvents.length, 1, `Expected 1 lease_updated on waiter online, got ${onlineEvents.length}`);
+    assert.equal('bind_token' in (onlineEvents[0].data.lease ?? {}), false, 'SSE lease_updated must never leak bind_token');
+    assert.equal(statSync(leaseFile).mtimeMs, leaseMtimeInitial, 'Starting same-session wait must not rewrite lease.json');
+
+    // 2. Idle window (> 3.2s, exceeding old 2.5s heartbeat storm) + repeated unchanged heartbeats -> ZERO writes & ZERO SSE
+    await new Promise((r) => setTimeout(r, 60)); // settle watcher debounce
+    const eventsBeforeIdle = events.length;
+    const presMtimeBeforeIdle = statSync(presenceFile).mtimeMs;
+
+    const auth = { session_id: srv.sessionId, bind_token: srv.bindToken };
+    for (let i = 0; i < 3; i += 1) {
+      const hbClient = await postJson(srv.baseUrl, '/api/lease/heartbeat', { ...auth, role: 'client' });
+      assert.equal(hbClient.status, 200);
+      assert.equal(hbClient.data.lease.status, 'active');
+      assert.equal(hbClient.data.lease.waiter_online, true);
+
+      const hbWaiter = await postJson(srv.baseUrl, '/api/lease/heartbeat', {
+        ...auth,
+        role: 'waiter',
+        waiter: true,
+        owner_pid: process.pid,
+      });
+      assert.equal(hbWaiter.status, 200);
+      assert.equal(hbWaiter.data.lease.waiter_online, true);
+
+      await new Promise((r) => setTimeout(r, 1100));
+    }
+
+    assert.equal(statSync(leaseFile).mtimeMs, leaseMtimeInitial, 'lease.json mtime must NOT change during idle + heartbeats');
+    assert.equal(statSync(presenceFile).mtimeMs, presMtimeBeforeIdle, 'presence.json mtime must NOT change during idle + unchanged heartbeats');
+    const idleEvents = events.slice(eventsBeforeIdle);
+    assert.equal(idleEvents.length, 0, `Expected ZERO SSE events during idle window, got ${JSON.stringify(idleEvents)}`);
+
+    // 3. Stop waiter -> MUST broadcast ONE lease_updated (waiter_online: false) while lease.json stays untouched
+    waitAbort.abort();
+    const waitOut = await waitPromise;
+    waitPromise = null;
+    assert.equal(waitOut.event, 'aborted');
+
+    await waitUntil(() => events.slice(eventsBeforeIdle).some((e) => e.event === 'lease_updated' && e.data?.lease?.waiter_online === false));
+    await new Promise((r) => setTimeout(r, 60));
+    const offlineEvents = events.slice(eventsBeforeIdle).filter((e) => e.event === 'lease_updated');
+    assert.equal(offlineEvents.length, 1, `Expected 1 lease_updated on waiter offline, got ${JSON.stringify(offlineEvents)}`);
+    assert.equal(offlineEvents[0].data.lease.status, 'active');
+    assert.equal(statSync(leaseFile).mtimeMs, leaseMtimeInitial, 'Stopping waiter must NOT rewrite lease.json');
+
+    sseAbort.abort();
+    await pump.catch(() => {});
+  } finally {
+    waitAbort.abort();
+    if (waitPromise) await waitPromise.catch(() => {});
+    sseAbort.abort();
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CE-10: SIGKILLed waiter process honestly transitions waiter_online to false via PID liveness fallback while lease stays active', async () => {
+  const { dir, docPath } = makeTempDoc();
+  const srv = await startServer({ docPath, port: 0, sessionId: 'sess-crash-wait', idleExitGraceMs: 0 });
+  const sseAbort = new AbortController();
+  let child = null;
+
+  try {
+    const res = await fetch(`${srv.baseUrl}/api/events`, { signal: sseAbort.signal });
+    const events = [];
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const pump = (async () => {
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() ?? '';
+          for (const frame of frames) {
+            const evMatch = frame.match(/^event:\s*(.+)$/m);
+            const dataMatch = frame.match(/^data:\s*(.+)$/m);
+            if (evMatch && dataMatch) {
+              events.push({ event: evMatch[1].trim(), data: JSON.parse(dataMatch[1]) });
+            }
+          }
+        }
+      } catch {
+        /* aborted */
+      }
+    })();
+
+    const waitUntil = async (pred, timeoutMs = 4000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (pred()) return;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out waiting for condition; events=${JSON.stringify(events)}`);
+    };
+
+    await waitUntil(() => events.some((e) => e.event === 'connected'));
+
+    child = spawn(process.execPath, [
+      CLI,
+      'wait',
+      docPath,
+      '--session',
+      srv.sessionId,
+      '--token',
+      srv.bindToken,
+      '--timeout',
+      '10000',
+    ], { stdio: 'ignore' });
+
+    await waitUntil(() => events.some((e) => e.event === 'lease_updated' && e.data?.lease?.waiter_online === true));
+
+    // Hard crash (SIGKILL) -> exit cleanup cannot run
+    const exited = new Promise((r) => child.once('exit', r));
+    child.kill('SIGKILL');
+    await exited;
+    child = null;
+
+    // Immediate GET /api/lease must report waiter_online: false & status: active
+    const q = new URLSearchParams({ session_id: srv.sessionId, bind_token: srv.bindToken }).toString();
+    const leaseRes = await (await fetch(`${srv.baseUrl}/api/lease?${q}`)).json();
+    assert.equal(leaseRes.ok, true);
+    assert.equal(leaseRes.lease.status, 'active');
+    assert.equal(leaseRes.lease.waiter_online, false);
+
+    // Server PID liveness monitor also pushes SSE transition to waiter_online: false
+    await waitUntil(() => events.some((e) => e.event === 'lease_updated' && e.data?.lease?.waiter_online === false));
+
+    sseAbort.abort();
+    await pump.catch(() => {});
+  } finally {
+    if (child && child.exitCode === null) child.kill('SIGKILL');
+    sseAbort.abort();
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('server disables Node requestTimeout, raises default idle grace >= 60s, and postpones exit on active HTTP requests', async () => {
+  const { DEFAULT_IDLE_EXIT_GRACE_MS } = await import('../scripts/lib/server.mjs');
+  assert.ok(
+    Number.isFinite(DEFAULT_IDLE_EXIT_GRACE_MS) && DEFAULT_IDLE_EXIT_GRACE_MS >= 60_000,
+    `DEFAULT_IDLE_EXIT_GRACE_MS must be >= 60000ms (got ${DEFAULT_IDLE_EXIT_GRACE_MS})`,
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), 'planners-note-sse-grace-'));
+  const docPath = join(dir, 'doc.md');
+  writeFileSync(docPath, '# Title\n\nBody.\n');
+
+  let closedAt = null;
+  const t0 = Date.now();
+  const srv = await startServer({
+    docPath,
+    port: 0,
+    sessionId: 'sess-grace',
+    idleExitGraceMs: 180,
+    onClose: () => { closedAt = Date.now() - t0; },
+  });
+  try {
+    assert.equal(srv.requestTimeout, 0, 'server.requestTimeout must be 0 so Node never kills long SSE streams at 5m');
+
+    // Connect then drop SSE to arm the 180ms grace timer
+    const ac = new AbortController();
+    const evRes = await fetch(`${srv.baseUrl}/api/events`, { signal: ac.signal });
+    const reader = evRes.body.getReader();
+    await reader.read();
+    ac.abort();
+    await new Promise((r) => setTimeout(r, 90));
+
+    // Active HTTP sync while SSE is briefly dropped MUST postpone exitTimer
+    const syncRes = await fetch(`${srv.baseUrl}/api/sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: srv.baseUrl },
+      body: JSON.stringify({ content: '# Title\n\nBody updated.\n', bind_token: srv.bindToken }),
+    });
+    assert.equal(syncRes.status, 200);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(closedAt, null, 'Active HTTP traffic must postpone idle exit timer');
+
+    // Once truly idle past 180ms with no SSE and no HTTP requests, server cleanly closes
+    await new Promise((r) => setTimeout(r, 160));
+    assert.ok(closedAt !== null, 'Server should still exit once truly idle past grace window');
   } finally {
     await srv.close();
     rmSync(dir, { recursive: true, force: true });

@@ -455,6 +455,90 @@ body[data-ds-dark-theme] .pm-editor-host .ProseMirror a {
 }
 .pm-fm-add:hover { color: var(--ink-strong); }
 
+/* Link Reference Definitions: Whisper-quiet read-only atomic indicator badge */
+.pm-link-ref-def {
+  margin: 8px 0 12px;
+  padding: 5px 10px;
+  border: 1px solid var(--line, rgb(20 20 23 / 8%));
+  border-radius: 7px;
+  background: var(--trough, #F1F1F3);
+  color: var(--muted, #5C5C63);
+  font-family: var(--font, system-ui, sans-serif);
+  font-size: 12px;
+  line-height: 1.5;
+  user-select: none;
+  transition: border-color var(--wb-dur-fast, 110ms) var(--wb-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+}
+.pm-link-ref-def.ProseMirror-selectednode {
+  border-color: var(--line-strong, rgb(20 20 23 / 24%));
+}
+.pm-link-ref-def.is-expandable .pm-link-ref-def-bar {
+  cursor: pointer;
+}
+.pm-link-ref-def-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.pm-link-ref-def-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--subtle, #8F8F98);
+  flex: none;
+}
+.pm-link-ref-def-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: wrap;
+}
+.pm-link-ref-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line, rgb(20 20 23 / 10%));
+  background: var(--paper, #FFFFFF);
+  color: var(--ink, #232327);
+  font-family: var(--mono, monospace);
+  font-size: 11px;
+  line-height: 1.4;
+  flex: none;
+}
+.pm-link-ref-href {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono, monospace);
+  font-size: 11.5px;
+  color: var(--subtle, #8F8F98);
+}
+.pm-link-ref-meta {
+  font-size: 11px;
+  color: var(--subtle, #8F8F98);
+  flex: none;
+}
+.pm-link-ref-def-list {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line, rgb(20 20 23 / 8%));
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.pm-link-ref-def-list[hidden] { display: none; }
+.pm-link-ref-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 /* Editorial Horizontal-Hairline Visual Table */
 .pm-editor-host .ProseMirror table {
   width: 100%;
@@ -529,8 +613,59 @@ body[data-ds-dark-theme] .pm-editor-host .ProseMirror .selectedCell::after {
   font-size: 0.87em;
   line-height: 1.65;
 }
-.pm-code-wrap.is-mermaid:not(.is-mermaid-editing) .pm-code-pre {
+.pm-code-wrap.is-mermaid:not(.is-mermaid-editing):not(.is-mermaid-unavailable) .pm-code-pre {
   display: none;
+}
+.pm-code-wrap.is-mermaid-unavailable .pm-mermaid-stage {
+  padding: 6px 12px 10px;
+  justify-content: flex-start;
+  border-top: 1px solid var(--line, rgb(20 20 23 / 8%));
+}
+.pm-mermaid-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  font-family: var(--font, system-ui, sans-serif);
+  font-size: 11.5px;
+  color: var(--muted, #6B7280);
+}
+.pm-mermaid-fallback.is-compact {
+  margin-top: 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--trough, #F1F1F3);
+}
+.pm-mermaid-reload-btn {
+  appearance: none;
+  flex: none;
+  border: 1px solid var(--line, rgb(20 20 23 / 12%));
+  background: var(--paper, #FFFFFF);
+  color: var(--ink, #232327);
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-family: var(--font, system-ui, sans-serif);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background var(--wb-dur-fast, 110ms) var(--wb-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), border-color var(--wb-dur-fast, 110ms) var(--wb-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), transform var(--wb-dur-fast, 110ms) var(--wb-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+}
+.pm-mermaid-reload-btn:hover {
+  background: var(--hover, rgb(20 20 23 / 5%));
+  border-color: var(--line-strong, rgb(20 20 23 / 22%));
+}
+.pm-mermaid-reload-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--wb-focus-ring, rgb(47 111 79 / 28%));
+}
+.pm-mermaid-reload-btn:active:not(:disabled) {
+  transform: scale(var(--wb-press-scale, 0.97));
+}
+.pm-mermaid-loading {
+  font-family: var(--font, system-ui, sans-serif);
+  font-size: 11.5px;
+  color: var(--muted, #6B7280);
 }
 .pm-code-pre code.pm-code-el {
   background: transparent !important;
@@ -819,6 +954,12 @@ body[data-ds-dark-theme] .pm-editor-host .ProseMirror .selectedCell::after {
   border-radius: 4px;
   user-select: text;
   -webkit-user-select: text;
+}
+/* Override ProseMirror's built-in `.ProseMirror [contenteditable=false] { white-space: normal }` inside code blocks so multiline code diffs preserve newlines & indentation */
+.ProseMirror .pm-code-pre .cm-pmd-replace,
+.ProseMirror .pm-code-pre .cm-pmd-del,
+.ProseMirror .pm-code-pre .cm-pmd-ins {
+  white-space: pre-wrap;
 }
 .cm-pmd-replace.is-focused {
   box-shadow: inset 0 -1.5px 0 rgb(24 24 27 / 42%);

@@ -2,228 +2,167 @@
  * ProseMirror <-> Disk Markdown Anchor Bridge:
  * - Fast O(B) outline extraction & O(log H) heading lookup
  * - Exact character-to-PM-position mapping (`buildBlockPosMap` & `buildDocPosMap`)
- * - Bidirectional raw-Markdown <-> plain-text projection (`capturePmAnchor` & `resolveAnchorInPm`)
+ * - Single-codec `markdown-it` + PM-schema bidirectional projection (`buildMarkdownRawToPlainMap`, `capturePmAnchor`, `resolveAnchorInPm`)
+ * - Unified quote formatting (`formatNoteQuote`) shared by Editor & App Shell
  * - Minimal innermost-textblock targeting for `⌘K` empty selections (`resolveMinimalNoteRange`)
  */
 import {
   ATX_HEADING_RE,
-  CALLOUT_FIRST_LINE_RE,
-  HR_RE,
   isFenceClose,
   isFenceOpen,
   scanMarkdownBlocks,
   splitLinesWithOffsets,
-  splitTableRow,
   TABLE_SEP_RE,
-} from './blocks.js';
+} from '../scripts/lib/block-scanner.mjs';
 import {
+  parseInlineMarkdownToPmNodes,
   parseMarkdownToPmDoc,
+  parseMarkdownTokens,
   serializeNodeToMarkdown,
   splitRawBlocks,
+  splitTableRow,
 } from './dirty-markdown.js';
 
 const LIST_CONTAINER_TYPES = new Set(['bulletList', 'orderedList', 'taskList']);
 const LIST_ITEM_TYPES = new Set(['listItem', 'taskItem']);
+const LEAF_ITEM_TYPES = new Set(['listItem', 'taskItem', 'tableCell', 'tableHeader']);
 const LIST_LINE_PREFIX_RE = /^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\](?:[ \t]+|$))?/;
+const TASK_MARKER_RE = /^\[([ xX])\](?:\s+([\s\S]*)|)$/;
+const PIPE_ROW_RE = /^\s*\|.*\|\s*$/;
+const CJK_CHAR_RE = /^[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]$/;
 const ESCAPED_MD_CHAR_RE = /\\([\\`*_{}[\]()#+\-.!~|<>])/g;
+const PM_ANCHOR_LRU_MAX = 512;
+const docPosMapCache = new WeakMap();
+const plainTextCache = new Map();
+const contextPlainCache = new Map();
+const exactCandidatesCache = new Map();
 
-function stripInlineMd(md) {
-  let s = String(md ?? '');
-  let prev = null;
-  let guard = 0;
-  // Loop to handle nested inline syntax like `**品类搜索 `60%`**` or `[**bold**](url)`
-  while (s !== prev && guard < 4) {
-    prev = s;
-    guard += 1;
-    s = s
-      .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
-      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-      .replace(/`+([^`]+)`+/g, '$1')
-      .replace(/\*\*\*([^*]+)\*\*\*/g, '$1')
-      .replace(/___([^_]+)___/g, '$1')
-      .replace(/\*\*([^*]+)\*\*/g, '$1')
-      .replace(/__([^_]+)__/g, '$1')
-      .replace(/~~([^~]+)~~/g, '$1')
-      .replace(/(^|[^*])\*([^*]+)\*/g, '$1$2')
-      .replace(/(^|[^_\w])_([^_]+)_(?![\w])/g, '$1$2');
-  }
-  return s.replace(ESCAPED_MD_CHAR_RE, '$1');
+function lruGet(map, key) {
+  if (!map.has(key)) return undefined;
+  const val = map.get(key);
+  map.delete(key);
+  map.set(key, val);
+  return val;
 }
 
-function stripUnbalancedInlineMd(md) {
-  return stripInlineMd(md)
-    .replace(/\*\*|__|~~/g, '')
-    .replace(/`+/g, '');
+function lruSet(map, key, val, max = PM_ANCHOR_LRU_MAX) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, val);
+  if (map.size > max) map.delete(map.keys().next().value);
+  return val;
 }
 
-function extractPlainTextFromPmJson(jsonNode) {
-  const chars = [];
+// ── Single-Codec Markdown -> Plain Text Projection (markdown-it + PM JSON) ──
+
+function extractPlainTextFromPmJson(jsonNode, { includeImageAlt = false } = {}) {
+  const parts = [];
   let pendingSep = false;
-
-  const flushSep = () => {
-    if (pendingSep) {
-      if (chars.length > 0 && chars[chars.length - 1] !== '\n') {
-        chars.push('\n');
-      }
-      pendingSep = false;
-    }
+  const push = (str) => {
+    if (!str) return;
+    if (pendingSep && parts.length > 0 && !parts[parts.length - 1].endsWith('\n')) parts.push('\n');
+    pendingSep = false;
+    parts.push(str);
   };
-
   const walk = (cur) => {
     if (!cur || typeof cur !== 'object') return;
-    if (cur.type === 'text') {
-      const txt = cur.text ?? '';
-      if (txt.length > 0) {
-        flushSep();
-        for (let i = 0; i < txt.length; i += 1) chars.push(txt[i]);
-      }
-      return;
-    }
-    if (cur.type === 'hardBreak') {
-      flushSep();
-      chars.push('\n');
-      return;
-    }
-    if (cur.type === 'frontmatter') {
-      const raw = String(cur.attrs?.raw ?? '');
-      if (raw.length > 0) {
-        flushSep();
-        for (let i = 0; i < raw.length; i += 1) chars.push(raw[i]);
-      }
-      return;
-    }
-    if (cur.type === 'horizontalRule' || cur.type === 'docImage') return;
+    if (cur.type === 'text') return push(cur.text ?? '');
+    if (cur.type === 'hardBreak') return push('\n');
+    if (cur.type === 'frontmatter') return push(String(cur.attrs?.raw ?? ''));
+    if (cur.type === 'docImage') return includeImageAlt ? push(String(cur.attrs?.alt ?? '').trim()) : undefined;
+    if (cur.type === 'horizontalRule' || cur.type === 'linkRefDef') return;
 
-    const children = Array.isArray(cur.content) ? cur.content : [];
-    let firstBlockChild = true;
-    for (const child of children) {
+    let firstBlock = true;
+    for (const child of cur.content ?? []) {
       const isBlock = child.type !== 'text' && child.type !== 'hardBreak';
-      if (isBlock && !firstBlockChild && chars.length > 0) {
-        pendingSep = true;
-      }
-      if (isBlock) firstBlockChild = false;
+      if (isBlock && !firstBlock && parts.length > 0) pendingSep = true;
+      if (isBlock) firstBlock = false;
       walk(child);
     }
   };
-
   walk(jsonNode);
-  return chars.join('');
+  return parts.join('');
 }
 
-function pmParsedPlainText(rawMd) {
-  const normalized = String(rawMd ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  if (!normalized.trim()) return '';
-  try {
-    const { doc } = parseMarkdownToPmDoc(normalized);
-    return extractPlainTextFromPmJson(doc);
-  } catch {
-    return '';
-  }
+export function dedentListFragment(rawMd, { forceList = false } = {}) {
+  const lines = String(rawMd ?? '').split('\n');
+  const nonEmpty = lines.filter((l) => l.trim().length > 0);
+  if (nonEmpty.length === 0 || (!forceList && !LIST_LINE_PREFIX_RE.test(nonEmpty[0]))) return rawMd;
+  const minIndent = nonEmpty.reduce((m, l) => Math.min(m, l.match(/^[ ]*/)[0].length), Infinity);
+  if (!Number.isFinite(minIndent) || minIndent < 2) return rawMd;
+  return lines.map((l) => (l.trim().length === 0 ? '' : l.slice(minIndent))).join('\n');
 }
 
-function normalizeBlockMarkdownToPlain(rawMd) {
-  const normalized = String(rawMd ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+function stripOrphanInlineDelimiters(text) {
+  return String(text ?? '').replace(/\*\*|__|~~|`+/g, '');
+}
+
+/**
+ * Convert arbitrary Markdown (blocks, indented list fragments, single pipe rows, or inline slices)
+ * into canonical plain text matching `buildDocPosMap(pmDoc).text` using the single `markdown-it` codec.
+ */
+export function markdownToPlainText(rawMd, { inlineOnly = false, includeImageAlt = false } = {}) {
+  const normalized = String(rawMd ?? '').replace(/\r\n?/g, '\n');
   if (!normalized) return '';
-  const lines = normalized.split('\n');
-  const out = [];
-  let inFence = null;
 
-  for (let i = 0; i < lines.length; i += 1) {
-    let line = lines[i];
+  const cacheKey = `${inlineOnly ? 1 : 0}:${includeImageAlt ? 1 : 0}:${normalized}`;
+  const cached = lruGet(plainTextCache, cacheKey);
+  if (cached !== undefined) return cached;
 
-    if (inFence) {
-      if (isFenceClose(line, inFence.char, inFence.len)) {
-        inFence = null;
-      } else {
-        out.push(line);
-      }
-      continue;
-    }
-
-    const fence = isFenceOpen(line);
-    if (fence) {
-      inFence = fence;
-      continue;
-    }
-
-    if (line.trim() === '') continue;
-    if (HR_RE.test(line)) continue;
-    if (TABLE_SEP_RE.test(line)) continue;
-    if (CALLOUT_FIRST_LINE_RE.test(line)) continue;
-
-    // Strip nested blockquote prefixes `> `
-    while (/^[ \t]*>[ \t]?/.test(line)) {
-      line = line.replace(/^[ \t]*>[ \t]?/, '');
-    }
-    if (line.trim() === '') continue;
-
-    // ATX heading prefix `### Title ###`
-    const hMatch = line.match(ATX_HEADING_RE);
-    if (hMatch) {
-      const headingBody = (hMatch[2] ?? '').replace(/[ \t]+#+[ \t]*$/, '').trim();
-      if (headingBody) out.push(stripInlineMd(headingBody));
-      continue;
-    }
-
-    // Pipe table row `| cell 1 | **cell 2** |`
-    if (/^\s*\|.*\|\s*$/.test(line)) {
-      const cells = splitTableRow(line);
-      for (const cell of cells) {
-        const cleanCell = stripInlineMd(cell).trim();
-        if (cleanCell) out.push(cleanCell);
-      }
-      continue;
-    }
-
-    // List item prefix (including indented nested items & task items)
-    if (LIST_LINE_PREFIX_RE.test(line)) {
-      line = line.replace(LIST_LINE_PREFIX_RE, '');
-    }
-
-    // Strip trailing hardbreak double-space/backslash
-    line = line.replace(/(?:[ \t]{2,}|\\)$/, '');
-    const cleanLine = stripInlineMd(line);
-    if (cleanLine) out.push(cleanLine);
+  let out;
+  if (inlineOnly && !normalized.includes('\n')) {
+    out = extractPlainTextFromPmJson({ type: 'paragraph', content: parseInlineMarkdownToPmNodes(normalized) }, { includeImageAlt });
+    return lruSet(plainTextCache, cacheKey, out);
   }
 
-  return out.join('\n');
+  const nonEmpty = normalized.split('\n').filter((l) => l.trim() !== '');
+  if (nonEmpty.length === 0) return lruSet(plainTextCache, cacheKey, '');
+
+  // Pipe table row slice without separator line (`| cell 1 | **cell 2** |`)
+  if (nonEmpty.every((l) => PIPE_ROW_RE.test(l)) && !nonEmpty.some((l) => TABLE_SEP_RE.test(l))) {
+    out = nonEmpty
+      .flatMap((line) => splitTableRow(line))
+      .map((cell) => extractPlainTextFromPmJson({ type: 'paragraph', content: parseInlineMarkdownToPmNodes(cell) }, { includeImageAlt }).trim())
+      .filter(Boolean)
+      .join('\n');
+    return lruSet(plainTextCache, cacheKey, out);
+  }
+
+  try {
+    out = extractPlainTextFromPmJson(parseMarkdownToPmDoc(dedentListFragment(normalized)).doc, { includeImageAlt });
+  } catch {
+    out = normalized;
+  }
+  return lruSet(plainTextCache, cacheKey, out);
 }
 
-function normalizeContextMd(ctx) {
-  const raw = String(ctx ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+function normalizeContextToPlain(rawCtx) {
+  const raw = String(rawCtx ?? '').replace(/\r\n?/g, '\n');
   if (!raw) return '';
-  const hasLeadingNl = raw.startsWith('\n');
-  const hasTrailingNl = raw.endsWith('\n');
-  const lines = raw.split('\n');
-  const out = [];
-
-  for (let i = 0; i < lines.length; i += 1) {
-    let line = lines[i];
-    if (line.trim() === '') continue;
-    if (HR_RE.test(line) || TABLE_SEP_RE.test(line) || CALLOUT_FIRST_LINE_RE.test(line)) continue;
-    if (isFenceOpen(line)) continue;
-    while (/^[ \t]*>[ \t]?/.test(line)) {
-      line = line.replace(/^[ \t]*>[ \t]?/, '');
-    }
-    const hMatch = line.match(ATX_HEADING_RE);
-    if (hMatch) {
-      line = (hMatch[2] ?? '').replace(/[ \t]+#+[ \t]*$/, '').trim();
-    } else if (/^\s*\|.*\|\s*$/.test(line)) {
-      const cells = splitTableRow(line).map((c) => stripUnbalancedInlineMd(c).trim()).filter(Boolean);
-      if (cells.length) out.push(cells.join('\n'));
-      continue;
-    } else if (LIST_LINE_PREFIX_RE.test(line)) {
-      line = line.replace(LIST_LINE_PREFIX_RE, '');
-    }
-    const clean = stripUnbalancedInlineMd(line.replace(/(?:[ \t]{2,}|\\)$/, ''));
-    if (clean) out.push(clean);
-  }
-
-  let joined = out.join('\n');
-  if (hasLeadingNl && joined && !joined.startsWith('\n')) joined = `\n${joined}`;
-  if (hasTrailingNl && joined && !joined.endsWith('\n')) joined = `${joined}\n`;
-  return joined;
+  const cached = lruGet(contextPlainCache, raw);
+  if (cached !== undefined) return cached;
+  const leadNl = raw.startsWith('\n');
+  const trailNl = raw.endsWith('\n');
+  const leadSp = !leadNl && /^[ \t]+/.test(raw);
+  const trailSp = !trailNl && /[ \t]+$/.test(raw);
+  let plain = stripOrphanInlineDelimiters(markdownToPlainText(raw));
+  if (leadNl && plain && !plain.startsWith('\n')) plain = `\n${plain}`;
+  else if (leadSp && plain && !plain.startsWith(' ')) plain = ` ${plain}`;
+  if (trailNl && plain && !plain.endsWith('\n')) plain = `${plain}\n`;
+  else if (trailSp && plain && !plain.endsWith(' ')) plain = `${plain} `;
+  return lruSet(contextPlainCache, raw, plain);
 }
+
+/**
+ * Format raw Markdown anchor quote for clean UI display (notes drawer, flag cards, unmapped drawer).
+ * Backed by the single `markdown-it` + PM JSON codec (zero duplicated regex parsers in `app.js`).
+ */
+export function formatNoteQuote(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return '';
+  const plain = markdownToPlainText(raw, { includeImageAlt: true }).replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
+  return stripOrphanInlineDelimiters(plain).replace(ESCAPED_MD_CHAR_RE, '$1').replace(/\s+/g, ' ').trim();
+}
+
+// ── ProseMirror Tree <-> Char Offset Position Maps ──
 
 function buildPosMapHelpers(chars, pmStarts, pmEnds, isSynthetic, fallbackStartPos) {
   return {
@@ -252,43 +191,29 @@ function buildPosMapHelpers(chars, pmStarts, pmEnds, isSynthetic, fallbackStartP
       if (ct > cf) {
         let lastIdx = ct - 1;
         while (lastIdx > startIdx && isSynthetic[lastIdx]) lastIdx -= 1;
-        if (!isSynthetic[lastIdx]) {
-          pmTo = pmEnds[lastIdx] ?? pmFrom;
-        }
+        if (!isSynthetic[lastIdx]) pmTo = pmEnds[lastIdx] ?? pmFrom;
       }
       return { pmFrom, pmTo: Math.max(pmFrom, pmTo) };
     },
     pmRangeToCharRange(pmFrom, pmTo) {
-      const maxIdx = chars.length;
       let charFrom = -1;
       let charTo = -1;
-      for (let i = 0; i < maxIdx; i += 1) {
+      for (let i = 0; i < chars.length; i += 1) {
         if (isSynthetic[i]) continue;
-        if (charFrom === -1 && pmEnds[i] > pmFrom && pmStarts[i] < pmTo) {
-          charFrom = i;
-        }
         if (pmStarts[i] < pmTo && pmEnds[i] > pmFrom) {
+          if (charFrom === -1) charFrom = i;
           charTo = i + 1;
         }
       }
-      if (charFrom === -1) {
-        let insertIdx = maxIdx;
-        for (let i = 0; i < maxIdx; i += 1) {
-          if (!isSynthetic[i] && pmStarts[i] >= pmFrom) {
-            insertIdx = i;
-            break;
-          }
-        }
-        return { charFrom: insertIdx, charTo: insertIdx };
-      }
-      return { charFrom, charTo };
+      if (charFrom !== -1) return { charFrom, charTo };
+      const insertIdx = chars.findIndex((_, i) => !isSynthetic[i] && pmStarts[i] >= pmFrom);
+      const pos = insertIdx === -1 ? chars.length : insertIdx;
+      return { charFrom: pos, charTo: pos };
     },
   };
 }
 
-/**
- * Build exact char-offset -> ProseMirror position map for a top-level block node.
- */
+/** Build exact char-offset -> ProseMirror position map for a top-level block or textblock node. */
 export function buildBlockPosMap(node, blockStartPos) {
   const chars = [];
   const pmStarts = [];
@@ -296,82 +221,59 @@ export function buildBlockPosMap(node, blockStartPos) {
   const isSynthetic = [];
   let pendingSep = null;
 
-  const flushSep = (nextRealPmStart) => {
-    if (pendingSep) {
-      if (chars.length > 0 && chars[chars.length - 1] !== '\n') {
-        chars.push('\n');
-        pmStarts.push(pendingSep.prevEndPos);
-        pmEnds.push(nextRealPmStart);
-        isSynthetic.push(true);
-      }
+  const pushChar = (ch, s, e, syn) => {
+    chars.push(ch);
+    pmStarts.push(s);
+    pmEnds.push(e);
+    isSynthetic.push(syn);
+  };
+  const flushSep = (nextStart) => {
+    if (pendingSep !== null) {
+      if (chars.length > 0 && chars[chars.length - 1] !== '\n') pushChar('\n', pendingSep, nextStart, true);
       pendingSep = null;
     }
   };
-
   const walk = (cur, basePos) => {
     if (cur.isText) {
       const txt = cur.text ?? '';
-      if (txt.length > 0) {
-        flushSep(basePos);
-        for (let i = 0; i < txt.length; i += 1) {
-          chars.push(txt[i]);
-          pmStarts.push(basePos + i);
-          pmEnds.push(basePos + i + 1);
-          isSynthetic.push(false);
-        }
-      }
+      if (!txt) return;
+      flushSep(basePos);
+      for (let i = 0; i < txt.length; i += 1) pushChar(txt[i], basePos + i, basePos + i + 1, false);
       return;
     }
     if (cur.type.name === 'hardBreak') {
       flushSep(basePos);
-      chars.push('\n');
-      pmStarts.push(basePos);
-      pmEnds.push(basePos + 1);
-      isSynthetic.push(false);
+      pushChar('\n', basePos, basePos + 1, false);
       return;
     }
     if (cur.isLeaf) return;
-
-    let firstBlockChild = true;
-    cur.forEach((child, childOffset) => {
-      const childPos = basePos + 1 + childOffset;
-      if (child.isBlock && !firstBlockChild && chars.length > 0) {
-        const prevEndPos = pmEnds.length > 0 ? pmEnds[pmEnds.length - 1] : childPos;
-        pendingSep = { prevEndPos };
-      }
-      if (child.isBlock) firstBlockChild = false;
+    let firstBlock = true;
+    cur.forEach((child, off) => {
+      const childPos = basePos + 1 + off;
+      if (child.isBlock && !firstBlock && chars.length > 0) pendingSep = pmEnds[pmEnds.length - 1] ?? childPos;
+      if (child.isBlock) firstBlock = false;
       walk(child, childPos);
     });
   };
 
   if (node.type.name === 'frontmatter') {
     const raw = String(node.attrs?.raw ?? '');
-    for (let i = 0; i < raw.length; i += 1) {
-      chars.push(raw[i]);
-      pmStarts.push(blockStartPos);
-      pmEnds.push(blockStartPos + 1);
-      isSynthetic.push(false);
-    }
+    for (let i = 0; i < raw.length; i += 1) pushChar(raw[i], blockStartPos, blockStartPos + 1, false);
   } else {
     walk(node, blockStartPos);
   }
 
-  // Sentinel end position
   pmStarts.push(blockStartPos + node.nodeSize - (node.isAtom ? 0 : 1));
-  const helpers = buildPosMapHelpers(chars, pmStarts, pmEnds, isSynthetic, blockStartPos + 1);
-  return {
-    text: chars.join(''),
-    pmPositions: pmStarts,
-    pmEnds,
-    isSynthetic,
-    ...helpers,
-  };
+  return { text: chars.join(''), pmPositions: pmStarts, pmEnds, isSynthetic, ...buildPosMapHelpers(chars, pmStarts, pmEnds, isSynthetic, blockStartPos + 1) };
 }
 
-/**
- * Build a unified document-level char-offset -> ProseMirror position map across all top-level blocks.
- */
-export function buildDocPosMap(pmDoc) {
+/** Build a unified char-offset -> ProseMirror position map across all (or a slice of) top-level blocks. */
+export function buildDocPosMap(pmDoc, { startBlockIdx = 0, endBlockIdx = Infinity } = {}) {
+  const isFullDoc = startBlockIdx === 0 && endBlockIdx === Infinity && pmDoc && typeof pmDoc === 'object';
+  if (isFullDoc) {
+    const cached = docPosMapCache.get(pmDoc);
+    if (cached) return cached;
+  }
   const chars = [];
   const pmStarts = [];
   const pmEnds = [];
@@ -383,20 +285,16 @@ export function buildDocPosMap(pmDoc) {
   pmDoc.forEach((node, offset, index) => {
     if (node.type.name === 'heading') {
       const lvl = node.attrs?.level ?? 1;
-      while (headingStack.length > 0 && headingStack[headingStack.length - 1].level >= lvl) {
-        headingStack.pop();
-      }
+      while (headingStack.length > 0 && headingStack[headingStack.length - 1].level >= lvl) headingStack.pop();
       headingStack.push({ level: lvl, text: node.textContent ?? '' });
     }
-    const map = buildBlockPosMap(node, offset);
-    const bText = map.text;
+    if (index < startBlockIdx || index > endBlockIdx) return;
 
-    if (bText.length > 0 && chars.length > 0 && chars[chars.length - 1] !== '\n') {
-      const prevEndPos = pmEnds[pmEnds.length - 1] ?? offset;
-      const nextStartPos = map.pmPositions[0] ?? (offset + 1);
+    const map = buildBlockPosMap(node, offset);
+    if (map.text.length > 0 && chars.length > 0 && chars[chars.length - 1] !== '\n') {
       chars.push('\n');
-      pmStarts.push(prevEndPos);
-      pmEnds.push(nextStartPos);
+      pmStarts.push(pmEnds[pmEnds.length - 1] ?? offset);
+      pmEnds.push(map.pmPositions[0] ?? (offset + 1));
       isSynthetic.push(true);
       blockIndices.push(-1);
     }
@@ -404,9 +302,9 @@ export function buildDocPosMap(pmDoc) {
     const charStart = chars.length;
     let firstRealChar = -1;
     let lastRealChar = -1;
-    for (let i = 0; i < bText.length; i += 1) {
+    for (let i = 0; i < map.text.length; i += 1) {
       const docIdx = chars.length;
-      chars.push(bText[i]);
+      chars.push(map.text[i]);
       pmStarts.push(map.pmPositions[i]);
       pmEnds.push(map.pmEnds[i]);
       isSynthetic.push(map.isSynthetic[i]);
@@ -416,7 +314,6 @@ export function buildDocPosMap(pmDoc) {
         lastRealChar = docIdx;
       }
     }
-    const charEnd = chars.length;
 
     blocks.push({
       index,
@@ -426,23 +323,16 @@ export function buildDocPosMap(pmDoc) {
       headingPath: headingStack.map((h) => h.text),
       map,
       charStart,
-      charEnd,
+      charEnd: chars.length,
       firstRealChar,
       lastRealChar,
     });
   });
 
   pmStarts.push(pmDoc.content?.size ?? 0);
-  const helpers = buildPosMapHelpers(chars, pmStarts, pmEnds, isSynthetic, 1);
-  return {
-    text: chars.join(''),
-    pmPositions: pmStarts,
-    pmEnds,
-    isSynthetic,
-    blockIndices,
-    blocks,
-    ...helpers,
-  };
+  const result = { text: chars.join(''), pmPositions: pmStarts, pmEnds, isSynthetic, blockIndices, blocks, ...buildPosMapHelpers(chars, pmStarts, pmEnds, isSynthetic, 1) };
+  if (isFullDoc) docPosMapCache.set(pmDoc, result);
+  return result;
 }
 
 export function extractTopBlocks(pmDoc) {
@@ -455,9 +345,7 @@ export function extractTopBlocks(pmDoc) {
       level: node.attrs?.level ?? null,
       pmFrom: offset,
       pmTo: offset + node.nodeSize,
-      text: node.type.name === 'frontmatter'
-        ? String(node.attrs?.raw ?? '')
-        : node.textContent,
+      text: node.type.name === 'frontmatter' ? String(node.attrs?.raw ?? '') : node.textContent,
     });
   });
   return blocks;
@@ -502,12 +390,10 @@ export function headingAtPmPos(outline, pmPos) {
 export function headingPathAtPmPos(pmDoc, pmPos) {
   const stack = [];
   pmDoc.forEach((node, offset) => {
-    if (offset > pmPos) return;
-    if (node.type.name === 'heading') {
-      const lvl = node.attrs?.level ?? 1;
-      while (stack.length > 0 && stack[stack.length - 1].level >= lvl) stack.pop();
-      stack.push({ level: lvl, text: node.textContent ?? '' });
-    }
+    if (offset > pmPos || node.type.name !== 'heading') return;
+    const lvl = node.attrs?.level ?? 1;
+    while (stack.length > 0 && stack[stack.length - 1].level >= lvl) stack.pop();
+    stack.push({ level: lvl, text: node.textContent ?? '' });
   });
   return stack.map((h) => h.text);
 }
@@ -522,445 +408,249 @@ export function computeHeadingSubtreeIndices(pmDoc, headingBlockIdx) {
     if (blocks[i].type === 'heading' && (blocks[i].level ?? 6) <= level) break;
     endIdx = i;
   }
-  return {
-    startIdx: headingBlockIdx,
-    endIdx,
-    pmFrom: blocks[headingBlockIdx].pmFrom,
-    pmTo: blocks[endIdx].pmTo,
-  };
+  return { startIdx: headingBlockIdx, endIdx, pmFrom: head.pmFrom, pmTo: blocks[endIdx].pmTo };
 }
 
-const ASCII_PUNCT_RE = /^[\\`*_{}[\]()#+\-.!~|<>]$/;
-const ASCII_WORD_RE = /^[A-Za-z0-9]$/;
-const CJK_CHAR_RE = /^[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]$/;
+// ── Markdown-it Token-Driven Raw <-> Plain Projection ──
 
-function findClosingBackticks(str, from, end, runLen) {
-  let j = from;
-  while (j < end) {
-    if (str[j] === '`') {
-      let k = 0;
-      while (j + k < end && str[j + k] === '`') k += 1;
-      if (k === runLen) return j;
-      j += k;
-      continue;
-    }
-    j += 1;
-  }
-  return -1;
-}
-
-function findClosingBracket(str, from, end) {
-  let depth = 0;
-  let j = from;
-  while (j < end) {
-    const ch = str[j];
-    if (ch === '\\' && j + 1 < end) {
-      j += 2;
-      continue;
-    }
-    if (ch === '`') {
+function findExactBacktickRun(str, from, len) {
+  for (let i = from; i < str.length;) {
+    if (str[i] === '`') {
       let run = 0;
-      while (j + run < end && str[j + run] === '`') run += 1;
-      const close = findClosingBackticks(str, j + run, end, run);
-      if (close !== -1) {
-        j = close + run;
-        continue;
-      }
-      j += run;
-      continue;
+      while (i + run < str.length && str[i + run] === '`') run += 1;
+      if (run === len) return i;
+      i += run;
+    } else {
+      i += 1;
     }
-    if (ch === '[') {
-      depth += 1;
-    } else if (ch === ']') {
-      if (depth === 0) return j;
-      depth -= 1;
-    }
-    j += 1;
   }
   return -1;
 }
 
-function findClosingParen(str, from, end) {
+function skipBalanced(str, start, openCh, closeCh) {
+  if (str[start] !== openCh) return start;
   let depth = 0;
   let quote = null;
-  let j = from;
-  while (j < end) {
-    const ch = str[j];
-    if (ch === '\\' && j + 1 < end) {
-      j += 2;
-      continue;
-    }
-    if (quote) {
-      if (ch === quote) quote = null;
-      j += 1;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === '(') {
-      depth += 1;
-    } else if (ch === ')') {
-      if (depth === 0) return j;
-      depth -= 1;
-    }
-    j += 1;
-  }
-  return -1;
-}
-
-function findClosingDelim(str, from, end, delim) {
-  const len = delim.length;
-  const ch = delim[0];
-  let j = from;
-  while (j <= end - len) {
-    const cur = str[j];
-    if (cur === '\\' && j + 1 < end) {
-      j += 2;
-      continue;
-    }
-    if (cur === '`') {
-      let run = 0;
-      while (j + run < end && str[j + run] === '`') run += 1;
-      const close = findClosingBackticks(str, j + run, end, run);
-      if (close !== -1) {
-        j = close + run;
-        continue;
-      }
-      j += run;
-      continue;
-    }
-    if (cur === '[') {
-      const cb = findClosingBracket(str, j + 1, end);
-      if (cb !== -1 && cb + 1 < end && str[cb + 1] === '(') {
-        const cp = findClosingParen(str, cb + 2, end);
-        if (cp !== -1) {
-          j = cp + 1;
-          continue;
-        }
-      }
-    }
-    if (cur === ch) {
-      let run = 0;
-      while (j + run < end && str[j + run] === ch) run += 1;
-      const prevChar = j > from ? str[j - 1] : '';
-      const canClose = j > from && prevChar && !/\s/.test(prevChar);
-      if (len === 1) {
-        if (run === 1 || run === 3) {
-          const closeIdx = j;
-          const afterChar = closeIdx + 1 < end ? str[closeIdx + 1] : '';
-          const intrawordBlocked = ch === '_' && afterChar && ASCII_WORD_RE.test(afterChar);
-          if (canClose && !intrawordBlocked) return closeIdx;
-        }
-      } else if (run >= len) {
-        const closeIdx = j + run - len;
-        const afterChar = closeIdx + len < end ? str[closeIdx + len] : '';
-        const intrawordBlocked = ch === '_' && afterChar && ASCII_WORD_RE.test(afterChar);
-        if (canClose && !intrawordBlocked) return closeIdx;
-      }
-      j += run;
-      continue;
-    }
-    j += 1;
-  }
-  return -1;
-}
-
-function scanInlineMarkdown(str, start, end, baseOffset, state) {
-  let i = start;
-  const emitChar = (ch, rawStart, rawEnd) => {
-    state.flushSep();
-    state.chars.push(ch);
-    state.rawStarts.push(rawStart);
-    state.rawEnds.push(rawEnd);
-    state.isSynthetic.push(false);
-  };
-
-  while (i < end) {
+  for (let i = start; i < str.length; i += 1) {
     const ch = str[i];
+    if (ch === '\\' && i + 1 < str.length) { i += 1; continue; }
+    if (quote) { if (ch === quote) quote = null; continue; }
+    if ((ch === '"' || ch === "'") && openCh === '(') quote = ch;
+    else if (ch === openCh) depth += 1;
+    else if (ch === closeCh && --depth === 0) return i + 1;
+  }
+  return str.length;
+}
 
-    // 1. Backslash escape
-    if (ch === '\\' && i + 1 < end && ASCII_PUNCT_RE.test(str[i + 1])) {
-      emitChar(str[i + 1], baseOffset + i, baseOffset + i + 2);
-      i += 2;
-      continue;
+function skipBlockLinePrefix(text, pos, { isHeading = false, isFirstListLine = false } = {}) {
+  let p = pos;
+  while (p < text.length) {
+    const m = text.slice(p).match(/^[ \t]{0,3}>[ \t]?/);
+    if (!m) break;
+    p += m[0].length;
+  }
+  if (isFirstListLine) p += text.slice(p).match(/^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+/)?.[0].length ?? 0;
+  if (isHeading) p += text.slice(p).match(/^[ \t]{0,3}#{1,6}[ \t]+/)?.[0].length ?? 0;
+  return p;
+}
+
+function matchRawChar(text, cursor, scanEnd, ch) {
+  if (text[cursor] === ch) return [cursor, cursor + 1];
+  if (text[cursor] === '\\' && text[cursor + 1] === ch) return [cursor, cursor + 2];
+  for (let p = cursor; p < scanEnd; p += 1) {
+    if (text[p] === '\\' && p + 1 < scanEnd && text[p + 1] === ch) return [p, p + 2];
+    if (text[p] === '&' && p + 2 < scanEnd) {
+      const semi = text.indexOf(';', p + 1);
+      if (semi !== -1 && semi - p <= 12) return [p, semi + 1];
     }
+    if (text[p] === ch) return [p, p + 1];
+  }
+  return null;
+}
 
-    // 2. Inline code span (`...`)
-    if (ch === '`') {
-      let run = 0;
-      while (i + run < end && str[i + run] === '`') run += 1;
-      const close = findClosingBackticks(str, i + run, end, run);
-      if (close !== -1) {
-        let innerStart = i + run;
-        let innerEnd = close;
-        if (
-          innerEnd - innerStart >= 2
-          && str[innerStart] === ' '
-          && str[innerEnd - 1] === ' '
-          && str.slice(innerStart, innerEnd).trim().length > 0
-        ) {
-          innerStart += 1;
-          innerEnd -= 1;
-        }
-        state.flushSep();
-        const plainStart = state.chars.length;
-        for (let k = innerStart; k < innerEnd; k += 1) {
-          emitChar(str[k], baseOffset + k, baseOffset + k + 1);
-        }
-        const plainEnd = state.chars.length;
-        if (plainEnd > plainStart) {
-          state.inlineSpans.push({
-            plainStart,
-            plainEnd,
-            rawStart: baseOffset + i,
-            rawEnd: baseOffset + close + run,
-            type: 'code',
-          });
-        }
-        i = close + run;
-        continue;
+function buildCalloutBodyWithOffsets(blk, baseOffset) {
+  const relLines = splitLinesWithOffsets(blk.raw);
+  const chars = [];
+  const offsets = [];
+  for (let li = 1; li < relLines.length; li += 1) {
+    const line = relLines[li];
+    const skip = line.text.match(/^[ \t]{0,3}>[ \t]?/)?.[0].length ?? 0;
+    for (let k = skip; k < line.text.length; k += 1) {
+      chars.push(line.text[k]);
+      offsets.push(baseOffset + blk.from + line.from + k);
+    }
+    if (li + 1 < relLines.length) {
+      chars.push('\n');
+      offsets.push(baseOffset + blk.from + line.to);
+    }
+  }
+  return {
+    parseText: chars.join(''),
+    rawOffsetAt: (idx) => (idx < offsets.length ? offsets[idx] : baseOffset + blk.to),
+  };
+}
+
+function alignTokensToRaw(parseText, rawOffsetAt, state) {
+  const tokens = parseMarkdownTokens(parseText, {});
+  const lineEntries = splitLinesWithOffsets(parseText);
+  const lineStartOf = (ln) => lineEntries[ln]?.from ?? parseText.length;
+  const lineEndOf = (ln) => lineEntries[Math.min(ln, lineEntries.length - 1)]?.to ?? parseText.length;
+
+  let cursor = 0;
+  let inHeading = false;
+  let inCell = false;
+  const listStack = [];
+
+  for (const tok of tokens) {
+    if (tok.type === 'heading_open' || tok.type === 'heading_close') inHeading = tok.type === 'heading_open';
+    else if (tok.type === 'bullet_list_open' || tok.type === 'ordered_list_open') listStack.push({ type: tok.type[0], itemFirstPara: false });
+    else if (tok.type === 'bullet_list_close' || tok.type === 'ordered_list_close') listStack.pop();
+    else if (tok.type === 'list_item_open' && listStack.length > 0) listStack[listStack.length - 1].itemFirstPara = true;
+    else if (tok.type === 'tr_open' && tok.map) cursor = Math.max(cursor, lineStartOf(tok.map[0]));
+    else if (tok.type === 'th_open' || tok.type === 'td_open') {
+      inCell = true;
+      while (cursor < parseText.length && (parseText[cursor] === ' ' || parseText[cursor] === '\t')) cursor += 1;
+      if (parseText[cursor] === '|') cursor += 1;
+      while (cursor < parseText.length && (parseText[cursor] === ' ' || parseText[cursor] === '\t')) cursor += 1;
+    } else if (tok.type === 'th_close' || tok.type === 'td_close') {
+      inCell = false;
+      while (cursor < parseText.length && parseText[cursor] !== '|' && parseText[cursor] !== '\n') cursor += 1;
+    } else if (tok.type === 'inline') {
+      const children = tok.children ?? [];
+      const topList = listStack[listStack.length - 1];
+      const isFirstListPara = Boolean(topList?.itemFirstPara);
+      if (topList) topList.itemFirstPara = false;
+
+      if (tok.map) {
+        cursor = skipBlockLinePrefix(parseText, Math.max(cursor, lineStartOf(tok.map[0])), {
+          isHeading: inHeading,
+          isFirstListLine: isFirstListPara,
+        });
       }
-      for (let k = 0; k < run; k += 1) emitChar('`', baseOffset + i + k, baseOffset + i + k + 1);
-      i += run;
-      continue;
-    }
+      const inlineLimit = tok.map ? lineEndOf(Math.max(tok.map[0], tok.map[1] - 1)) : parseText.length;
 
-    // 3. Inline image `![alt](src)` -> dirty-markdown emits literal `![alt](src)`
-    if (ch === '!' && i + 1 < end && str[i + 1] === '[') {
-      const cb = findClosingBracket(str, i + 2, end);
-      if (cb !== -1 && cb + 1 < end && str[cb + 1] === '(') {
-        const cp = findClosingParen(str, cb + 2, end);
-        if (cp !== -1) {
-          for (let k = i; k <= cp; k += 1) emitChar(str[k], baseOffset + k, baseOffset + k + 1);
-          i = cp + 1;
-          continue;
+      let stripTaskChars = 0;
+      if (isFirstListPara && topList?.type === 'b') {
+        const tm = (tok.content ?? '').match(TASK_MARKER_RE);
+        if (tm) {
+          stripTaskChars = tm[0].length - (tm[2]?.length ?? 0);
+          const lb = parseText.indexOf('[', cursor);
+          if (lb !== -1 && lb < inlineLimit) cursor = Math.min(inlineLimit, lb + stripTaskChars);
         }
       }
-    }
+      if (children.length === 0) continue;
+      state.markPendingSep();
 
-    // 4. Inline link `[label](url)`
-    if (ch === '[') {
-      const cb = findClosingBracket(str, i + 1, end);
-      if (cb !== -1 && cb + 1 < end && str[cb + 1] === '(') {
-        const cp = findClosingParen(str, cb + 2, end);
-        if (cp !== -1) {
-          state.flushSep();
-          const plainStart = state.chars.length;
-          scanInlineMarkdown(str, i + 1, cb, baseOffset, state);
-          const plainEnd = state.chars.length;
-          if (plainEnd > plainStart) {
-            state.inlineSpans.push({
-              plainStart,
-              plainEnd,
-              rawStart: baseOffset + i,
-              rawEnd: baseOffset + cp + 1,
-              type: 'link',
-            });
+      const openSpans = [];
+      for (let ci = 0; ci < children.length; ci += 1) {
+        const child = children[ci];
+        const t = child.type;
+
+        if (t.endsWith('_open')) {
+          const mk = t === 'link_open' ? (child.markup === 'autolink' ? '<' : '[') : child.markup;
+          const pos = mk ? parseText.indexOf(mk, cursor) : -1;
+          if (pos !== -1 && pos < inlineLimit) {
+            state.flushSep();
+            openSpans.push({ plainStart: state.chars.length, rawStart: rawOffsetAt(pos), type: t.slice(0, -5) });
+            cursor = pos + mk.length;
           }
-          i = cp + 1;
-          continue;
+        } else if (t.endsWith('_close')) {
+          const base = t.slice(0, -6);
+          if (base === 'link') {
+            if (child.markup === 'autolink') {
+              const gt = parseText.indexOf('>', cursor);
+              if (gt !== -1 && gt < inlineLimit) cursor = gt + 1;
+            } else {
+              const rb = parseText.indexOf(']', cursor);
+              if (rb !== -1 && rb < inlineLimit) {
+                cursor = rb + 1;
+                if (parseText[cursor] === '(') cursor = skipBalanced(parseText, cursor, '(', ')');
+                else if (parseText[cursor] === '[') cursor = skipBalanced(parseText, cursor, '[', ']');
+              }
+            }
+          } else if (child.markup) {
+            const pos = parseText.indexOf(child.markup, cursor);
+            if (pos !== -1 && pos < inlineLimit) cursor = pos + child.markup.length;
+          }
+          const idx = openSpans.findLastIndex((sp) => sp.type === base);
+          const opened = idx !== -1 ? openSpans.splice(idx, 1)[0] : null;
+          if (opened && state.chars.length > opened.plainStart) {
+            state.inlineSpans.push({ plainStart: opened.plainStart, plainEnd: state.chars.length, rawStart: opened.rawStart, rawEnd: rawOffsetAt(cursor), type: base });
+          }
+        } else if (t === 'code_inline') {
+          const mk = child.markup || '`';
+          const openPos = findExactBacktickRun(parseText, cursor, mk.length);
+          const closePos = openPos !== -1 ? findExactBacktickRun(parseText, openPos + mk.length, mk.length) : -1;
+          const content = child.content ?? '';
+          if (openPos !== -1 && closePos !== -1) {
+            let s = openPos + mk.length;
+            let e = closePos;
+            if (e - s >= 2 && parseText[s] === ' ' && parseText[e - 1] === ' ' && parseText.slice(s, e).trim()) { s += 1; e -= 1; }
+            state.flushSep();
+            const plainStart = state.chars.length;
+            for (let k = 0; k < content.length; k += 1) {
+              const p = Math.min(e - 1, s + k);
+              state.emit(content[k], rawOffsetAt(p), rawOffsetAt(Math.min(e, p + 1)));
+            }
+            if (state.chars.length > plainStart) {
+              state.inlineSpans.push({ plainStart, plainEnd: state.chars.length, rawStart: rawOffsetAt(openPos), rawEnd: rawOffsetAt(closePos + mk.length), type: 'code' });
+            }
+            cursor = closePos + mk.length;
+          } else {
+            for (const ch of content) state.emit(ch, rawOffsetAt(cursor), rawOffsetAt(Math.min(parseText.length, cursor + 1)));
+          }
+        } else if (t === 'image') {
+          const alt = child.content || child.children?.map((c) => c.content).join('') || '';
+          const literal = `![${alt}](${child.attrGet?.('src') ?? ''})`;
+          const imgStart = parseText.indexOf('![', cursor);
+          let imgEnd = imgStart !== -1 ? Math.min(parseText.length, imgStart + literal.length) : cursor;
+          if (imgStart !== -1 && imgStart < inlineLimit) {
+            const rb = skipBalanced(parseText, imgStart + 1, '[', ']');
+            imgEnd = parseText[rb] === '(' ? skipBalanced(parseText, rb, '(', ')') : (parseText[rb] === '[' ? skipBalanced(parseText, rb, '[', ']') : rb);
+            cursor = imgEnd;
+          }
+          for (let k = 0; k < literal.length; k += 1) {
+            const p = imgStart !== -1 ? Math.min(imgEnd - 1, imgStart + k) : cursor;
+            state.emit(literal[k], rawOffsetAt(p), rawOffsetAt(Math.min(imgEnd, p + 1)));
+          }
+        } else if (t === 'softbreak' || t === 'hardbreak') {
+          const nlPos = parseText.indexOf('\n', cursor);
+          let bStart = nlPos !== -1 ? nlPos : cursor;
+          if (nlPos !== -1) {
+            if (t === 'hardbreak') {
+              if (bStart > cursor && parseText[bStart - 1] === '\\') bStart -= 1;
+              else while (bStart > cursor && parseText[bStart - 1] === ' ') bStart -= 1;
+            }
+            cursor = skipBlockLinePrefix(parseText, nlPos + 1);
+          }
+          if (t === 'hardbreak') {
+            state.emit('\n', rawOffsetAt(bStart), rawOffsetAt(cursor));
+          } else {
+            const prevCh = state.chars[state.chars.length - 1] ?? '';
+            const nextCh = children[ci + 1]?.type === 'text' ? (children[ci + 1].content?.[0] ?? '') : '';
+            if (!CJK_CHAR_RE.test(prevCh) && !CJK_CHAR_RE.test(nextCh)) state.emit(' ', rawOffsetAt(bStart), rawOffsetAt(cursor));
+          }
+        } else if (t === 'text') {
+          let txt = child.content ?? '';
+          if (stripTaskChars > 0) {
+            const cut = Math.min(stripTaskChars, txt.length);
+            txt = txt.slice(cut);
+            stripTaskChars -= cut;
+          }
+          const cellStop = inCell ? parseText.indexOf('\n', cursor) : -1;
+          const scanEnd = cellStop !== -1 ? Math.min(inlineLimit, cellStop) : inlineLimit;
+          for (const ch of txt) {
+            const m = matchRawChar(parseText, cursor, scanEnd, ch);
+            if (m) {
+              state.emit(ch, rawOffsetAt(m[0]), rawOffsetAt(m[1]));
+              cursor = m[1];
+            } else {
+              state.emit(ch, rawOffsetAt(cursor), rawOffsetAt(Math.min(parseText.length, cursor + 1)));
+            }
+          }
         }
       }
     }
-
-    // 5. Delimited inline marks (`***`, `___`, `**`, `__`, `~~`, `*`, `_`)
-    if (ch === '*' || ch === '_' || ch === '~') {
-      let run = 0;
-      while (i + run < end && str[i + run] === ch) run += 1;
-      const prevChar = i > start ? str[i - 1] : '';
-      const nextAfter = (len) => (i + len < end ? str[i + len] : '');
-      const tryDelim = (len, type) => {
-        if (run < len) return false;
-        const after = nextAfter(len);
-        if (!after || /\s/.test(after)) return false;
-        if (ch === '_' && prevChar && ASCII_WORD_RE.test(prevChar)) return false;
-        if (len === 1 && run > 1) return false;
-        const delim = ch.repeat(len);
-        const close = findClosingDelim(str, i + len, end, delim);
-        if (close === -1) return false;
-        state.flushSep();
-        const plainStart = state.chars.length;
-        scanInlineMarkdown(str, i + len, close, baseOffset, state);
-        const plainEnd = state.chars.length;
-        if (plainEnd > plainStart) {
-          state.inlineSpans.push({
-            plainStart,
-            plainEnd,
-            rawStart: baseOffset + i,
-            rawEnd: baseOffset + close + len,
-            type,
-          });
-        }
-        i = close + len;
-        return true;
-      };
-
-      if (ch === '~') {
-        if (tryDelim(2, 'strike')) continue;
-      } else {
-        if (tryDelim(3, 'boldItalic')) continue;
-        if (tryDelim(2, 'bold')) continue;
-        if (tryDelim(1, 'italic')) continue;
-      }
-      for (let k = 0; k < run; k += 1) emitChar(ch, baseOffset + i + k, baseOffset + i + k + 1);
-      i += run;
-      continue;
-    }
-
-    emitChar(ch, baseOffset + i, baseOffset + i + 1);
-    i += 1;
-  }
-}
-
-function splitTableRowWithOffsets(rawMd, lineFrom, lineTo) {
-  let s = lineFrom;
-  let e = lineTo;
-  while (s < e && (rawMd[s] === ' ' || rawMd[s] === '\t')) s += 1;
-  while (e > s && (rawMd[e - 1] === ' ' || rawMd[e - 1] === '\t')) e -= 1;
-  if (s < e && rawMd[s] === '|') s += 1;
-  if (e > s && rawMd[e - 1] === '|') e -= 1;
-
-  const cells = [];
-  let cellStart = s;
-  for (let i = s; i < e; i += 1) {
-    if (rawMd[i] === '\\' && i + 1 < e) {
-      i += 1;
-      continue;
-    }
-    if (rawMd[i] === '|') {
-      cells.push({ from: cellStart, to: i });
-      cellStart = i + 1;
-    }
-  }
-  cells.push({ from: cellStart, to: e });
-
-  return cells.map((c) => {
-    let cs = c.from;
-    let ce = c.to;
-    while (cs < ce && (rawMd[cs] === ' ' || rawMd[cs] === '\t')) cs += 1;
-    while (ce > cs && (rawMd[ce - 1] === ' ' || rawMd[ce - 1] === '\t')) ce -= 1;
-    return { from: cs, to: ce };
-  });
-}
-
-function scanParagraphLines(rawMd, lineEntries, baseOffset, state) {
-  for (let idx = 0; idx < lineEntries.length; idx += 1) {
-    const entry = lineEntries[idx];
-    let s = entry.from;
-    let e = entry.to;
-    if (idx > 0) {
-      while (s < e && (rawMd[s] === ' ' || rawMd[s] === '\t')) s += 1;
-    }
-    const hasNext = idx + 1 < lineEntries.length;
-    let isHardBreak = false;
-    let hbStart = e;
-    if (hasNext) {
-      if (e - s >= 2 && rawMd[e - 1] === ' ' && rawMd[e - 2] === ' ') {
-        isHardBreak = true;
-        while (e > s && rawMd[e - 1] === ' ') e -= 1;
-        hbStart = e;
-      } else if (e > s && rawMd[e - 1] === '\\') {
-        isHardBreak = true;
-        e -= 1;
-        hbStart = e;
-      }
-    }
-    scanInlineMarkdown(rawMd, s, e, baseOffset, state);
-    if (hasNext) {
-      const nextEntry = lineEntries[idx + 1];
-      if (isHardBreak) {
-        state.flushSep();
-        state.chars.push('\n');
-        state.rawStarts.push(baseOffset + hbStart);
-        state.rawEnds.push(baseOffset + nextEntry.from);
-        state.isSynthetic.push(false);
-      } else {
-        const prevChar = state.chars.length > 0 ? state.chars[state.chars.length - 1] : '';
-        let ns = nextEntry.from;
-        while (ns < nextEntry.to && (rawMd[ns] === ' ' || rawMd[ns] === '\t')) ns += 1;
-        const nextChar = ns < nextEntry.to ? rawMd[ns] : '';
-        if (!CJK_CHAR_RE.test(prevChar) && !CJK_CHAR_RE.test(nextChar)) {
-          state.flushSep();
-          state.chars.push(' ');
-          state.rawStarts.push(baseOffset + entry.to);
-          state.rawEnds.push(baseOffset + nextEntry.from);
-          state.isSynthetic.push(false);
-        }
-      }
-    }
-  }
-}
-
-function scanRawLinesAsBlocks(rawMd, lineEntries, baseOffset, state) {
-  let idx = 0;
-  while (idx < lineEntries.length) {
-    const cur = lineEntries[idx];
-    const txt = rawMd.slice(cur.from, cur.to);
-    if (txt.trim() === '') {
-      idx += 1;
-      continue;
-    }
-
-    // Nested blockquote
-    if (/^\s{0,3}>/.test(txt)) {
-      const qLines = [];
-      while (idx < lineEntries.length) {
-        const t = rawMd.slice(lineEntries[idx].from, lineEntries[idx].to);
-        if (t.trim() === '') break;
-        const m = t.match(/^[ \t]{0,3}>[ \t]?/);
-        const skip = m ? m[0].length : 0;
-        qLines.push({ from: lineEntries[idx].from + skip, to: lineEntries[idx].to });
-        idx += 1;
-      }
-      state.markPendingSep();
-      scanRawLinesAsBlocks(rawMd, qLines, baseOffset, state);
-      continue;
-    }
-
-    // List item line
-    const listMatch = txt.match(LIST_LINE_PREFIX_RE);
-    if (listMatch) {
-      state.markPendingSep();
-      const itemLines = [{ from: cur.from + listMatch[0].length, to: cur.to }];
-      idx += 1;
-      while (idx < lineEntries.length) {
-        const nt = rawMd.slice(lineEntries[idx].from, lineEntries[idx].to);
-        if (nt.trim() === '' || LIST_LINE_PREFIX_RE.test(nt) || /^\s{0,3}>/.test(nt) || ATX_HEADING_RE.test(nt) || isFenceOpen(nt)) {
-          break;
-        }
-        itemLines.push(lineEntries[idx]);
-        idx += 1;
-      }
-      scanParagraphLines(rawMd, itemLines, baseOffset, state);
-      continue;
-    }
-
-    // Heading
-    const hMatch = txt.match(ATX_HEADING_RE);
-    if (hMatch) {
-      state.markPendingSep();
-      const prefixLen = txt.indexOf(hMatch[1]) + hMatch[1].length;
-      let hs = cur.from + prefixLen;
-      while (hs < cur.to && (rawMd[hs] === ' ' || rawMd[hs] === '\t')) hs += 1;
-      const trimmedEnd = rawMd.slice(hs, cur.to).replace(/[ \t]+#+[ \t]*$/, '').replace(/[ \t]+$/, '');
-      scanInlineMarkdown(rawMd, hs, hs + trimmedEnd.length, baseOffset, state);
-      idx += 1;
-      continue;
-    }
-
-    // Plain paragraph run
-    state.markPendingSep();
-    const pLines = [cur];
-    idx += 1;
-    while (idx < lineEntries.length) {
-      const nt = rawMd.slice(lineEntries[idx].from, lineEntries[idx].to);
-      if (nt.trim() === '' || LIST_LINE_PREFIX_RE.test(nt) || /^\s{0,3}>/.test(nt) || ATX_HEADING_RE.test(nt) || isFenceOpen(nt)) {
-        break;
-      }
-      pLines.push(lineEntries[idx]);
-      idx += 1;
-    }
-    scanParagraphLines(rawMd, pLines, baseOffset, state);
   }
 }
 
@@ -977,292 +667,143 @@ export function buildMarkdownRawToPlainMap(rawMd, baseOffset = 0) {
     isSynthetic: [],
     inlineSpans: [],
     pendingSep: false,
-    markPendingSep() {
-      if (this.chars.length > 0) this.pendingSep = true;
-    },
+    markPendingSep() { if (this.chars.length > 0) this.pendingSep = true; },
     flushSep() {
-      if (this.pendingSep) {
-        if (this.chars.length > 0 && this.chars[this.chars.length - 1] !== '\n') {
-          const prevEnd = this.rawEnds[this.rawEnds.length - 1] ?? baseOffset;
-          this.chars.push('\n');
-          this.rawStarts.push(prevEnd);
-          this.rawEnds.push(prevEnd);
-          this.isSynthetic.push(true);
-        }
-        this.pendingSep = false;
+      if (!this.pendingSep) return;
+      if (this.chars.length > 0 && this.chars[this.chars.length - 1] !== '\n') {
+        const prevEnd = this.rawEnds[this.rawEnds.length - 1] ?? baseOffset;
+        this.chars.push('\n');
+        this.rawStarts.push(prevEnd);
+        this.rawEnds.push(prevEnd);
+        this.isSynthetic.push(true);
       }
+      this.pendingSep = false;
+    },
+    emit(ch, rStart, rEnd) {
+      this.flushSep();
+      this.chars.push(ch);
+      this.rawStarts.push(rStart);
+      this.rawEnds.push(rEnd);
+      this.isSynthetic.push(false);
     },
   };
 
-  const blocks = scanMarkdownBlocks(src, {
-    allowFrontmatter: true,
-    detectCallout: true,
-    includeHeadingText: false,
-    includeParsedTable: false,
-  });
-
-  for (const blk of blocks) {
-    if (blk.type === 'rule' || blk.type === 'image') continue;
-
+  for (const blk of scanMarkdownBlocks(src, { allowFrontmatter: true })) {
+    if (blk.type === 'hr' || blk.isImage || blk.type === 'image' || blk.type === 'link_ref_def') continue;
     if (blk.type === 'frontmatter') {
       state.markPendingSep();
-      for (let i = blk.from; i < blk.to; i += 1) {
-        state.flushSep();
-        state.chars.push(src[i]);
-        state.rawStarts.push(baseOffset + i);
-        state.rawEnds.push(baseOffset + i + 1);
-        state.isSynthetic.push(false);
-      }
-      continue;
-    }
-
-    const relLines = splitLinesWithOffsets(blk.raw).map((l) => ({
-      from: blk.from + l.from,
-      to: blk.from + l.to,
-      text: l.text,
-    }));
-
-    if (blk.type === 'code') {
+      for (let i = blk.from; i < blk.to; i += 1) state.emit(src[i], baseOffset + i, baseOffset + i + 1);
+    } else if (blk.type === 'code') {
       state.markPendingSep();
+      const relLines = splitLinesWithOffsets(blk.raw).map((l) => ({ from: blk.from + l.from, to: blk.from + l.to, text: l.text }));
       const open = isFenceOpen(relLines[0]?.text ?? '');
       const hasClose = open && relLines.length > 1 && isFenceClose(relLines[relLines.length - 1].text, open.char, open.len);
       const inner = open ? relLines.slice(1, hasClose ? relLines.length - 1 : relLines.length) : relLines;
-      for (let li = 0; li < inner.length; li += 1) {
-        const line = inner[li];
-        for (let i = line.from; i < line.to; i += 1) {
-          state.flushSep();
-          state.chars.push(src[i]);
-          state.rawStarts.push(baseOffset + i);
-          state.rawEnds.push(baseOffset + i + 1);
-          state.isSynthetic.push(false);
-        }
-        if (li + 1 < inner.length) {
-          state.flushSep();
-          state.chars.push('\n');
-          state.rawStarts.push(baseOffset + line.to);
-          state.rawEnds.push(baseOffset + inner[li + 1].from);
-          state.isSynthetic.push(false);
-        }
-      }
-      continue;
-    }
-
-    if (blk.type === 'heading') {
-      state.markPendingSep();
-      const line = relLines[0];
-      if (line) {
-        const hMatch = line.text.match(ATX_HEADING_RE);
-        if (hMatch) {
-          const hashEnd = line.text.indexOf(hMatch[1]) + hMatch[1].length;
-          let hs = line.from + hashEnd;
-          while (hs < line.to && (src[hs] === ' ' || src[hs] === '\t')) hs += 1;
-          const cleanStr = src.slice(hs, line.to).replace(/[ \t]+#+[ \t]*$/, '').replace(/[ \t]+$/, '');
-          scanInlineMarkdown(src, hs, hs + cleanStr.length, baseOffset, state);
-        }
-      }
-      continue;
-    }
-
-    if (blk.type === 'table') {
-      for (const line of relLines) {
-        if (line.text.trim() === '' || TABLE_SEP_RE.test(line.text)) continue;
-        const cells = splitTableRowWithOffsets(src, line.from, line.to);
-        for (const cell of cells) {
-          if (cell.to <= cell.from) continue;
-          state.markPendingSep();
-          scanInlineMarkdown(src, cell.from, cell.to, baseOffset, state);
-        }
-      }
-      continue;
-    }
-
-    if (blk.type === 'callout') {
-      const bodyLines = relLines.slice(1).map((l) => {
-        const m = l.text.match(/^[ \t]{0,3}>[ \t]?/);
-        const skip = m ? m[0].length : 0;
-        return { from: l.from + skip, to: l.to };
+      inner.forEach((line, li) => {
+        for (let i = line.from; i < line.to; i += 1) state.emit(src[i], baseOffset + i, baseOffset + i + 1);
+        if (li + 1 < inner.length) state.emit('\n', baseOffset + line.to, baseOffset + inner[li + 1].from);
       });
-      scanRawLinesAsBlocks(src, bodyLines, baseOffset, state);
-      continue;
+    } else if (blk.type === 'blockquote' && blk.isCallout) {
+      const { parseText, rawOffsetAt } = buildCalloutBodyWithOffsets(blk, baseOffset);
+      alignTokensToRaw(parseText, rawOffsetAt, state);
+    } else {
+      alignTokensToRaw(blk.raw, (idx) => baseOffset + blk.from + idx, state);
     }
-
-    if (blk.type === 'quote') {
-      const bodyLines = relLines.map((l) => {
-        const m = l.text.match(/^[ \t]{0,3}>[ \t]?/);
-        const skip = m ? m[0].length : 0;
-        return { from: l.from + skip, to: l.to };
-      });
-      scanRawLinesAsBlocks(src, bodyLines, baseOffset, state);
-      continue;
-    }
-
-    if (blk.type === 'list') {
-      scanRawLinesAsBlocks(src, relLines.map((l) => ({ from: l.from, to: l.to })), baseOffset, state);
-      continue;
-    }
-
-    // Paragraph
-    state.markPendingSep();
-    scanParagraphLines(src, relLines.map((l) => ({ from: l.from, to: l.to })), baseOffset, state);
   }
 
-  return {
-    text: state.chars.join(''),
-    chars: state.chars,
-    rawStarts: state.rawStarts,
-    rawEnds: state.rawEnds,
-    isSynthetic: state.isSynthetic,
-    inlineSpans: state.inlineSpans,
-  };
+  return { text: state.chars.join(''), chars: state.chars, rawStarts: state.rawStarts, rawEnds: state.rawEnds, isSynthetic: state.isSynthetic, inlineSpans: state.inlineSpans };
+}
+
+// ── Reverse Projection & Anchor Capture ──
+
+function commonSuffixScore(a, b) {
+  const max = Math.min(a.length, b.length);
+  let k = 0;
+  while (k < max && a[a.length - 1 - k] === b[b.length - 1 - k]) k += 1;
+  return k;
+}
+
+function commonPrefixScore(a, b) {
+  const max = Math.min(a.length, b.length);
+  let k = 0;
+  while (k < max && a[k] === b[k]) k += 1;
+  return k;
 }
 
 function projectPlainRangeToRaw(rawMap, pStart, pEnd) {
-  const maxIdx = rawMap.chars.length;
-  const cf = Math.max(0, Math.min(maxIdx, pStart));
-  const ct = Math.max(cf, Math.min(maxIdx, pEnd));
+  const cf = Math.max(0, Math.min(rawMap.chars.length, pStart));
+  const ct = Math.max(cf, Math.min(rawMap.chars.length, pEnd));
   if (ct <= cf) return null;
-
   let firstIdx = cf;
   while (firstIdx < ct && rawMap.isSynthetic[firstIdx]) firstIdx += 1;
   let lastIdx = ct - 1;
   while (lastIdx > firstIdx && rawMap.isSynthetic[lastIdx]) lastIdx -= 1;
-  if (firstIdx >= ct || rawMap.isSynthetic[firstIdx] || rawMap.isSynthetic[lastIdx]) {
-    return null;
-  }
+  if (firstIdx >= ct || rawMap.isSynthetic[firstIdx] || rawMap.isSynthetic[lastIdx]) return null;
 
   let rawFrom = rawMap.rawStarts[firstIdx];
   let rawTo = rawMap.rawEnds[lastIdx];
-
   for (const sp of rawMap.inlineSpans) {
     if (sp.plainStart >= firstIdx && sp.plainEnd <= lastIdx + 1) {
       if (sp.rawStart < rawFrom) rawFrom = sp.rawStart;
       if (sp.rawEnd > rawTo) rawTo = sp.rawEnd;
     }
   }
-
   return { rawFrom, rawTo };
 }
 
 function alignPlainSliceInRawMap(rawMap, pmMapText, selFrom, selTo, fallbackPlain) {
-  if (rawMap.text === pmMapText) {
-    return projectPlainRangeToRaw(rawMap, selFrom, selTo);
-  }
+  if (rawMap.text === pmMapText) return projectPlainRangeToRaw(rawMap, selFrom, selTo);
   const needle = pmMapText.slice(selFrom, selTo) || fallbackPlain;
   if (!needle) return null;
 
   const beforeCtx = pmMapText.slice(Math.max(0, selFrom - 32), selFrom);
   const afterCtx = pmMapText.slice(selTo, selTo + 32);
-
   let best = null;
-  let searchFrom = 0;
-  while (searchFrom <= rawMap.text.length - needle.length) {
+  for (let searchFrom = 0; searchFrom <= rawMap.text.length - needle.length;) {
     const hit = rawMap.text.indexOf(needle, searchFrom);
     if (hit === -1) break;
     searchFrom = hit + 1;
-
-    const rBefore = rawMap.text.slice(Math.max(0, hit - 32), hit);
-    const rAfter = rawMap.text.slice(hit + needle.length, hit + needle.length + 32);
-    const ctxScore = commonSuffixScore(rBefore, beforeCtx) + commonPrefixScore(rAfter, afterCtx);
+    const ctxScore = commonSuffixScore(rawMap.text.slice(Math.max(0, hit - 32), hit), beforeCtx)
+      + commonPrefixScore(rawMap.text.slice(hit + needle.length, hit + needle.length + 32), afterCtx);
     const dist = Math.abs(hit - selFrom);
-    if (!best || ctxScore > best.ctxScore || (ctxScore === best.ctxScore && dist < best.dist)) {
-      best = { hit, ctxScore, dist };
-    }
+    if (!best || ctxScore > best.ctxScore || (ctxScore === best.ctxScore && dist < best.dist)) best = { hit, ctxScore, dist };
   }
-  if (!best) return null;
-  return projectPlainRangeToRaw(rawMap, best.hit, best.hit + needle.length);
-}
-
-function buildTopBlockSlicePosMap(pmDoc, startBlockIdx, endBlockIdx) {
-  if (startBlockIdx === endBlockIdx) {
-    let offset = 0;
-    for (let i = 0; i < startBlockIdx; i += 1) offset += pmDoc.child(i).nodeSize;
-    return buildBlockPosMap(pmDoc.child(startBlockIdx), offset);
-  }
-  const chars = [];
-  const pmStarts = [];
-  const pmEnds = [];
-  const isSynthetic = [];
-  let offset = 0;
-  for (let i = 0; i < pmDoc.childCount; i += 1) {
-    const node = pmDoc.child(i);
-    if (i >= startBlockIdx && i <= endBlockIdx) {
-      const m = buildBlockPosMap(node, offset);
-      if (m.text.length > 0 && chars.length > 0 && chars[chars.length - 1] !== '\n') {
-        const prevEndPos = pmEnds[pmEnds.length - 1] ?? offset;
-        const nextStartPos = m.pmPositions[0] ?? (offset + 1);
-        chars.push('\n');
-        pmStarts.push(prevEndPos);
-        pmEnds.push(nextStartPos);
-        isSynthetic.push(true);
-      }
-      for (let k = 0; k < m.text.length; k += 1) {
-        chars.push(m.text[k]);
-        pmStarts.push(m.pmPositions[k]);
-        pmEnds.push(m.pmEnds[k]);
-        isSynthetic.push(m.isSynthetic[k]);
-      }
-    }
-    offset += node.nodeSize;
-  }
-  const helpers = buildPosMapHelpers(chars, pmStarts, pmEnds, isSynthetic, 1);
-  return {
-    text: chars.join(''),
-    pmPositions: pmStarts,
-    pmEnds,
-    isSynthetic,
-    ...helpers,
-  };
+  return best ? projectPlainRangeToRaw(rawMap, best.hit, best.hit + needle.length) : null;
 }
 
 function fallbackInnermostTextblockMarkdown(doc, start, end, exactPlain) {
   if (typeof doc.resolve !== 'function') return exactPlain;
   const $from = doc.resolve(start);
   const $to = doc.resolve(end);
-  if ($from.sameParent($to) && $from.parent.isTextblock) {
-    const tbMd = serializeNodeToMarkdown($from.parent.toJSON());
-    if (tbMd) {
-      const tbPos = $from.before($from.depth);
-      const tbMap = buildBlockPosMap($from.parent, tbPos);
-      const { charFrom, charTo } = tbMap.pmRangeToCharRange(start, end);
-      const tbRawMap = buildMarkdownRawToPlainMap(tbMd, 0);
-      const proj = alignPlainSliceInRawMap(tbRawMap, tbMap.text, charFrom, charTo, exactPlain);
-      if (proj) return tbMd.slice(proj.rawFrom, proj.rawTo);
-      if (charFrom === 0 && charTo === tbMap.text.length) return tbMd;
-    }
-  }
-  return exactPlain;
+  if (!$from.sameParent($to) || !$from.parent.isTextblock) return exactPlain;
+  const tbMd = serializeNodeToMarkdown($from.parent.toJSON());
+  if (!tbMd) return exactPlain;
+  const tbMap = buildBlockPosMap($from.parent, $from.before($from.depth));
+  const { charFrom, charTo } = tbMap.pmRangeToCharRange(start, end);
+  const proj = alignPlainSliceInRawMap(buildMarkdownRawToPlainMap(tbMd, 0), tbMap.text, charFrom, charTo, exactPlain);
+  if (proj) return tbMd.slice(proj.rawFrom, proj.rawTo);
+  return charFrom === 0 && charTo === tbMap.text.length ? tbMd : exactPlain;
 }
 
-const LEAF_ITEM_TYPES = new Set(['listItem', 'taskItem', 'tableCell', 'tableHeader']);
-
 /**
- * Determine the minimal ProseMirror range for creating a note (`⌘K`):
- * - If selection is non-empty, return `{ from, to }` verbatim.
- * - If selection is empty, return the innermost textblock (`paragraph`, `heading`, `codeBlock`, etc.)
- *   containing the cursor — NEVER swallowing an enclosing `bulletList`, `orderedList`, `taskList`, or `table`.
+ * Determine minimal ProseMirror range for creating a note (`⌘K`):
+ * non-empty selection verbatim; empty cursor -> innermost textblock (NEVER parent list/table, P06).
  */
 export function resolveMinimalNoteRange(pmState) {
   const { from, to, empty, $from } = pmState.selection;
   if (!empty) return { from, to };
-  if ($from.depth >= 1 && $from.parent.isTextblock) {
-    return { from: $from.start($from.depth), to: $from.end($from.depth) };
-  }
+  if ($from.depth >= 1 && $from.parent.isTextblock) return { from: $from.start($from.depth), to: $from.end($from.depth) };
   for (let d = $from.depth; d >= 1; d -= 1) {
-    const node = $from.node(d);
-    if (node.isTextblock || LEAF_ITEM_TYPES.has(node.type.name)) {
+    if ($from.node(d).isTextblock || LEAF_ITEM_TYPES.has($from.node(d).type.name)) {
       return { from: $from.start(d), to: $from.end(d) };
     }
   }
-  if ($from.depth >= 1) {
-    return { from: $from.start($from.depth), to: $from.end($from.depth) };
-  }
-  return { from, to };
+  return $from.depth >= 1 ? { from: $from.start($from.depth), to: $from.end($from.depth) } : { from, to };
 }
 
 /**
- * Capture a sidecar-compatible anchor `{ headingPath, exact, prefix, suffix, from, to, pmFrom, pmTo }`
- * from a ProseMirror selection, projecting formatted selections back to exact minimal raw Markdown
- * substrings without ever swallowing an enclosing list or table.
+ * Capture sidecar-compatible anchor `{ headingPath, exact, prefix, suffix, from, to, pmFrom, pmTo }`
+ * projecting formatted selections back to minimal raw Markdown substrings.
  */
 export function capturePmAnchor(pmState, pmFrom, pmTo, fullMarkdown = null) {
   const doc = pmState.doc;
@@ -1279,32 +820,24 @@ export function capturePmAnchor(pmState, pmFrom, pmTo, fullMarkdown = null) {
 
   if (typeof fullMarkdown === 'string' && fullMarkdown.length > 0) {
     let projected = null;
-
     if (end > start) {
       const $from = doc.resolve(start);
       const $endInner = doc.resolve(Math.max(start, end - 1));
       const startBlockIdx = $from.depth > 0 ? $from.index(0) : 0;
       const endBlockIdx = Math.max(startBlockIdx, $endInner.depth > 0 ? $endInner.index(0) : startBlockIdx);
-
       const { blocks: rawBlocks } = splitRawBlocks(fullMarkdown);
 
-      // Fast path: 1:1 top-level block alignment between PM doc and serialized Markdown
       if (rawBlocks.length === doc.childCount && endBlockIdx < rawBlocks.length) {
         const rawStart = rawBlocks[startBlockIdx].from;
         const rawEnd = rawBlocks[endBlockIdx].to;
-        const rawSlice = fullMarkdown.slice(rawStart, rawEnd);
-        const pmSliceMap = buildTopBlockSlicePosMap(doc, startBlockIdx, endBlockIdx);
+        const pmSliceMap = buildDocPosMap(doc, { startBlockIdx, endBlockIdx });
         const { charFrom, charTo } = pmSliceMap.pmRangeToCharRange(start, end);
-        const rawMap = buildMarkdownRawToPlainMap(rawSlice, rawStart);
-        projected = alignPlainSliceInRawMap(rawMap, pmSliceMap.text, charFrom, charTo, exactPlain);
+        projected = alignPlainSliceInRawMap(buildMarkdownRawToPlainMap(fullMarkdown.slice(rawStart, rawEnd), rawStart), pmSliceMap.text, charFrom, charTo, exactPlain);
       }
-
-      // General path: full-document raw-to-plain projection (handles mixed task/bullet block splits, etc.)
       if (!projected) {
         const docMap = buildDocPosMap(doc);
         const { charFrom, charTo } = docMap.pmRangeToCharRange(start, end);
-        const fullRawMap = buildMarkdownRawToPlainMap(fullMarkdown, 0);
-        projected = alignPlainSliceInRawMap(fullRawMap, docMap.text, charFrom, charTo, exactPlain);
+        projected = alignPlainSliceInRawMap(buildMarkdownRawToPlainMap(fullMarkdown, 0), docMap.text, charFrom, charTo, exactPlain);
       }
     }
 
@@ -1313,132 +846,70 @@ export function capturePmAnchor(pmState, pmFrom, pmTo, fullMarkdown = null) {
       mdTo = projected.rawTo;
       exact = fullMarkdown.slice(mdFrom, mdTo);
     } else if (exactPlain) {
-      // Last-resort fallback: ONLY project within the innermost textblock — NEVER swallow a parent list/table!
       const localMd = fallbackInnermostTextblockMarkdown(doc, start, end, exactPlain);
       const idxLocal = localMd ? fullMarkdown.indexOf(localMd) : -1;
-      if (idxLocal !== -1) {
-        mdFrom = idxLocal;
-        mdTo = idxLocal + localMd.length;
-        exact = localMd;
-      } else {
-        const idxPlain = fullMarkdown.indexOf(exactPlain);
-        if (idxPlain !== -1) {
-          mdFrom = idxPlain;
-          mdTo = idxPlain + exactPlain.length;
-          exact = exactPlain;
-        } else {
-          exact = localMd || exactPlain;
-        }
-      }
+      const idxPlain = idxLocal === -1 ? fullMarkdown.indexOf(exactPlain) : -1;
+      if (idxLocal !== -1) { mdFrom = idxLocal; mdTo = idxLocal + localMd.length; exact = localMd; }
+      else if (idxPlain !== -1) { mdFrom = idxPlain; mdTo = idxPlain + exactPlain.length; exact = exactPlain; }
+      else exact = localMd || exactPlain;
     }
 
     prefix = fullMarkdown.slice(Math.max(0, mdFrom - 48), mdFrom);
     suffix = fullMarkdown.slice(mdTo, Math.min(fullMarkdown.length, mdTo + 48));
   } else {
-    const prePlain = doc.textBetween(Math.max(0, start - 48), start, '\n', ' ');
-    const sufPlain = doc.textBetween(end, Math.min(doc.content.size, end + 48), '\n', ' ');
-    prefix = prePlain;
-    suffix = sufPlain;
+    prefix = doc.textBetween(Math.max(0, start - 48), start, '\n', ' ');
+    suffix = doc.textBetween(end, Math.min(doc.content.size, end + 48), '\n', ' ');
   }
 
-  return {
-    from: mdFrom,
-    to: mdTo,
-    pmFrom: start,
-    pmTo: end,
-    headingPath,
-    exact,
-    prefix,
-    suffix,
-  };
+  return { from: mdFrom, to: mdTo, pmFrom: start, pmTo: end, headingPath, exact, prefix, suffix };
 }
 
-function commonSuffixScore(a, b) {
-  const max = Math.min(a.length, b.length);
-  let k = 0;
-  while (k < max && a[a.length - 1 - k] === b[b.length - 1 - k]) k += 1;
-  return k;
-}
-
-function commonPrefixScore(a, b) {
-  const max = Math.min(a.length, b.length);
-  let k = 0;
-  while (k < max && a[k] === b[k]) k += 1;
-  return k;
-}
+// ── Forward Projection: Sidecar Anchor -> ProseMirror Range ──
 
 function buildExactCandidates(rawExact) {
-  const normalizedRaw = String(rawExact ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const normalizedRaw = String(rawExact ?? '').replace(/\r\n?/g, '\n');
   if (!normalizedRaw) return [];
-
+  const cached = lruGet(exactCandidatesCache, normalizedRaw);
+  if (cached !== undefined) return cached;
   const byText = new Map();
   const add = (text, priority) => {
-    if (!text) return;
-    const prev = byText.get(text);
-    if (prev === undefined || priority > prev) {
-      byText.set(text, priority);
-    }
+    if (text && (byText.get(text) ?? -1) < priority) byText.set(text, priority);
   };
-
   add(normalizedRaw, 4);
-  add(stripInlineMd(normalizedRaw), 3);
-
-  const blockPlain = normalizeBlockMarkdownToPlain(normalizedRaw);
+  if (!normalizedRaw.includes('\n')) {
+    const inlinePlain = markdownToPlainText(normalizedRaw, { inlineOnly: true });
+    add(inlinePlain, 3);
+    add(stripOrphanInlineDelimiters(inlinePlain), 1);
+  }
+  const blockPlain = markdownToPlainText(normalizedRaw);
   add(blockPlain, 2);
-
-  const pmPlain = pmParsedPlainText(normalizedRaw);
-  add(pmPlain, 2);
-
-  // Fallback for partial drag selections crossing half of an inline delimiter (e.g. `数字**：64.27%`)
-  add(stripUnbalancedInlineMd(normalizedRaw), 1);
-  if (blockPlain) add(stripUnbalancedInlineMd(blockPlain), 1);
-
-  return [...byText.entries()]
-    .map(([text, priority]) => ({ text, priority }))
-    .sort((a, b) => b.priority - a.priority);
+  add(stripOrphanInlineDelimiters(blockPlain), 1);
+  const out = [...byText.entries()].map(([text, priority]) => ({ text, priority })).sort((a, b) => b.priority - a.priority);
+  return lruSet(exactCandidatesCache, normalizedRaw, out);
 }
 
-function findFirstTextPosInNode(node, nodeOuterPos) {
-  let found = -1;
-  if (typeof node.descendants !== 'function') return found;
-  node.descendants((child, relPos) => {
-    if (found !== -1) return false;
-    if (child.isText && (child.text?.length ?? 0) > 0) {
-      found = nodeOuterPos + 1 + relPos;
-      return false;
+function findTextBoundsInNode(node, outerPos) {
+  let first = -1;
+  let last = -1;
+  node.descendants?.((child, relPos) => {
+    if (child.isText && child.text?.length) {
+      if (first === -1) first = outerPos + 1 + relPos;
+      last = outerPos + 1 + relPos + child.nodeSize;
     }
     return true;
   });
-  return found;
-}
-
-function findLastTextEndPosInNode(node, nodeOuterPos) {
-  let found = -1;
-  if (typeof node.descendants !== 'function') return found;
-  node.descendants((child, relPos) => {
-    if (child.isText && (child.text?.length ?? 0) > 0) {
-      found = nodeOuterPos + 1 + relPos + child.nodeSize;
-    }
-    return true;
-  });
-  return found;
+  return { first, last };
 }
 
 function doesSpanMultipleTextblocks(pmDoc, pmFrom, pmTo, docMap, docCharFrom, docCharTo) {
   if (typeof pmDoc.resolve === 'function') {
-    const $from = pmDoc.resolve(pmFrom);
-    const $to = pmDoc.resolve(pmTo);
-    const findTextblockStart = ($pos) => {
-      for (let d = $pos.depth; d >= 1; d -= 1) {
-        if ($pos.node(d).isTextblock) return $pos.before(d);
-      }
+    const tbStart = ($pos) => {
+      for (let d = $pos.depth; d >= 1; d -= 1) if ($pos.node(d).isTextblock) return $pos.before(d);
       return $pos.depth >= 1 ? $pos.before($pos.depth) : -1;
     };
-    return findTextblockStart($from) !== findTextblockStart($to);
+    return tbStart(pmDoc.resolve(pmFrom)) !== tbStart(pmDoc.resolve(pmTo));
   }
-  for (let i = docCharFrom; i < docCharTo; i += 1) {
-    if (docMap.isSynthetic[i]) return true;
-  }
+  for (let i = docCharFrom; i < docCharTo; i += 1) if (docMap.isSynthetic[i]) return true;
   return false;
 }
 
@@ -1448,191 +919,119 @@ function computeListItemRange(pmDoc, pmFrom, pmTo) {
   const $to = pmDoc.resolve(pmTo);
   const shared = $from.sharedDepth(pmTo);
 
-  // Case A: match spans multiple list items within a shared list container
-  if (shared >= 1 && LIST_CONTAINER_TYPES.has($from.node(shared).type.name)) {
-    const listDepth = shared;
+  const checkRange = (listDepth, startItemNode, endItemNode, startOuter, endOuter, startIdx, endIdx, afterEnd) => {
+    const first = findTextBoundsInNode(startItemNode, startOuter).first;
+    const last = findTextBoundsInNode(endItemNode, endOuter).last;
+    if (first === -1 || last === -1 || pmFrom > first || pmTo < last) return null;
     const listNode = $from.node(listDepth);
-    if ($from.depth > listDepth && $to.depth > listDepth) {
-      const startItemNode = $from.node(listDepth + 1);
-      const endItemNode = $to.node(listDepth + 1);
-      if (LIST_ITEM_TYPES.has(startItemNode.type.name) && LIST_ITEM_TYPES.has(endItemNode.type.name)) {
-        const startItemOuter = $from.before(listDepth + 1);
-        const endItemOuter = $to.before(listDepth + 1);
-        const firstTextPos = findFirstTextPosInNode(startItemNode, startItemOuter);
-        const lastTextEnd = findLastTextEndPosInNode(endItemNode, endItemOuter);
-        if (firstTextPos !== -1 && lastTextEnd !== -1 && pmFrom <= firstTextPos && pmTo >= lastTextEnd) {
-          const startItemIndex = $from.index(listDepth);
-          const endItemIndex = $to.index(listDepth);
-          return {
-            pmFrom: startItemOuter,
-            pmTo: $to.after(listDepth + 1),
-            coversWholeList: startItemIndex === 0 && endItemIndex === listNode.childCount - 1,
-            listType: listNode.type.name,
-            listPmFrom: $from.before(listDepth),
-            listPmTo: $from.after(listDepth),
-            startItemIndex,
-            endItemIndex,
-          };
-        }
-      }
+    return {
+      pmFrom: startOuter,
+      pmTo: afterEnd,
+      coversWholeList: startIdx === 0 && endIdx === listNode.childCount - 1,
+      listType: listNode.type.name,
+      listPmFrom: $from.before(listDepth),
+      listPmTo: $from.after(listDepth),
+      startItemIndex: startIdx,
+      endItemIndex: endIdx,
+    };
+  };
+
+  if (shared >= 1 && LIST_CONTAINER_TYPES.has($from.node(shared).type.name) && $from.depth > shared && $to.depth > shared) {
+    const sNode = $from.node(shared + 1);
+    const eNode = $to.node(shared + 1);
+    if (LIST_ITEM_TYPES.has(sNode.type.name) && LIST_ITEM_TYPES.has(eNode.type.name)) {
+      return checkRange(shared, sNode, eNode, $from.before(shared + 1), $to.before(shared + 1), $from.index(shared), $to.index(shared), $to.after(shared + 1));
     }
   }
-
-  // Case B: match covers a single complete listItem / taskItem (including any nested sub-lists inside it)
   for (let d = shared; d >= 2; d -= 1) {
     const itemNode = $from.node(d);
-    const parentNode = $from.node(d - 1);
-    if (LIST_ITEM_TYPES.has(itemNode.type.name) && LIST_CONTAINER_TYPES.has(parentNode.type.name)) {
-      const itemOuter = $from.before(d);
-      const firstTextPos = findFirstTextPosInNode(itemNode, itemOuter);
-      const lastTextEnd = findLastTextEndPosInNode(itemNode, itemOuter);
-      if (firstTextPos !== -1 && lastTextEnd !== -1 && pmFrom <= firstTextPos && pmTo >= lastTextEnd) {
-        const listDepth = d - 1;
-        const itemIndex = $from.index(listDepth);
-        return {
-          pmFrom: itemOuter,
-          pmTo: $from.after(d),
-          coversWholeList: parentNode.childCount === 1,
-          listType: parentNode.type.name,
-          listPmFrom: $from.before(listDepth),
-          listPmTo: $from.after(listDepth),
-          startItemIndex: itemIndex,
-          endItemIndex: itemIndex,
-        };
-      }
-      break;
+    if (LIST_ITEM_TYPES.has(itemNode.type.name) && LIST_CONTAINER_TYPES.has($from.node(d - 1).type.name)) {
+      const idx = $from.index(d - 1);
+      return checkRange(d - 1, itemNode, itemNode, $from.before(d), $from.before(d), idx, idx, $from.after(d));
     }
   }
-
   return null;
 }
 
 function structuralSyntaxBonus(rawExact, startBlock, coversFullTopBlocks, listItemRange) {
-  const firstNonEmpty = String(rawExact ?? '')
-    .replace(/\r\n/g, '\n')
-    .split('\n')
-    .find((l) => l.trim() !== '') ?? '';
-  if (!firstNonEmpty) return 0;
-
-  if (ATX_HEADING_RE.test(firstNonEmpty) && startBlock.node.type.name === 'heading') {
-    return coversFullTopBlocks ? 8 : 5;
-  }
-  if (LIST_LINE_PREFIX_RE.test(firstNonEmpty)) {
-    if (listItemRange) return 8;
-    if (LIST_CONTAINER_TYPES.has(startBlock.node.type.name)) return 5;
-  }
-  if (/^\s{0,3}>/.test(firstNonEmpty) && (startBlock.node.type.name === 'blockquote' || startBlock.node.type.name === 'callout')) {
-    return 6;
-  }
-  if (isFenceOpen(firstNonEmpty) && startBlock.node.type.name === 'codeBlock') {
-    return 6;
-  }
-  if (/^\s*\|.*\|\s*$/.test(firstNonEmpty) && startBlock.node.type.name === 'table') {
-    return 6;
-  }
+  const first = String(rawExact ?? '').replace(/\r\n?/g, '\n').split('\n').find((l) => l.trim() !== '') ?? '';
+  if (!first) return 0;
+  const type = startBlock.node.type.name;
+  if (ATX_HEADING_RE.test(first) && type === 'heading') return coversFullTopBlocks ? 8 : 5;
+  if (LIST_LINE_PREFIX_RE.test(first)) return listItemRange ? 8 : (LIST_CONTAINER_TYPES.has(type) ? 5 : 0);
+  if (/^\s{0,3}>/.test(first) && (type === 'blockquote' || type === 'callout')) return 6;
+  if (isFenceOpen(first) && type === 'codeBlock') return 6;
+  if (PIPE_ROW_RE.test(first) && type === 'table') return 6;
   return 0;
 }
 
-function headingMatchBonus(blockHeadingPath, targetPath) {
+function headingMatchBonus(blockPath, targetPath) {
   if (!Array.isArray(targetPath) || targetPath.length === 0) return 0;
-  if (blockHeadingPath.join('>') === targetPath.join('>')) return 16;
-  if (blockHeadingPath.includes(targetPath[targetPath.length - 1])) return 12;
-  return 0;
+  if (blockPath.length === targetPath.length && blockPath.every((v, i) => v === targetPath[i])) return 32;
+  let tail = 0;
+  while (tail < blockPath.length && tail < targetPath.length && blockPath[blockPath.length - 1 - tail] === targetPath[targetPath.length - 1 - tail]) tail += 1;
+  if (tail > 0) return Math.min(24, 10 * tail);
+  return blockPath.includes(targetPath[targetPath.length - 1]) ? 8 : 0;
+}
+
+function blockIndexAround(docMap, at, hit, hitEnd) {
+  if (at < docMap.text.length && !docMap.isSynthetic[at] && docMap.blockIndices[at] >= 0) return docMap.blockIndices[at];
+  if (at > 0 && !docMap.isSynthetic[at - 1] && docMap.blockIndices[at - 1] >= 0) return docMap.blockIndices[at - 1];
+  for (let i = at - 1; i >= hit; i -= 1) if (!docMap.isSynthetic[i] && docMap.blockIndices[i] >= 0) return docMap.blockIndices[i];
+  for (let i = at; i < hitEnd; i += 1) if (!docMap.isSynthetic[i] && docMap.blockIndices[i] >= 0) return docMap.blockIndices[i];
+  return -1;
 }
 
 function resolvePureInsertionInPm(docMap, anchor, targetPath) {
   const rawPre = String(anchor?.prefix ?? '').replace(/\r\n?/g, '\n');
   const rawSuf = String(anchor?.suffix ?? '').replace(/\r\n?/g, '\n');
-  if (!rawPre && !rawSuf) return null;
+  if ((!rawPre && !rawSuf) || !docMap.text) return null;
 
-  const fullText = docMap.text;
-  if (!fullText) return null;
-
-  const seenPairs = new Set();
+  const seen = new Set();
   const pairs = [];
   const addPair = (pre, suf, priority) => {
     const combined = `${pre}${suf}`;
-    if (combined.length < 4) return;
     const key = `${pre}\0${suf}`;
-    if (seenPairs.has(key)) return;
-    seenPairs.add(key);
-    pairs.push({ pre, suf, combined, priority });
+    if (combined.length < 4 || seen.has(key)) return;
+    seen.add(key);
+    pairs.push({ pre, combined, priority });
   };
 
   addPair(rawPre, rawSuf, 3);
-  addPair(stripInlineMd(rawPre), stripInlineMd(rawSuf), 2);
-  addPair(normalizeContextMd(rawPre), normalizeContextMd(rawSuf), 1);
-
-  if (pairs.length === 0) return null;
+  if (!rawPre.includes('\n') && !rawSuf.includes('\n')) {
+    addPair(markdownToPlainText(rawPre, { inlineOnly: true }), markdownToPlainText(rawSuf, { inlineOnly: true }), 2);
+  }
+  addPair(normalizeContextToPlain(rawPre), normalizeContextToPlain(rawSuf), 1);
 
   let best = null;
-  for (const pair of pairs) {
-    const { pre, combined, priority } = pair;
-    let searchFrom = 0;
-    while (searchFrom <= fullText.length - combined.length) {
-      const hit = fullText.indexOf(combined, searchFrom);
+  for (const { pre, combined, priority } of pairs) {
+    for (let searchFrom = 0; searchFrom <= docMap.text.length - combined.length;) {
+      const hit = docMap.text.indexOf(combined, searchFrom);
       if (hit === -1) break;
       searchFrom = hit + 1;
-
       const at = hit + pre.length;
-      const hitEnd = hit + combined.length;
-      let blockIndex = -1;
-      if (at < fullText.length && !docMap.isSynthetic[at] && docMap.blockIndices[at] >= 0) {
-        blockIndex = docMap.blockIndices[at];
-      } else if (at > 0 && !docMap.isSynthetic[at - 1] && docMap.blockIndices[at - 1] >= 0) {
-        blockIndex = docMap.blockIndices[at - 1];
-      } else {
-        for (let i = at - 1; i >= hit; i -= 1) {
-          if (!docMap.isSynthetic[i] && docMap.blockIndices[i] >= 0) {
-            blockIndex = docMap.blockIndices[i];
-            break;
-          }
-        }
-        if (blockIndex === -1) {
-          for (let i = at; i < hitEnd; i += 1) {
-            if (!docMap.isSynthetic[i] && docMap.blockIndices[i] >= 0) {
-              blockIndex = docMap.blockIndices[i];
-              break;
-            }
-          }
-        }
-      }
+      const blockIndex = blockIndexAround(docMap, at, hit, hit + combined.length);
       if (blockIndex < 0) continue;
-
       const block = docMap.blocks[blockIndex];
       const localChar = Math.max(0, Math.min(block.map.text.length, at - block.charStart));
       const { pmFrom } = block.map.toPmRange(localChar, localChar);
       const score = combined.length + headingMatchBonus(block.headingPath, targetPath) + priority;
-
       if (!best || score > best.score) {
         best = {
-          score,
-          pmFrom,
-          pmTo: pmFrom,
-          charFrom: localChar,
-          charTo: localChar,
-          blockText: block.map.text,
-          map: block.map,
-          exact: '',
-          rawExact: '',
-          spansMultipleTextblocks: false,
-          startBlockIndex: blockIndex,
-          endBlockIndex: blockIndex,
-          coversFullTopBlocks: false,
-          topBlockPmFrom: block.offset,
-          topBlockPmTo: block.end,
-          listItemRange: null,
+          score, pmFrom, pmTo: pmFrom, charFrom: localChar, charTo: localChar,
+          blockText: block.map.text, map: block.map, exact: '', rawExact: '',
+          spansMultipleTextblocks: false, startBlockIndex: blockIndex, endBlockIndex: blockIndex,
+          coversFullTopBlocks: false, topBlockPmFrom: block.offset, topBlockPmTo: block.end, listItemRange: null,
         };
       }
     }
   }
-
   return best;
 }
 
 /**
  * Resolve a backend suggestion or note anchor onto exact ProseMirror `[pmFrom, pmTo]`
- * along with rich structural metadata for rendering and structured replacement.
+ * with structural metadata and duplicate-block disambiguation (CE-3).
  */
 export function resolveAnchorInPm(pmDoc, item, opts = {}) {
   const anchor = item?.anchor;
@@ -1641,30 +1040,28 @@ export function resolveAnchorInPm(pmDoc, item, opts = {}) {
 
   if (rawExact === '') {
     if (!anchor?.prefix && !anchor?.suffix) return null;
-    const docMap = opts?.docMap ?? buildDocPosMap(pmDoc);
-    return resolvePureInsertionInPm(docMap, anchor, targetPath);
+    return resolvePureInsertionInPm(opts?.docMap ?? buildDocPosMap(pmDoc), anchor, targetPath);
   }
 
   const candidates = buildExactCandidates(rawExact);
   if (candidates.length === 0) return null;
-
   const docMap = opts?.docMap ?? buildDocPosMap(pmDoc);
   const fullText = docMap.text;
   if (!fullText) return null;
 
   const rawPre = String(anchor?.prefix ?? '');
   const rawSuf = String(anchor?.suffix ?? '');
-  const preClean = normalizeContextMd(rawPre);
-  const sufClean = normalizeContextMd(rawSuf);
-  const preInline = stripInlineMd(rawPre);
-  const sufInline = stripInlineMd(rawSuf);
+  const preClean = normalizeContextToPlain(rawPre);
+  const sufClean = normalizeContextToPlain(rawSuf);
+  const preInline = !rawPre.includes('\n') ? markdownToPlainText(rawPre, { inlineOnly: true }) : '';
+  const sufInline = !rawSuf.includes('\n') ? markdownToPlainText(rawSuf, { inlineOnly: true }) : '';
+  const hintFrom = Number.isInteger(item?.resolved?.from) ? item.resolved.from : null;
+  const ctxWindow = Math.max(64, preClean.length + 16, sufClean.length + 16);
 
   let best = null;
-
   for (const cand of candidates) {
     const needle = cand.text;
-    let searchFrom = 0;
-    while (searchFrom <= fullText.length - needle.length) {
+    for (let searchFrom = 0; searchFrom <= fullText.length - needle.length;) {
       const hit = fullText.indexOf(needle, searchFrom);
       if (hit === -1) break;
       searchFrom = hit + 1;
@@ -1674,9 +1071,7 @@ export function resolveAnchorInPm(pmDoc, item, opts = {}) {
       while (firstReal < hitEnd && docMap.isSynthetic[firstReal]) firstReal += 1;
       let lastReal = hitEnd - 1;
       while (lastReal > firstReal && docMap.isSynthetic[lastReal]) lastReal -= 1;
-      if (firstReal >= hitEnd || docMap.isSynthetic[firstReal] || docMap.isSynthetic[lastReal]) {
-        continue;
-      }
+      if (firstReal >= hitEnd || docMap.isSynthetic[firstReal] || docMap.isSynthetic[lastReal]) continue;
 
       const startBlockIndex = docMap.blockIndices[firstReal];
       const endBlockIndex = docMap.blockIndices[lastReal];
@@ -1689,45 +1084,30 @@ export function resolveAnchorInPm(pmDoc, item, opts = {}) {
       const coversFullTopBlocks = firstReal === startBlock.firstRealChar && lastReal === endBlock.lastRealChar;
       const listItemRange = computeListItemRange(pmDoc, pmFrom, pmTo);
 
-      const before = fullText.slice(Math.max(0, hit - 64), hit);
-      const after = fullText.slice(hitEnd, hitEnd + 64);
-      const preScore = Math.max(commonSuffixScore(before, preClean), commonSuffixScore(before, preInline));
-      const sufScore = Math.max(commonPrefixScore(after, sufClean), commonPrefixScore(after, sufInline));
-      const ctxScore = preScore + sufScore;
-
-      const headingBonus = headingMatchBonus(startBlock.headingPath, targetPath);
-
-      const syntaxBonus = structuralSyntaxBonus(rawExact, startBlock, coversFullTopBlocks, listItemRange);
-      const score = ctxScore + headingBonus + syntaxBonus + cand.priority;
+      const before = fullText.slice(Math.max(0, hit - ctxWindow), hit);
+      const after = fullText.slice(hitEnd, hitEnd + ctxWindow);
+      const preScore = Math.max(commonSuffixScore(before, preClean), preInline ? commonSuffixScore(before, preInline) : 0);
+      const sufScore = Math.max(commonPrefixScore(after, sufClean), sufInline ? commonPrefixScore(after, sufInline) : 0);
+      const hintTieBreaker = hintFrom !== null ? 0.5 / (1 + Math.abs(hit - hintFrom)) : 0;
+      const score = preScore + sufScore
+        + headingMatchBonus(startBlock.headingPath, targetPath)
+        + structuralSyntaxBonus(rawExact, startBlock, coversFullTopBlocks, listItemRange)
+        + cand.priority
+        + hintTieBreaker;
 
       if (!best || score > best.score) {
         const sameTopBlock = startBlockIndex === endBlockIndex;
-        const map = sameTopBlock ? startBlock.map : docMap;
-        const blockText = sameTopBlock ? startBlock.map.text : fullText;
-        const charFrom = sameTopBlock ? (hit - startBlock.charStart) : hit;
-        const charTo = sameTopBlock ? (hitEnd - startBlock.charStart) : hitEnd;
-
         best = {
-          score,
-          pmFrom,
-          pmTo,
-          charFrom,
-          charTo,
-          blockText,
-          map,
-          exact: needle,
-          rawExact,
-          spansMultipleTextblocks,
-          startBlockIndex,
-          endBlockIndex,
-          coversFullTopBlocks,
-          topBlockPmFrom: startBlock.offset,
-          topBlockPmTo: endBlock.end,
-          listItemRange,
+          score, pmFrom, pmTo,
+          charFrom: sameTopBlock ? (hit - startBlock.charStart) : hit,
+          charTo: sameTopBlock ? (hitEnd - startBlock.charStart) : hitEnd,
+          blockText: sameTopBlock ? startBlock.map.text : fullText,
+          map: sameTopBlock ? startBlock.map : docMap,
+          exact: needle, rawExact, spansMultipleTextblocks, startBlockIndex, endBlockIndex,
+          coversFullTopBlocks, topBlockPmFrom: startBlock.offset, topBlockPmTo: endBlock.end, listItemRange,
         };
       }
     }
   }
-
   return best;
 }

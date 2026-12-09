@@ -23,7 +23,7 @@ test('HTTP server serves bundled ProseMirror + Mermaid static assets and blocks 
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
     assert.ok(html.includes('editor.bundle.js'));
-    assert.ok(html.includes('mermaid.bundle.js'));
+    assert.equal(html.includes('<script src="/mermaid.bundle.js"></script>'), false, 'local shell omits eager /mermaid.bundle.js');
     assert.ok(html.includes('id="wordCount"'));
     assert.ok(html.includes('id="reviewDock"'));
     assert.ok(html.includes('id="docMenuToggle"'));
@@ -62,7 +62,8 @@ test('buildSurface produces self-contained Bear UI HTML without legacy CM6, cmdk
     assert.ok(html.includes('--wb-bottom'));
     assert.ok(html.includes('--wb-brand-seal'));
     assert.ok(html.includes('DocMdEditor'));
-    assert.ok(html.includes('PlannersMermaid'));
+    assert.equal(out.mermaid_inlined, false);
+    assert.equal(html.includes('var PlannersMermaid='), false, 'plain DSH surface omits Mermaid engine');
     assert.ok(html.includes('id="wordCount"'));
     assert.ok(html.includes('id="toc"'));
     assert.ok(html.includes('id="reviewDock"'));
@@ -122,13 +123,26 @@ test('workbench design guardrails: canonical token hash, light/dark parity, no n
     assert.ok(dshDarkKeys.includes(required), `Dark tokens missing ${required}`);
   }
 
-  // 3. No native window.confirm/prompt/alert or manual save button regressions
+  // 3. No native window.confirm/prompt/alert or manual save / explicit edit button regressions (DESIGN.md §3.1)
   const html = readFileSync(join(ASSETS_DIR, 'index.html'), 'utf8');
   assert.equal(/保存主稿|保存文档/.test(html), false, 'index.html must never reintroduce manual save buttons');
   for (const jsName of ['app.js', 'app-layout.js', 'app-toc.js', 'app-images.js', 'app-transport.js']) {
     const js = readFileSync(join(ASSETS_DIR, jsName), 'utf8');
     assert.equal(/\bwindow\.(?:prompt|confirm|alert)\s*\(/.test(js), false, `${jsName} must not call window.prompt/confirm/alert`);
     assert.equal(/保存主稿|保存文档/.test(js), false, `${jsName} must not reintroduce manual save labels`);
+    assert.equal(js.includes('note-edit-btn'), false, `${jsName} must not reintroduce explicit note-edit-btn (DESIGN.md §3.1)`);
+  }
+
+  // 3b. Search bar keydown handlers enforce IME composition guard (DESIGN.md §4.3)
+  const searchSrc = readFileSync(resolve(HERE, '../editor-src/search-replace.js'), 'utf8');
+  const imeGuards = searchSrc.match(/e\.isComposing\s*\|\|\s*e\.keyCode\s*===\s*229/g) ?? [];
+  assert.ok(imeGuards.length >= 2, `search-replace.js must guard both find & replace inputs against IME Enter/Escape, found ${imeGuards.length}`);
+
+  // 3c. Unused onViewStateChange & orphaned getAssetVersion hooks removed from extensions
+  for (const extName of ['doc-image.js', 'callout.js', 'heading-fold.js']) {
+    const extSrc = readFileSync(resolve(HERE, '../editor-src/extensions', extName), 'utf8');
+    assert.equal(extSrc.includes('onViewStateChange'), false, `${extName} must not retain unused onViewStateChange hook`);
+    assert.equal(extSrc.includes('getAssetVersion'), false, `${extName} must not retain orphaned getAssetVersion hook`);
   }
 
   // 4. No decorative colored border-left strips in authored CSS

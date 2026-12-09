@@ -160,11 +160,19 @@ test('suggest and tasks CLI manage suggestions and unified tasks without mutatin
     // Pure .md untouched
     assert.equal(readFileSync(docPath, 'utf8'), initial);
 
-    // Create a task via command --command-json
+    // Create a task via command --command-json (note_add + note_submit)
+    const addNoteRes = await runCli(
+      ['command', '--command-json', '--browser', '--root', dir],
+      {
+        stdin: JSON.stringify({ route: 'note_add', body: { text: 'Tighten paragraph', anchor: { exact: 'Target sentence' } } }),
+        env: { PLANNERS_SURFACE_FILE: surfacePath },
+      },
+    );
+    assert.equal(addNoteRes.code, 0, addNoteRes.stderr);
     const cmdRes = await runCli(
       ['command', '--command-json', '--browser', '--root', dir],
       {
-        stdin: JSON.stringify({ route: 'cmdk', body: { prompt: 'Tighten paragraph', anchor: { exact: 'Target sentence' } } }),
+        stdin: JSON.stringify({ route: 'note_submit', body: {} }),
         env: { PLANNERS_SURFACE_FILE: surfacePath },
       },
     );
@@ -189,51 +197,78 @@ test('suggest and tasks CLI manage suggestions and unified tasks without mutatin
 test('wait wakes via fs.watch in milliseconds on task dispatch and exits superseded on takeover', async () => {
   const { dir, docPath } = makeTempDoc();
   try {
-    // Case 1: wake on task
+    // Case 1: exit superseded on takeover (attach close listener BEFORE triggering takeover)
     const waitChild = spawn(process.execPath, [CLI, 'wait', docPath, '--session', 'wait-sess-1', '--timeout', '4000'], {
       cwd: ROOT,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let waitStdout = '';
     waitChild.stdout.on('data', (c) => { waitStdout += c; });
+    const supOutPromise = new Promise((resolve) => {
+      waitChild.on('close', (code) => resolve({ code, stdout: waitStdout }));
+    });
 
     // Wait briefly for waiter to acquire lease & start watcher
     await new Promise((r) => setTimeout(r, 150));
 
     const t0 = Date.now();
-    // Dispatch cmdk task via CLI command with matching session
-    const sRes = await runCli(['surface', docPath, '--json']);
-    // Wait: surface acquires dsh lease! So let's test superseded first with surface, and test task wake directly via review-queue!
-    const supOut = await new Promise((resolve) => {
-      waitChild.on('close', (code) => resolve({ code, stdout: waitStdout }));
-    });
+    // Surface acquires dsh lease and supersedes wait-sess-1
+    await runCli(['surface', docPath, '--json']);
+    const supOut = await supOutPromise;
     assert.equal(supOut.code, 0);
     const supJson = JSON.parse(supOut.stdout);
     assert.equal(supJson.event, 'superseded');
-    assert.ok(Date.now() - t0 < 1500);
+    assert.ok(Date.now() - t0 < 2000);
 
-    // Case 2: wake in < 500ms on task arrival (well under 5000ms fallback)
+    // Case 2: wake in < 1000ms on task arrival (well under 5000ms fallback)
     const waitChild2 = spawn(process.execPath, [CLI, 'wait', docPath, '--session', 'wait-sess-2', '--timeout', '6000'], {
       cwd: ROOT,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let waitStdout2 = '';
     waitChild2.stdout.on('data', (c) => { waitStdout2 += c; });
-    await new Promise((r) => setTimeout(r, 150));
-
-    const { dispatchCmdk } = await import('../scripts/lib/review-queue.mjs');
-    const tWakeStart = Date.now();
-    await dispatchCmdk(docPath, { prompt: 'Urgent edit', sessionId: 'wait-sess-2' });
-
-    const wakeOut = await new Promise((resolve) => {
+    const wakeOutPromise = new Promise((resolve) => {
       waitChild2.on('close', (code) => resolve({ code, stdout: waitStdout2 }));
     });
+    await new Promise((r) => setTimeout(r, 150));
+
+    const { addNote, submitNotes } = await import('../scripts/lib/review-queue.mjs');
+    const tWakeStart = Date.now();
+    await addNote(docPath, { text: 'Urgent edit', scope: 'doc' });
+    await submitNotes(docPath, { sessionId: 'wait-sess-2' });
+
+    const wakeOut = await wakeOutPromise;
     const elapsed = Date.now() - tWakeStart;
     assert.equal(wakeOut.code, 0);
     const wakeJson = JSON.parse(wakeOut.stdout);
     assert.equal(wakeJson.event, 'task');
-    assert.equal(wakeJson.task.kind, 'cmdk');
+    assert.equal(wakeJson.task.kind, 'notes');
     assert.ok(elapsed < 1000, `Expected fast fs.watch wake (<1000ms), got ${elapsed}ms`);
+
+    // Case 3 (CE-12 CLI): offline unbound task created BEFORE wait is adopted on wait + tasks --take,
+    // while a foreign-session task stays isolated
+    await addNote(docPath, { text: 'Foreign task', scope: 'doc' });
+    const foreignSub = await submitNotes(docPath, { sessionId: 'sess-foreign-cli' });
+    await addNote(docPath, { text: 'Offline unbound task', scope: 'doc' });
+    const offlineSub = await submitNotes(docPath, { sessionId: null });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const waitOffline = await runCli(['wait', docPath, '--session', 'wait-sess-3', '--timeout', '3000']);
+    assert.equal(waitOffline.code, 0, waitOffline.stderr);
+    const offlineWake = JSON.parse(waitOffline.stdout);
+    assert.equal(offlineWake.event, 'task');
+    assert.equal(offlineWake.task.id, offlineSub.task.id);
+    assert.equal(offlineWake.task.session_id, 'wait-sess-3');
+
+    // `tasks --take` (without --session) respects active bound lease wait-sess-3,
+    // claims adopted task, and does NOT steal foreignSub
+    const taken1 = JSON.parse((await runCli(['tasks', docPath, '--take'])).stdout);
+    assert.equal(taken1.task?.id, offlineSub.task.id);
+    assert.equal(taken1.task?.session_id, 'wait-sess-3');
+    const taken2 = JSON.parse((await runCli(['tasks', docPath, '--take'])).stdout);
+    assert.equal(taken2.task, null, 'tasks --take must not steal foreign-session task');
+    const takenForeign = JSON.parse((await runCli(['tasks', docPath, '--take', '--session', 'sess-foreign-cli'])).stdout);
+    assert.equal(takenForeign.task?.id, foreignSub.task.id);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

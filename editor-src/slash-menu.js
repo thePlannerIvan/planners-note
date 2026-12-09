@@ -2,6 +2,7 @@
  * Fuzzy-filtered `/` slash block-insertion menu for TipTap / ProseMirror.
  * Stays open as the user types Chinese, English, or pinyin keywords (e.g. `/table`, `/biaoge`, `/mermaid`).
  */
+import { positionFloating } from './ui-utils.js';
 
 export const SLASH_ITEMS = [
   {
@@ -186,15 +187,7 @@ export function createSlashMenuController({ getEditor }) {
     try { coords = editor.view.coordsAtPos(pos); } catch { coords = null; }
     if (!coords) return;
     menu.hidden = false;
-    const menuWidth = menu.offsetWidth || 236;
-    const menuHeight = menu.offsetHeight || 280;
-    const left = Math.max(12, Math.min(coords.left, window.innerWidth - menuWidth - 12));
-    const fitsBelow = coords.bottom + 6 + menuHeight <= window.innerHeight - 12;
-    const top = fitsBelow
-      ? coords.bottom + 6
-      : Math.max(12, coords.top - menuHeight - 6);
-    menu.style.left = `${left}px`;
-    menu.style.top = `${top}px`;
+    positionFloating(menu, coords, { prefer: 'below', margin: 12, gap: 6, minTop: 12, fallbackWidth: 236, fallbackHeight: 280 });
   };
 
   const close = () => {

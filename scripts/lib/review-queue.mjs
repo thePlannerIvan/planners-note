@@ -2,7 +2,7 @@
  * Unified sidecar review queue under `.planners-note/<bucket>/`:
  *   - `suggestions.json` (`replace` / `flag`)
  *   - `notes.json` (draft / submitted / handled annotations)
- *   - `tasks.json` (single unified store for `notes`, `cmdk`, `flag_verify`)
+ *   - `tasks.json` (single unified store for `notes` and `flag_verify`; read-compatible with legacy `cmdk`)
  *   - `baseline.json` (sync baseline snapshots for 3-way merge)
  *
  * Model NEVER overwrites `.md` directly; only human accept / accept-all / sync / restore writes `.md`.
@@ -10,9 +10,22 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { basename, join, resolve } from 'node:path';
-import { atomicWrite, canonicalDocPath, readJsonSafe, sha256, stateDirFor, withDocLock, writeJsonAtomic } from './doc-io.mjs';
-import { mergeDocuments } from './doc-merge.mjs';
+import {
+  atomicWrite,
+  canonicalDocPath,
+  getBlob,
+  putBlob,
+  readFileCached,
+  readJsonCached,
+  readJsonSafe,
+  sha256,
+  stateDirFor,
+  withDocLock,
+  writeJsonAtomic,
+} from './doc-io.mjs';
+import { compareDocuments, mergeDocuments } from './doc-merge.mjs';
 import { archiveVersion, readVersion } from './history.mjs';
+import { leasePathFor } from './lease.mjs';
 import { parseDocument, wordCountOf } from './markdown.mjs';
 import { captureAnchor, resolveAnchor } from './sidecar-anchor.mjs';
 
@@ -24,7 +37,8 @@ export const BASELINE_CONTRACT = 'planners-note-baseline/1';
 const VALID_KINDS = new Set(['replace', 'flag']);
 const VALID_SOURCES = new Set(['agent', 'cmdk', 'editor', 'protocol', 'external']);
 const VALID_SEVERITIES = new Set(['high', 'medium', 'low', null]);
-const MAX_BASELINE_RING = 16;
+const VALID_SUGGESTION_OP_STATUSES = new Set(['accepted', 'rejected', 'pending', 'checked']);
+export const MAX_BASELINE_RING = 128;
 
 const fail = (code, message, details = null) => {
   const err = Error(message);
@@ -42,6 +56,20 @@ function genId(prefix) {
   return `${prefix}_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
 }
 
+const READ_SNAPSHOT_CACHE_MAX = 64;
+const parsedDocCache = new Map();
+const resolvedSuggestionsCache = new Map();
+const resolvedNotesCache = new Map();
+
+function touchSmallLru(map, key, value, max = READ_SNAPSHOT_CACHE_MAX) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  if (map.size > max) {
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
+  }
+}
+
 function readDiskDoc(docPath) {
   const file = canonicalDocPath(docPath);
   if (!existsSync(file) || !statSync(file).isFile()) {
@@ -49,6 +77,87 @@ function readDiskDoc(docPath) {
   }
   const raw = readFileSync(file, 'utf8');
   return { file, raw, sha256: sha256(raw) };
+}
+
+function readParsedDocCached(docPath) {
+  const file = canonicalDocPath(docPath);
+  const fileEntry = readFileCached(file);
+  if (!fileEntry) fail('doc_missing', `Document not found: ${file}`);
+  const hit = parsedDocCache.get(file);
+  if (hit && hit.sig === fileEntry.sig) {
+    touchSmallLru(parsedDocCache, file, hit);
+    return hit;
+  }
+  const parsed = parseDocument(fileEntry.raw);
+  parsed.sha256 = fileEntry.sha256;
+  const entry = {
+    file,
+    sig: fileEntry.sig,
+    raw: fileEntry.raw,
+    sha256: fileEntry.sha256,
+    parsed,
+    wordCount: wordCountOf(fileEntry.raw),
+  };
+  touchSmallLru(parsedDocCache, file, entry);
+  return entry;
+}
+
+function readStoreCached(path, contract, docPath, key) {
+  const { sig, data } = readJsonCached(path, null);
+  if (data && data.contract === contract && Array.isArray(data[key])) {
+    return { sig: sig ?? 'empty', store: data };
+  }
+  return {
+    sig: 'missing',
+    store: {
+      contract,
+      doc: basename(resolve(docPath)),
+      [key]: [],
+      updated_at: null,
+    },
+  };
+}
+
+function getResolvedSuggestionsCached(docEntry) {
+  const { sig: storeSig, store } = readStoreCached(suggestionsPathFor(docEntry.file), SUGGESTIONS_CONTRACT, docEntry.file, 'suggestions');
+  const cacheSig = `${docEntry.sig}|${storeSig}`;
+  const hit = resolvedSuggestionsCache.get(docEntry.file);
+  if (hit && hit.sig === cacheSig) {
+    touchSmallLru(resolvedSuggestionsCache, docEntry.file, hit);
+    return structuredClone(hit.list);
+  }
+  const list = resolveSuggestionsList(docEntry.raw, docEntry.parsed, store.suggestions);
+  touchSmallLru(resolvedSuggestionsCache, docEntry.file, { sig: cacheSig, list });
+  return structuredClone(list);
+}
+
+function getResolvedNotesCached(docEntry) {
+  const { sig: storeSig, store } = readStoreCached(notesPathFor(docEntry.file), NOTES_CONTRACT, docEntry.file, 'notes');
+  const cacheSig = `${docEntry.sig}|${storeSig}`;
+  const hit = resolvedNotesCache.get(docEntry.file);
+  if (hit && hit.sig === cacheSig) {
+    touchSmallLru(resolvedNotesCache, docEntry.file, hit);
+    return structuredClone(hit.list);
+  }
+  const list = store.notes.map((n) => ({
+    ...n,
+    resolved: n.scope === 'doc'
+      ? { status: 'doc', from: null, to: null, tier: 1, confidence: 1 }
+      : resolveAnchor(docEntry.raw, n.anchor, docEntry.parsed),
+  }));
+  touchSmallLru(resolvedNotesCache, docEntry.file, { sig: cacheSig, list });
+  return structuredClone(list);
+}
+
+function isBaselineUpToDateCached(file, digest) {
+  const { data } = readJsonCached(baselinePathFor(file), null);
+  if (!data || data.contract !== BASELINE_CONTRACT || !Array.isArray(data.snapshots) || data.snapshots.length === 0) {
+    return false;
+  }
+  if (data.current_sha256 !== digest) return false;
+  if (data.snapshots.some((s) => typeof s?.raw === 'string')) return false;
+  const last = data.snapshots[data.snapshots.length - 1];
+  return baselineEntrySha(last) === digest;
 }
 
 function readStore(path, contract, docPath, key) {
@@ -69,7 +178,14 @@ function writeStore(path, store) {
   writeJsonAtomic(path, store);
 }
 
-// ───────────── Baseline management (3-way merge) ─────────────
+// ───────────── Baseline management (128-slot CAS-backed 3-way merge) ─────────────
+
+function baselineEntrySha(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  if (typeof entry.sha === 'string' && entry.sha) return entry.sha;
+  if (typeof entry.sha256 === 'string' && entry.sha256) return entry.sha256;
+  return null;
+}
 
 function readBaselineData(docPath) {
   const data = readJsonSafe(baselinePathFor(docPath), null);
@@ -79,31 +195,66 @@ function readBaselineData(docPath) {
   return { contract: BASELINE_CONTRACT, current_sha256: null, snapshots: [] };
 }
 
-function recordBaselineUnlocked(docPath, raw) {
-  const digest = sha256(raw);
+function recordBaselineUnlocked(docPath, raw, source = 'sync') {
+  const { sha256: digest } = putBlob(docPath, raw);
   const data = readBaselineData(docPath);
-  const filtered = data.snapshots.filter((s) => s.sha256 !== digest);
-  filtered.push({ sha256: digest, raw, saved_at: new Date().toISOString() });
+  const hasLegacyInline = data.snapshots.some((s) => typeof s?.raw === 'string');
+  const last = data.snapshots[data.snapshots.length - 1];
+  if (!hasLegacyInline && data.current_sha256 === digest && baselineEntrySha(last) === digest) {
+    return data;
+  }
+
+  const normalized = [];
+  for (const s of data.snapshots) {
+    const entrySha = baselineEntrySha(s);
+    if (!entrySha || entrySha === digest) continue;
+    // Migrate legacy inline raw snapshot into CAS before dropping inline text
+    if (typeof s.raw === 'string') {
+      try {
+        putBlob(docPath, s.raw);
+      } catch {
+        /* ignore corrupt legacy entry */
+      }
+    }
+    const ts = typeof s.updated_at === 'number'
+      ? s.updated_at
+      : (typeof s.saved_at === 'string' && Number.isFinite(Date.parse(s.saved_at)) ? Date.parse(s.saved_at) : Date.now());
+    normalized.push({
+      sha: entrySha,
+      updated_at: ts,
+      source: typeof s.source === 'string' ? s.source : 'legacy',
+    });
+  }
+  normalized.push({ sha: digest, updated_at: Date.now(), source });
+
   const next = {
     contract: BASELINE_CONTRACT,
     current_sha256: digest,
-    snapshots: filtered.slice(-MAX_BASELINE_RING),
+    snapshots: normalized.slice(-MAX_BASELINE_RING),
   };
-  writeJsonAtomic(baselinePathFor(docPath), next);
+  atomicWrite(baselinePathFor(docPath), `${JSON.stringify(next)}\n`, 0o600);
   return next;
 }
 
-function findBaselineRaw(docPath, baseSha256, fallbackRaw) {
+function lookupBaselineRaw(docPath, targetSha) {
+  if (typeof targetSha !== 'string' || !targetSha) return { found: false, raw: null };
   const data = readBaselineData(docPath);
-  if (baseSha256) {
-    const hit = data.snapshots.find((s) => s.sha256 === baseSha256);
-    if (hit) return hit.raw;
+  const hit = data.snapshots.find((s) => baselineEntrySha(s) === targetSha);
+  if (!hit) return { found: false, raw: null };
+
+  // Legacy inline baseline compatibility
+  if (typeof hit.raw === 'string') {
+    if (sha256(hit.raw) === targetSha) return { found: true, raw: hit.raw };
+    return { found: false, raw: null };
   }
-  if (data.current_sha256) {
-    const current = data.snapshots.find((s) => s.sha256 === data.current_sha256);
-    if (current) return current.raw;
+
+  try {
+    const blobRaw = getBlob(docPath, targetSha);
+    if (typeof blobRaw === 'string') return { found: true, raw: blobRaw };
+  } catch {
+    return { found: false, raw: null };
   }
-  return fallbackRaw;
+  return { found: false, raw: null };
 }
 
 function normalizeAnchorInput(rawDoc, parsedDoc, inputAnchor, from = null, to = null) {
@@ -122,6 +273,8 @@ function normalizeAnchorInput(rawDoc, parsedDoc, inputAnchor, from = null, to = 
       prefix: inputAnchor.prefix,
       suffix: inputAnchor.suffix,
       blockHash: inputAnchor.blockHash,
+      ...(inputAnchor.prevBlockHash ? { prevBlockHash: inputAnchor.prevBlockHash } : {}),
+      ...(inputAnchor.nextBlockHash ? { nextBlockHash: inputAnchor.nextBlockHash } : {}),
     };
   }
   const resolved = resolveAnchor(rawDoc, {
@@ -130,6 +283,8 @@ function normalizeAnchorInput(rawDoc, parsedDoc, inputAnchor, from = null, to = 
     prefix: typeof inputAnchor.prefix === 'string' ? inputAnchor.prefix : '',
     suffix: typeof inputAnchor.suffix === 'string' ? inputAnchor.suffix : '',
     blockHash: typeof inputAnchor.blockHash === 'string' ? inputAnchor.blockHash : '',
+    ...(inputAnchor.prevBlockHash ? { prevBlockHash: inputAnchor.prevBlockHash } : {}),
+    ...(inputAnchor.nextBlockHash ? { nextBlockHash: inputAnchor.nextBlockHash } : {}),
   }, parsedDoc);
   if (resolved.status === 'resolved') {
     return captureAnchor(rawDoc, resolved.from, resolved.to, parsedDoc);
@@ -192,63 +347,216 @@ function resolveSuggestionsList(rawDoc, parsedDoc, suggestions) {
 // ───────────── Document Snapshot & 3-Way Sync ─────────────
 
 export async function openDocumentSnapshot(docPath) {
-  return withDocLock(docPath, () => {
-    const { file, raw, sha256: digest } = readDiskDoc(docPath);
-    const parsed = parseDocument(raw);
-    recordBaselineUnlocked(file, raw);
-    const suggestionsStore = readStore(suggestionsPathFor(file), SUGGESTIONS_CONTRACT, file, 'suggestions');
-    const notesStore = readStore(notesPathFor(file), NOTES_CONTRACT, file, 'notes');
-    const tasksStore = readStore(tasksPathFor(file), TASKS_CONTRACT, file, 'tasks');
-    return {
-      ok: true,
-      path: file,
-      content: raw,
-      sha256: digest,
-      frontmatter: parsed.frontmatter,
-      blocks: parsed.blocks,
-      outline: parsed.outline,
-      word_count: wordCountOf(raw),
-      suggestions: resolveSuggestionsList(raw, parsed, suggestionsStore.suggestions),
-      notes: notesStore.notes,
-      tasks: tasksStore.tasks,
-    };
+  const docEntry = readParsedDocCached(docPath);
+  if (!isBaselineUpToDateCached(docEntry.file, docEntry.sha256)) {
+    await withDocLock(docPath, () => {
+      const fresh = readDiskDoc(docPath);
+      recordBaselineUnlocked(fresh.file, fresh.raw, 'open');
+    });
+  }
+  const finalDoc = readParsedDocCached(docPath);
+  const suggestions = getResolvedSuggestionsCached(finalDoc);
+  const { store: notesStore } = readStoreCached(notesPathFor(finalDoc.file), NOTES_CONTRACT, finalDoc.file, 'notes');
+  const { store: tasksStore } = readStoreCached(tasksPathFor(finalDoc.file), TASKS_CONTRACT, finalDoc.file, 'tasks');
+  return {
+    ok: true,
+    path: finalDoc.file,
+    content: finalDoc.raw,
+    sha256: finalDoc.sha256,
+    frontmatter: structuredClone(finalDoc.parsed.frontmatter),
+    blocks: structuredClone(finalDoc.parsed.blocks),
+    outline: structuredClone(finalDoc.parsed.outline),
+    word_count: { ...finalDoc.wordCount },
+    suggestions,
+    notes: structuredClone(notesStore.notes),
+    tasks: structuredClone(tasksStore.tasks),
+  };
+}
+
+function normalizeSuggestionOps(suggestionOps) {
+  if (suggestionOps === null || suggestionOps === undefined) return [];
+  if (!Array.isArray(suggestionOps)) {
+    fail('sync_request', 'suggestion_ops must be an array');
+  }
+  return suggestionOps.map((op) => {
+    if (!op || typeof op !== 'object' || typeof op.id !== 'string' || !op.id.trim()) {
+      fail('suggest_request', 'Each suggestion_ops entry requires a non-empty string id');
+    }
+    if (!VALID_SUGGESTION_OP_STATUSES.has(op.status)) {
+      fail('suggest_decision', `Invalid suggestion_ops status: ${JSON.stringify(op.status)}`);
+    }
+    return { id: op.id.trim(), status: op.status };
   });
 }
 
-export async function syncDocument(docPath, { content, base_sha256 = null } = {}) {
+function summarizeVersion(raw) {
+  const text = typeof raw === 'string' ? raw : '';
+  const wc = wordCountOf(text);
+  const lines = text.split(/\r?\n/);
+  let start = 0;
+  if (lines[0]?.trim() === '---') {
+    const end = lines.findIndex((line, i) => i > 0 && line.trim() === '---');
+    if (end > 0) start = end + 1;
+  }
+  const body = lines.slice(start);
+  const firstLine = body.find((line) => line.trim() && !/^#{1,6}(?:\s|$)/.test(line))
+    ?? body.find((line) => line.trim())
+    ?? '';
+  const preview = firstLine.replace(/^#+\s*/, '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  return {
+    word_count: wc.words,
+    chars: wc.chars,
+    preview,
+  };
+}
+
+export async function syncDocument(
+  docPath,
+  { content, base_sha256 = null, base_sha = null, force = false, compare = false, suggestion_ops = null } = {},
+) {
   if (typeof content !== 'string') fail('sync_request', 'sync requires string content');
+  const normalizedOps = normalizeSuggestionOps(suggestion_ops);
+  const baseSha = base_sha256 ?? base_sha ?? null;
+  const forceOverwrite = Boolean(force);
+  const compareMode = Boolean(compare) && !forceOverwrite;
   return withDocLock(docPath, () => {
     const { file, raw: diskRaw, sha256: diskSha } = readDiskDoc(docPath);
-    const baseRaw = findBaselineRaw(file, base_sha256, diskRaw);
-    const merged = mergeDocuments({ baseRaw, diskRaw, editorRaw: content });
 
-    let createdSuggestions = [];
-    if (merged.conflicts.length > 0) {
-      const store = readStore(suggestionsPathFor(file), SUGGESTIONS_CONTRACT, file, 'suggestions');
-      const mergedParsed = parseDocument(merged.content);
-      for (const conflict of merged.conflicts) {
-        const rec = buildSuggestionRecord(merged.content, mergedParsed, conflict);
-        store.suggestions.push(rec);
+    if (compareMode) {
+      const suggestionsStore = readStore(suggestionsPathFor(file), SUGGESTIONS_CONTRACT, file, 'suggestions');
+      recordBaselineUnlocked(file, diskRaw, 'sync_compare');
+      const finalParsed = parseDocument(diskRaw);
+      const { conflicts: rawConflicts } = compareDocuments({ diskRaw, editorRaw: content });
+      let suggestionsMutated = false;
+      const createdSuggestions = [];
+      for (const conflict of rawConflicts) {
+        const rec = buildSuggestionRecord(diskRaw, finalParsed, conflict);
+        suggestionsStore.suggestions.push(rec);
         createdSuggestions.push(rec);
+        suggestionsMutated = true;
       }
-      writeStore(suggestionsPathFor(file), store);
+      if (suggestionsMutated) {
+        writeStore(suggestionsPathFor(file), suggestionsStore);
+      }
+      return {
+        ok: true,
+        compared: true,
+        path: file,
+        content: diskRaw,
+        sha256: diskSha,
+        doc_sha: diskSha,
+        content_changed: false,
+        merged: false,
+        conflicts: createdSuggestions,
+        suggestions_mutated: suggestionsMutated,
+        blocks: finalParsed.blocks,
+        outline: finalParsed.outline,
+        word_count: wordCountOf(diskRaw),
+        suggestions: resolveSuggestionsList(diskRaw, finalParsed, suggestionsStore.suggestions),
+      };
     }
 
-    if (merged.content !== diskRaw) {
+    let baseRaw;
+    if (forceOverwrite || content === diskRaw || baseSha === diskSha) {
+      baseRaw = diskRaw;
+    } else if (!baseSha) {
+      const data = readBaselineData(file);
+      const cur = data.current_sha256 ? lookupBaselineRaw(file, data.current_sha256) : { found: false, raw: null };
+      baseRaw = cur.found ? cur.raw : diskRaw;
+    } else {
+      const hit = lookupBaselineRaw(file, baseSha);
+      if (!hit.found) {
+        return {
+          ok: false,
+          status: 'baseline_missing',
+          code: 'baseline_missing',
+          error: '外部文档已发生较大变更，未找到同步基线；请选择覆盖磁盘版本、重新加载磁盘版本或保留对比处理',
+          path: file,
+          disk_sha: diskSha,
+          base_sha: baseSha,
+          disk_content: diskRaw,
+          word_count: wordCountOf(diskRaw),
+          disk_summary: summarizeVersion(diskRaw),
+          editor_summary: summarizeVersion(content),
+        };
+      }
+      baseRaw = hit.raw;
+    }
+
+    const suggestionsStore = readStore(suggestionsPathFor(file), SUGGESTIONS_CONTRACT, file, 'suggestions');
+
+    // Validate suggestion_ops kind constraints BEFORE mutating .md or suggestions.json (all-or-nothing atomicity)
+    if (normalizedOps.length > 0) {
+      for (const op of normalizedOps) {
+        const target = suggestionsStore.suggestions.find((s) => s.id === op.id);
+        if (!target) continue;
+        if (op.status === 'accepted' && target.kind !== 'replace') {
+          fail('suggest_kind', 'Only replace suggestions can be accepted as text edits');
+        }
+        if (op.status === 'checked' && target.kind !== 'flag') {
+          fail('suggest_kind', 'Only flag suggestions can be marked checked');
+        }
+      }
+    }
+
+    const merged = mergeDocuments({ baseRaw, diskRaw, editorRaw: content });
+    const contentChanged = merged.content !== diskRaw;
+
+    if (contentChanged) {
       archiveVersion(file, { raw: diskRaw, operation: 'sync' });
       atomicWrite(file, merged.content);
     }
-    recordBaselineUnlocked(file, merged.content);
+    recordBaselineUnlocked(file, merged.content, forceOverwrite ? 'sync_force' : 'sync');
 
     const finalParsed = parseDocument(merged.content);
-    const suggestionsStore = readStore(suggestionsPathFor(file), SUGGESTIONS_CONTRACT, file, 'suggestions');
+    let suggestionsMutated = false;
+    const createdSuggestions = [];
+    if (merged.conflicts.length > 0) {
+      for (const conflict of merged.conflicts) {
+        const rec = buildSuggestionRecord(merged.content, finalParsed, conflict);
+        suggestionsStore.suggestions.push(rec);
+        createdSuggestions.push(rec);
+      }
+      suggestionsMutated = true;
+    }
+
+    const appliedSuggestionOps = [];
+    if (normalizedOps.length > 0) {
+      const nowIso = new Date().toISOString();
+      for (const op of normalizedOps) {
+        const target = suggestionsStore.suggestions.find((s) => s.id === op.id);
+        if (!target) continue;
+        let nextStatus = op.status;
+        if (op.status === 'pending') {
+          const res = resolveAnchor(merged.content, target.anchor, finalParsed);
+          nextStatus = res.status === 'resolved' ? 'pending' : 'stale';
+        }
+        if (target.status !== nextStatus) {
+          target.status = nextStatus;
+          target.updated_at = nowIso;
+          suggestionsMutated = true;
+        }
+        appliedSuggestionOps.push({ id: target.id, status: target.status });
+      }
+    }
+
+    if (suggestionsMutated) {
+      writeStore(suggestionsPathFor(file), suggestionsStore);
+    }
+
+    const nextSha = sha256(merged.content);
     return {
       ok: true,
       path: file,
       content: merged.content,
-      sha256: sha256(merged.content),
+      sha256: nextSha,
+      doc_sha: nextSha,
+      content_changed: contentChanged,
       merged: merged.merged,
+      ...(forceOverwrite ? { forced: true } : {}),
       conflicts: createdSuggestions,
+      ...(appliedSuggestionOps.length > 0 ? { applied_suggestion_ops: appliedSuggestionOps } : {}),
+      suggestions_mutated: suggestionsMutated,
       blocks: finalParsed.blocks,
       outline: finalParsed.outline,
       word_count: wordCountOf(merged.content),
@@ -266,7 +574,7 @@ export async function restoreHistoryVersion(docPath, { id } = {}) {
       archiveVersion(file, { raw: diskRaw, operation: 'restore' });
       atomicWrite(file, target.raw);
     }
-    recordBaselineUnlocked(file, target.raw);
+    recordBaselineUnlocked(file, target.raw, 'restore');
     const parsed = parseDocument(target.raw);
     const suggestionsStore = readStore(suggestionsPathFor(file), SUGGESTIONS_CONTRACT, file, 'suggestions');
     return {
@@ -321,16 +629,12 @@ export async function pushSuggestions(docPath, input) {
 }
 
 export async function listSuggestions(docPath) {
-  return withDocLock(docPath, () => {
-    const { file, raw, sha256: digest } = readDiskDoc(docPath);
-    const parsed = parseDocument(raw);
-    const store = readStore(suggestionsPathFor(file), SUGGESTIONS_CONTRACT, file, 'suggestions');
-    return {
-      ok: true,
-      sha256: digest,
-      suggestions: resolveSuggestionsList(raw, parsed, store.suggestions),
-    };
-  });
+  const docEntry = readParsedDocCached(docPath);
+  return {
+    ok: true,
+    sha256: docEntry.sha256,
+    suggestions: getResolvedSuggestionsCached(docEntry),
+  };
 }
 
 export async function decideSuggestion(docPath, { id, decision, apply = true } = {}) {
@@ -365,7 +669,7 @@ export async function decideSuggestion(docPath, { id, decision, apply = true } =
         if (nextRaw !== diskRaw) {
           archiveVersion(file, { raw: diskRaw, operation: 'suggest_accept' });
           atomicWrite(file, nextRaw);
-          recordBaselineUnlocked(file, nextRaw);
+          recordBaselineUnlocked(file, nextRaw, 'suggest_accept');
         }
         appliedEdit = true;
       }
@@ -457,7 +761,7 @@ export async function acceptAllSuggestions(docPath, { ids = null, apply = true }
     if (appliedIds.length > 0 && nextRaw !== diskRaw) {
       archiveVersion(file, { raw: diskRaw, operation: 'suggest_accept_all' });
       atomicWrite(file, nextRaw);
-      recordBaselineUnlocked(file, nextRaw);
+      recordBaselineUnlocked(file, nextRaw, 'suggest_accept_all');
     }
     writeStore(suggestionsPathFor(file), store);
 
@@ -477,16 +781,11 @@ export async function acceptAllSuggestions(docPath, { ids = null, apply = true }
 // ───────────── Notes ─────────────
 
 export async function listNotes(docPath) {
-  return withDocLock(docPath, () => {
-    const { file, raw } = readDiskDoc(docPath);
-    const parsed = parseDocument(raw);
-    const store = readStore(notesPathFor(file), NOTES_CONTRACT, file, 'notes');
-    const notes = store.notes.map((n) => ({
-      ...n,
-      resolved: n.scope === 'doc' ? { status: 'doc', from: null, to: null, tier: 1, confidence: 1 } : resolveAnchor(raw, n.anchor, parsed),
-    }));
-    return { ok: true, notes };
-  });
+  const docEntry = readParsedDocCached(docPath);
+  return {
+    ok: true,
+    notes: getResolvedNotesCached(docEntry),
+  };
 }
 
 export async function addNote(docPath, { text, scope = 'fragment', anchor = null, from = null, to = null } = {}) {
@@ -513,6 +812,92 @@ export async function addNote(docPath, { text, scope = 'fragment', anchor = null
   });
 }
 
+function formatNotesTaskSummary(items) {
+  return items
+    .map((item, i) => `${i + 1}. [${item.scope === 'doc' ? '整篇' : (item.anchor?.exact?.slice(0, 24) || '片段')}] ${item.text}`)
+    .join('\n');
+}
+
+function buildLockedNoteReceipt(note, linkedTask) {
+  return {
+    ok: false,
+    code: 'note_locked',
+    error: '该批注正在由对话处理中，暂不可修改、撤回或删除',
+    details: {
+      note_id: note.id,
+      task_id: linkedTask.id,
+      task_status: linkedTask.status,
+    },
+  };
+}
+
+function removeNoteFromPendingTask(tasksStore, linkedTask, noteId, nowIso) {
+  const prevItems = Array.isArray(linkedTask.items) ? linkedTask.items : [];
+  linkedTask.items = prevItems.filter((item) => item.note_id !== noteId);
+  let taskCancelled = false;
+  if (linkedTask.items.length === 0) {
+    linkedTask.status = 'cancelled';
+    linkedTask.text = '';
+    linkedTask.cancelled_at = nowIso;
+    taskCancelled = true;
+  } else {
+    linkedTask.text = formatNotesTaskSummary(linkedTask.items);
+  }
+  return { taskCancelled, tasksStore };
+}
+
+export async function updateNote(docPath, { id, text } = {}) {
+  if (!id || typeof id !== 'string') fail('note_id', 'Note id is required');
+  if (typeof text !== 'string' || !text.trim()) fail('note_text', 'Note text cannot be empty');
+  const nextText = text.trim();
+  return withDocLock(docPath, () => {
+    const { file } = readDiskDoc(docPath);
+    const store = readStore(notesPathFor(file), NOTES_CONTRACT, file, 'notes');
+    const note = store.notes.find((n) => n.id === id);
+    if (!note) fail('note_missing', `Note not found: ${id}`);
+    if (note.status === 'handled') {
+      fail('note_state', 'Handled notes must be reopened before editing');
+    }
+
+    const nowIso = new Date().toISOString();
+    if (note.status === 'submitted' && note.task_id) {
+      const tasksStore = readStore(tasksPathFor(file), TASKS_CONTRACT, file, 'tasks');
+      const linkedTask = tasksStore.tasks.find((t) => t.id === note.task_id);
+      if (linkedTask?.status === 'claimed') {
+        return buildLockedNoteReceipt(note, linkedTask);
+      }
+      if (linkedTask && linkedTask.status !== 'pending') {
+        fail('note_state', `Submitted note task is ${linkedTask.status} and cannot be edited directly`);
+      }
+      note.text = nextText;
+      note.updated_at = nowIso;
+      if (linkedTask?.status === 'pending') {
+        const items = Array.isArray(linkedTask.items) ? linkedTask.items : [];
+        for (const item of items) {
+          if (item.note_id === note.id) item.text = nextText;
+        }
+        linkedTask.text = formatNotesTaskSummary(items);
+        writeStore(tasksPathFor(file), tasksStore);
+        writeStore(notesPathFor(file), store);
+        return {
+          ok: true,
+          note,
+          notes: store.notes,
+          task_updated: true,
+          task_id: linkedTask.id,
+          task: linkedTask,
+          tasks: tasksStore.tasks,
+        };
+      }
+    }
+
+    note.text = nextText;
+    note.updated_at = nowIso;
+    writeStore(notesPathFor(file), store);
+    return { ok: true, note, notes: store.notes, task_updated: false };
+  });
+}
+
 export async function deleteNote(docPath, { id } = {}) {
   if (!id) fail('note_id', 'Note id is required');
   return withDocLock(docPath, () => {
@@ -520,9 +905,35 @@ export async function deleteNote(docPath, { id } = {}) {
     const store = readStore(notesPathFor(file), NOTES_CONTRACT, file, 'notes');
     const idx = store.notes.findIndex((n) => n.id === id);
     if (idx === -1) fail('note_missing', `Note not found: ${id}`);
+    const target = store.notes[idx];
+    const nowIso = new Date().toISOString();
+
+    let taskUpdated = false;
+    let taskCancelled = false;
+    let linkedTask = null;
+    let tasksStore = null;
+    if (target.status === 'submitted' && target.task_id) {
+      tasksStore = readStore(tasksPathFor(file), TASKS_CONTRACT, file, 'tasks');
+      linkedTask = tasksStore.tasks.find((t) => t.id === target.task_id);
+      if (linkedTask?.status === 'claimed') {
+        return buildLockedNoteReceipt(target, linkedTask);
+      }
+      if (linkedTask?.status === 'pending') {
+        ({ taskCancelled } = removeNoteFromPendingTask(tasksStore, linkedTask, target.id, nowIso));
+        writeStore(tasksPathFor(file), tasksStore);
+        taskUpdated = true;
+      }
+    }
+
     const [removed] = store.notes.splice(idx, 1);
     writeStore(notesPathFor(file), store);
-    return { ok: true, deleted: removed, notes: store.notes };
+    return {
+      ok: true,
+      deleted: removed,
+      notes: store.notes,
+      task_updated: taskUpdated,
+      ...(taskUpdated ? { task_id: linkedTask.id, task_cancelled: taskCancelled, task: linkedTask, tasks: tasksStore.tasks } : {}),
+    };
   });
 }
 
@@ -533,15 +944,41 @@ export async function reopenNote(docPath, { id } = {}) {
     const store = readStore(notesPathFor(file), NOTES_CONTRACT, file, 'notes');
     const note = store.notes.find((n) => n.id === id);
     if (!note) fail('note_missing', `Note not found: ${id}`);
+    const nowIso = new Date().toISOString();
+    const prevTaskId = note.task_id;
+
+    let taskUpdated = false;
+    let taskCancelled = false;
+    let linkedTask = null;
+    let tasksStore = null;
+    if (note.status === 'submitted' && prevTaskId) {
+      tasksStore = readStore(tasksPathFor(file), TASKS_CONTRACT, file, 'tasks');
+      linkedTask = tasksStore.tasks.find((t) => t.id === prevTaskId);
+      if (linkedTask?.status === 'claimed') {
+        return buildLockedNoteReceipt(note, linkedTask);
+      }
+      if (linkedTask?.status === 'pending') {
+        ({ taskCancelled } = removeNoteFromPendingTask(tasksStore, linkedTask, note.id, nowIso));
+        writeStore(tasksPathFor(file), tasksStore);
+        taskUpdated = true;
+      }
+    }
+
     note.status = 'draft';
     note.task_id = null;
-    note.updated_at = new Date().toISOString();
+    note.updated_at = nowIso;
     writeStore(notesPathFor(file), store);
-    return { ok: true, note, notes: store.notes };
+    return {
+      ok: true,
+      note,
+      notes: store.notes,
+      task_updated: taskUpdated,
+      ...(taskUpdated ? { task_id: prevTaskId, task_cancelled: taskCancelled, task: linkedTask, tasks: tasksStore.tasks } : {}),
+    };
   });
 }
 
-// ───────────── Unified Tasks (notes / cmdk / flag_verify) ─────────────
+// ───────────── Unified Tasks (notes / flag_verify; legacy cmdk read-compatible) ─────────────
 
 function createTaskRecord({ file, digest, kind, priority, sessionId, text, items = [], anchor = null }) {
   const nowIso = new Date().toISOString();
@@ -578,7 +1015,7 @@ export async function submitNotes(docPath, { sessionId = null } = {}) {
       anchor: n.anchor,
       resolved: n.scope === 'doc' ? null : resolveAnchor(raw, n.anchor, parsed),
     }));
-    const summaryText = drafts.map((n, i) => `${i + 1}. [${n.scope === 'doc' ? '整篇' : (n.anchor?.exact?.slice(0, 24) || '片段')}] ${n.text}`).join('\n');
+    const summaryText = formatNotesTaskSummary(items);
     const task = createTaskRecord({
       file,
       digest,
@@ -600,31 +1037,6 @@ export async function submitNotes(docPath, { sessionId = null } = {}) {
     writeStore(notesPathFor(file), notesStore);
 
     return { ok: true, task, notes: notesStore.notes };
-  });
-}
-
-export async function dispatchCmdk(docPath, { prompt, anchor = null, from = null, to = null, sessionId = null } = {}) {
-  if (typeof prompt !== 'string' || !prompt.trim()) fail('cmdk_prompt', 'Cmd+K prompt cannot be empty');
-  return withDocLock(docPath, () => {
-    const { file, raw, sha256: digest } = readDiskDoc(docPath);
-    const parsed = parseDocument(raw);
-    const resolvedAnchor = (anchor || (Number.isInteger(from) && Number.isInteger(to)))
-      ? normalizeAnchorInput(raw, parsed, anchor, from, to)
-      : null;
-    const tasksStore = readStore(tasksPathFor(file), TASKS_CONTRACT, file, 'tasks');
-    const task = createTaskRecord({
-      file,
-      digest,
-      kind: 'cmdk',
-      priority: 'high',
-      sessionId,
-      text: prompt.trim(),
-      anchor: resolvedAnchor,
-      items: resolvedAnchor ? [{ anchor: resolvedAnchor, prompt: prompt.trim() }] : [],
-    });
-    tasksStore.tasks.push(task);
-    writeStore(tasksPathFor(file), tasksStore);
-    return { ok: true, task };
   });
 }
 
@@ -666,20 +1078,61 @@ export async function dispatchFlags(docPath, { ids = null, sessionId = null } = 
 }
 
 export async function listTasks(docPath, { status = null } = {}) {
-  return withDocLock(docPath, () => {
-    const file = canonicalDocPath(docPath);
-    const store = readStore(tasksPathFor(file), TASKS_CONTRACT, file, 'tasks');
-    const tasks = status ? store.tasks.filter((t) => t.status === status) : store.tasks;
-    return { ok: true, tasks };
-  });
+  const file = canonicalDocPath(docPath);
+  const { store } = readStoreCached(tasksPathFor(file), TASKS_CONTRACT, file, 'tasks');
+  const filtered = status ? store.tasks.filter((t) => t.status === status) : store.tasks;
+  return { ok: true, tasks: structuredClone(filtered) };
+}
+
+const UNBOUND_PLACEHOLDER_SESSION_RE = /^(?:local-\d+|planners-note\/.+)$/;
+
+function normalizeSessionId(sessionId) {
+  return (typeof sessionId === 'string' && sessionId.trim()) ? sessionId.trim() : null;
+}
+
+function normalizeTaskSessionId(sessionId) {
+  const sid = normalizeSessionId(sessionId);
+  if (!sid || UNBOUND_PLACEHOLDER_SESSION_RE.test(sid)) return null;
+  return sid;
+}
+
+function activeLeaseSession(file) {
+  const lease = readJsonSafe(leasePathFor(file), null);
+  if (!lease || lease.status === 'superseded') return null;
+  const sid = normalizeSessionId(lease.session_id);
+  if (!sid) return null;
+  return {
+    sessionId: sid,
+    bound: lease.require_token !== false && Boolean(lease.bind_token),
+  };
+}
+
+/**
+ * Pure eligibility predicate shared by `wait.mjs` lock-free pre-check and locked queue consumers:
+ * - Unbound offline tasks (`!task.session_id` or unbound placeholder `local-<pid>` / `planners-note/<bucket>`)
+ *   are ALWAYS eligible for adoption by any active session.
+ * - Explicitly bound tasks are ONLY eligible when `sessionId` matches (or no session filter applies).
+ */
+export function isTaskEligibleForSession(task, sessionId = null) {
+  if (!task || task.status !== 'pending') return false;
+  const taskSid = normalizeTaskSessionId(task.session_id);
+  const callerSid = normalizeSessionId(sessionId);
+  if (!taskSid) return true;
+  if (!callerSid) return true;
+  return taskSid === callerSid;
 }
 
 export async function takeNextTask(docPath, { sessionId = null } = {}) {
   return withDocLock(docPath, () => {
     const file = canonicalDocPath(docPath);
     const store = readStore(tasksPathFor(file), TASKS_CONTRACT, file, 'tasks');
+    const explicitSid = normalizeSessionId(sessionId);
+    const leaseInfo = explicitSid ? null : activeLeaseSession(file);
+    const filterSid = explicitSid ?? (leaseInfo?.bound ? leaseInfo.sessionId : null);
+    const adoptSid = explicitSid ?? (leaseInfo?.bound ? leaseInfo.sessionId : null);
+
     const pending = store.tasks
-      .filter((t) => t.status === 'pending' && (!t.session_id || !sessionId || t.session_id === sessionId))
+      .filter((t) => isTaskEligibleForSession(t, filterSid))
       .sort((a, b) => {
         const pa = a.priority === 'high' ? 0 : 1;
         const pb = b.priority === 'high' ? 0 : 1;
@@ -688,6 +1141,9 @@ export async function takeNextTask(docPath, { sessionId = null } = {}) {
       });
     const next = pending[0];
     if (!next) return { ok: true, task: null };
+    if (!normalizeTaskSessionId(next.session_id) && adoptSid) {
+      next.session_id = adoptSid;
+    }
     next.status = 'claimed';
     next.claimed_at = new Date().toISOString();
     writeStore(tasksPathFor(file), store);
@@ -702,6 +1158,7 @@ export async function claimTask(docPath, { task_id } = {}) {
     const store = readStore(tasksPathFor(file), TASKS_CONTRACT, file, 'tasks');
     const task = store.tasks.find((t) => t.id === task_id);
     if (!task) fail('task_missing', `Task not found: ${task_id}`);
+    if (task.status === 'cancelled') fail('task_cancelled', `Task is cancelled: ${task_id}`);
     task.status = 'claimed';
     task.claimed_at = new Date().toISOString();
     writeStore(tasksPathFor(file), store);
@@ -741,27 +1198,32 @@ export async function completeTask(docPath, { task_id, summary = null } = {}) {
   });
 }
 
-/** Used by event-driven `wait` to consume & ack a pending task without claiming/mutating status yet. */
-export async function consumePendingWaiterTask(docPath, { sessionId = null, startedAt = null } = {}) {
+/**
+ * Used by event-driven `wait` to consume & ack a pending task without claiming/mutating status yet.
+ * Unbound offline tasks (`session_id: null`) are unconditionally adopted by the active waiter session
+ * regardless of creation timestamp (fixes CE-12 starvation); tasks explicitly bound to another session
+ * remain strictly isolated.
+ */
+export async function consumePendingWaiterTask(docPath, { sessionId = null } = {}) {
   return withDocLock(docPath, () => {
     const file = canonicalDocPath(docPath);
     const store = readStore(tasksPathFor(file), TASKS_CONTRACT, file, 'tasks');
+    const callerSid = normalizeSessionId(sessionId);
     const pending = store.tasks
-      .filter((t) => t.status === 'pending' && !t.acked_by_waiter)
+      .filter((t) => !t.acked_by_waiter && isTaskEligibleForSession(t, callerSid))
       .sort((a, b) => {
         const pa = a.priority === 'high' ? 0 : 1;
         const pb = b.priority === 'high' ? 0 : 1;
         if (pa !== pb) return pa - pb;
         return String(a.created_at).localeCompare(String(b.created_at));
       });
-    for (const task of pending) {
-      const targetsSession = task.session_id ? task.session_id === sessionId : false;
-      const arrivedAfterStart = Boolean(startedAt && task.created_at && task.created_at >= startedAt);
-      if (!targetsSession && !arrivedAfterStart && sessionId) continue;
-      task.acked_by_waiter = true;
-      writeStore(tasksPathFor(file), store);
-      return task;
+    const task = pending[0];
+    if (!task) return null;
+    if (!normalizeTaskSessionId(task.session_id) && callerSid) {
+      task.session_id = callerSid;
     }
-    return null;
+    task.acked_by_waiter = true;
+    writeStore(tasksPathFor(file), store);
+    return task;
   });
 }

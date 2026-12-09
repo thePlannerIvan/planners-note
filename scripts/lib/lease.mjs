@@ -1,16 +1,33 @@
 /**
- * Strict single-document active session lease (`planners-note-lease/1`).
- * ALL reads, acquisitions, verifications, heartbeats, and releases execute inside `withDocLock`
- * so heartbeat renewals can never overwrite a concurrent session takeover.
+ * Strict single-document Session Lease (`planners-note-lease/1`) split from
+ * Waiter Presence (`planners-note-presence/1`):
+ *
+ * - Session Lease (`lease.json`): ownership & anti-crosstalk credential.
+ *   Valid indefinitely once bound until explicitly superseded by another session
+ *   (NO 5s fake TTL, NO idle expiration).
+ * - Waiter Presence (`presence.json`): live `wait` listener online status.
+ *   Written ONLY on real online/offline transitions with OS PID liveness fallback
+ *   so crashed waiters honestly report offline without periodic heartbeat disk writes.
+ * - All mutating transitions execute inside `withDocLock` so concurrent heartbeats
+ *   or releases can never clobber a session takeover.
  */
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
-import { readJsonSafe, stateDirFor, withDocLock, writeJsonAtomic } from './doc-io.mjs';
+import {
+  isPidAlive,
+  readJsonCached,
+  readJsonSafe,
+  sha256,
+  stateDirFor,
+  withDocLock,
+  writeJsonAtomic,
+} from './doc-io.mjs';
+
+export { isPidAlive };
 
 export const LEASE_CONTRACT = 'planners-note-lease/1';
+export const PRESENCE_CONTRACT = 'planners-note-presence/1';
 export const LEASE_RUNTIMES = ['antigravity', 'dsh', 'local'];
-export const DEFAULT_HEARTBEAT_MS = 3000;
-export const DEFAULT_LEASE_TTL_MS = 5000;
 
 const fail = (code, message, details = null) => {
   const err = Error(message);
@@ -20,6 +37,7 @@ const fail = (code, message, details = null) => {
 };
 
 export const leasePathFor = (docPath) => join(stateDirFor(docPath), 'lease.json');
+export const presencePathFor = (docPath) => join(stateDirFor(docPath), 'presence.json');
 export const leaseHistoryPathFor = (docPath) => join(stateDirFor(docPath), 'lease-history.json');
 
 export function sessionShortOf(sessionId) {
@@ -27,8 +45,13 @@ export function sessionShortOf(sessionId) {
   return text ? text.slice(0, 8) : '';
 }
 
-function readSupersededHistory(docPath) {
-  const data = readJsonSafe(leaseHistoryPathFor(docPath), null);
+function tokenHashOf(bindToken) {
+  return bindToken ? sha256(String(bindToken)) : null;
+}
+
+function readSupersededHistory(docPath, { cached = false } = {}) {
+  const path = leaseHistoryPathFor(docPath);
+  const data = cached ? readJsonCached(path, null).data : readJsonSafe(path, null);
   return Array.isArray(data?.superseded) ? data.superseded : [];
 }
 
@@ -48,8 +71,8 @@ function recordSuperseded(docPath, prev, takenBy, nowIso) {
   });
 }
 
-function findSuperseded(docPath, { sessionId = null, bindToken = null } = {}) {
-  const history = readSupersededHistory(docPath);
+function findSuperseded(docPath, { sessionId = null, bindToken = null, cached = false } = {}) {
+  const history = readSupersededHistory(docPath, { cached });
   for (let i = history.length - 1; i >= 0; i -= 1) {
     const entry = history[i];
     if (bindToken && entry.bind_token === bindToken) return entry;
@@ -58,7 +81,16 @@ function findSuperseded(docPath, { sessionId = null, bindToken = null } = {}) {
   return null;
 }
 
-function computeView(lease, { now = () => Date.now() } = {}) {
+function buildOfflineWaiter(presence = null) {
+  return {
+    online: false,
+    pid: null,
+    started_at: null,
+    updated_at: presence?.updated_at ?? null,
+  };
+}
+
+function computeView(lease, presence = null, { isPidAlive: checkPid = isPidAlive } = {}) {
   if (!lease) {
     return {
       contract: LEASE_CONTRACT,
@@ -69,51 +101,108 @@ function computeView(lease, { now = () => Date.now() } = {}) {
       runtime: null,
       status: 'unbound',
       waiter_online: false,
+      waiter: buildOfflineWaiter(presence),
       offline_reason: 'waiter_offline',
       lease_expires_at: null,
       owner_pid: null,
+      acquired_at: null,
       updated_at: null,
     };
   }
+
   if (lease.require_token === false || !lease.bind_token) {
     return {
-      ...lease,
+      contract: lease.contract ?? LEASE_CONTRACT,
+      session_id: lease.session_id ?? null,
+      bind_token: null,
+      require_token: false,
+      runtime: lease.runtime ?? 'local',
+      owner_pid: lease.owner_pid ?? null,
+      acquired_at: lease.acquired_at ?? lease.updated_at ?? null,
+      updated_at: lease.updated_at ?? null,
       bound: false,
       requires_token: false,
       session_short: sessionShortOf(lease.session_id),
       status: lease.status === 'superseded' ? 'superseded' : 'unbound',
       waiter_online: false,
+      waiter: buildOfflineWaiter(presence),
       offline_reason: 'waiter_offline',
+      lease_expires_at: null,
     };
   }
-  const nowMs = now();
-  const leaseExpMs = Date.parse(lease.lease_expires_at);
-  const expired = Number.isFinite(leaseExpMs) ? nowMs > leaseExpMs : true;
-  const waiterExpMs = lease.waiter_expires_at ? Date.parse(lease.waiter_expires_at) : NaN;
-  const waiterExpired = Number.isFinite(waiterExpMs) ? nowMs > waiterExpMs : false;
-  const effectiveStatus = lease.status === 'superseded' ? 'superseded' : (expired ? 'expired' : 'active');
-  const waiterOnline = effectiveStatus === 'active' && Boolean(lease.waiter_active) && !waiterExpired;
-  const offlineReason = waiterOnline ? null : (effectiveStatus === 'expired' || waiterExpired ? 'lease_expired' : 'waiter_offline');
+
+  // Session Lease NEVER expires on idle timeout; only explicit takeover transitions to superseded.
+  const effectiveStatus = lease.status === 'superseded' ? 'superseded' : 'active';
+  const expectedTokenHash = tokenHashOf(lease.bind_token);
+  const presenceMatches = Boolean(
+    effectiveStatus === 'active'
+    && presence?.online === true
+    && presence.session_id === lease.session_id
+    && presence.bind_token_hash === expectedTokenHash,
+  );
+  const pidAlive = presenceMatches
+    ? (Number.isInteger(presence.waiter_pid) && presence.waiter_pid > 0 ? Boolean(checkPid(presence.waiter_pid)) : true)
+    : false;
+  const waiterOnline = presenceMatches && pidAlive;
+
   return {
-    ...lease,
+    contract: lease.contract ?? LEASE_CONTRACT,
+    session_id: lease.session_id,
+    bind_token: lease.bind_token,
+    require_token: true,
+    runtime: lease.runtime ?? 'local',
+    owner_pid: lease.owner_pid ?? null,
+    acquired_at: lease.acquired_at ?? lease.updated_at ?? null,
+    updated_at: lease.updated_at ?? null,
     bound: true,
     requires_token: true,
     session_short: sessionShortOf(lease.session_id),
     status: effectiveStatus,
     waiter_online: waiterOnline,
-    offline_reason: offlineReason,
+    waiter: waiterOnline
+      ? {
+        online: true,
+        pid: presence.waiter_pid ?? null,
+        started_at: presence.started_at ?? null,
+        updated_at: presence.updated_at ?? null,
+      }
+      : buildOfflineWaiter(presence),
+    offline_reason: waiterOnline
+      ? null
+      : (effectiveStatus === 'superseded' ? 'session_superseded' : 'waiter_offline'),
+    lease_expires_at: null,
   };
 }
 
-function verifyLeaseUnlocked(docPath, { sessionId = null, bindToken = null, allowUnbound = true, now = () => Date.now() } = {}) {
-  const current = readJsonSafe(leasePathFor(docPath), null);
+function readCurrentPair(docPath, { cached = false } = {}) {
+  const leaseFile = leasePathFor(docPath);
+  const presenceFile = presencePathFor(docPath);
+  if (cached) {
+    return {
+      current: readJsonCached(leaseFile, null).data,
+      presence: readJsonCached(presenceFile, null).data,
+    };
+  }
+  return {
+    current: readJsonSafe(leaseFile, null),
+    presence: readJsonSafe(presenceFile, null),
+  };
+}
+
+function verifyLeaseUnlocked(docPath, {
+  sessionId = null,
+  bindToken = null,
+  allowUnbound = true,
+  isPidAlive: checkPid = isPidAlive,
+} = {}) {
+  const { current, presence } = readCurrentPair(docPath);
   if (!current) {
     const old = (bindToken || sessionId) ? findSuperseded(docPath, { sessionId, bindToken }) : null;
     if (old) {
       fail('session_superseded', `Session superseded by ${old.taken_by}`, { taken_by: old.taken_by, session_id: old.session_id });
     }
     if (allowUnbound) {
-      return { ok: true, bound: false, lease: computeView(null, { now }) };
+      return { ok: true, bound: false, lease: computeView(null, presence, { isPidAlive: checkPid }) };
     }
     fail('lease_invalid', 'No active session lease on document');
   }
@@ -127,12 +216,12 @@ function verifyLeaseUnlocked(docPath, { sessionId = null, bindToken = null, allo
       if (sessionId && current.session_id !== sessionId) {
         fail('session_superseded', `Session superseded by ${current.session_id}`, { taken_by: current.session_id, session_id: sessionId });
       }
-      fail('lease_invalid', 'Session bind token invalid or expired', { current_session_id: current.session_id });
+      fail('lease_invalid', 'Session bind token invalid', { current_session_id: current.session_id });
     }
     if (!allowUnbound) {
       fail('lease_invalid', 'Document does not have a token-bound active session lease', { current_session_id: current.session_id });
     }
-    return { ok: true, bound: false, lease: computeView(current, { now }) };
+    return { ok: true, bound: false, lease: computeView(current, presence, { isPidAlive: checkPid }) };
   }
 
   const tokenMatches = Boolean(bindToken) && current.bind_token === bindToken;
@@ -145,27 +234,35 @@ function verifyLeaseUnlocked(docPath, { sessionId = null, bindToken = null, allo
     if (sessionId && current.session_id !== sessionId) {
       fail('session_superseded', `Session superseded by ${current.session_id}`, { taken_by: current.session_id, session_id: sessionId });
     }
-    fail('lease_invalid', 'Session bind token invalid or expired', { current_session_id: current.session_id });
+    fail('lease_invalid', 'Session bind token invalid', { current_session_id: current.session_id });
   }
 
-  return { ok: true, bound: true, lease: computeView(current, { now }) };
+  return { ok: true, bound: true, lease: computeView(current, presence, { isPidAlive: checkPid }) };
 }
 
-function readLeaseUnlocked(docPath, { sessionId = null, bindToken = null, now = () => Date.now() } = {}) {
-  const current = readJsonSafe(leasePathFor(docPath), null);
+function readLeaseUnlocked(docPath, {
+  sessionId = null,
+  bindToken = null,
+  isPidAlive: checkPid = isPidAlive,
+  cached = false,
+} = {}) {
+  const { current, presence } = readCurrentPair(docPath, { cached });
   if (bindToken || sessionId) {
-    const old = findSuperseded(docPath, { sessionId, bindToken });
+    const old = findSuperseded(docPath, { sessionId, bindToken, cached });
     if (old && (!current || (bindToken && current.bind_token !== bindToken) || (sessionId && current.session_id !== sessionId))) {
       return {
         contract: LEASE_CONTRACT,
         bound: true,
+        requires_token: true,
         session_id: old.session_id,
         session_short: sessionShortOf(old.session_id),
         runtime: old.runtime ?? 'local',
         status: 'superseded',
         taken_by: old.taken_by,
         waiter_online: false,
+        waiter: buildOfflineWaiter(null),
         offline_reason: 'session_superseded',
+        lease_expires_at: null,
         updated_at: old.superseded_at,
       };
     }
@@ -173,29 +270,33 @@ function readLeaseUnlocked(docPath, { sessionId = null, bindToken = null, now = 
       return {
         contract: LEASE_CONTRACT,
         bound: true,
+        requires_token: true,
         session_id: sessionId ?? current.session_id,
         session_short: sessionShortOf(sessionId ?? current.session_id),
         runtime: current.runtime,
         status: 'superseded',
         taken_by: current.session_id,
         waiter_online: false,
+        waiter: buildOfflineWaiter(null),
         offline_reason: 'session_superseded',
+        lease_expires_at: null,
         updated_at: current.updated_at,
       };
     }
   }
-  return computeView(current, { now });
+  return computeView(current, presence, { isPidAlive: checkPid });
 }
 
 export async function acquireLease(docPath, {
   sessionId = null,
   bindToken = null,
   runtime = 'local',
+  preserveRuntime = false,
   ownerPid = process.pid,
-  ttlMs = DEFAULT_LEASE_TTL_MS,
   waiter = false,
   requireToken = true,
   now = () => Date.now(),
+  isPidAlive: checkPid = isPidAlive,
 } = {}) {
   if (!LEASE_RUNTIMES.includes(runtime)) {
     fail('lease_runtime', `Unsupported lease runtime: ${runtime}`);
@@ -203,15 +304,23 @@ export async function acquireLease(docPath, {
   return withDocLock(docPath, () => {
     const nowMs = now();
     const nowIso = new Date(nowMs).toISOString();
-    const prev = readJsonSafe(leasePathFor(docPath), null);
+    const leaseFile = leasePathFor(docPath);
+    const presenceFile = presencePathFor(docPath);
+    const prev = readJsonSafe(leaseFile, null);
+    const prevPresence = readJsonSafe(presenceFile, null);
 
     const nextSessionId = (typeof sessionId === 'string' && sessionId.trim())
       ? sessionId.trim()
       : `sess-${randomBytes(4).toString('hex')}`;
 
-    const sameSession = prev && prev.session_id === nextSessionId;
-    const explicitNewToken = requireToken && typeof bindToken === 'string' && bindToken.trim()
-      && (!prev || bindToken.trim() !== prev.bind_token);
+    const sameSession = Boolean(prev && prev.session_id === nextSessionId);
+    const effectiveRuntime = (preserveRuntime && sameSession && prev?.runtime && LEASE_RUNTIMES.includes(prev.runtime))
+      ? prev.runtime
+      : runtime;
+    const explicitNewToken = Boolean(
+      requireToken && typeof bindToken === 'string' && bindToken.trim()
+      && (!prev || bindToken.trim() !== prev.bind_token),
+    );
     const nextBindToken = !requireToken
       ? null
       : ((typeof bindToken === 'string' && bindToken.trim())
@@ -229,29 +338,79 @@ export async function acquireLease(docPath, {
       };
     }
 
-    const expiresIso = new Date(nowMs + ttlMs).toISOString();
-    const keepWaiter = requireToken && (sameSession && !explicitNewToken && !waiter ? Boolean(prev?.waiter_active) : waiter);
-    const lease = {
-      contract: LEASE_CONTRACT,
-      session_id: nextSessionId,
-      bind_token: nextBindToken,
-      require_token: Boolean(requireToken),
-      runtime,
-      lease_expires_at: expiresIso,
-      owner_pid: ownerPid ?? process.pid,
-      status: 'active',
-      waiter_active: keepWaiter,
-      waiter_pid: keepWaiter ? (ownerPid ?? prev?.waiter_pid ?? process.pid) : null,
-      waiter_expires_at: keepWaiter ? (waiter ? expiresIso : (prev?.waiter_expires_at ?? expiresIso)) : null,
-      updated_at: nowIso,
-    };
+    const ownershipUnchanged = Boolean(
+      prev
+      && sameSession
+      && !explicitNewToken
+      && Boolean(prev.require_token) === Boolean(requireToken)
+      && prev.bind_token === nextBindToken
+      && prev.runtime === effectiveRuntime
+      && prev.status === 'active'
+      && !('lease_expires_at' in prev)
+      && !('waiter_active' in prev),
+    );
 
-    const path = leasePathFor(docPath);
-    writeJsonAtomic(path, lease);
+    const lease = ownershipUnchanged
+      ? prev
+      : {
+        contract: LEASE_CONTRACT,
+        session_id: nextSessionId,
+        bind_token: nextBindToken,
+        require_token: Boolean(requireToken),
+        runtime: effectiveRuntime,
+        owner_pid: (sameSession && prev?.owner_pid) ? prev.owner_pid : (ownerPid ?? process.pid),
+        status: 'active',
+        acquired_at: (sameSession && !explicitNewToken && prev?.acquired_at) ? prev.acquired_at : nowIso,
+        updated_at: nowIso,
+      };
+
+    if (!ownershipUnchanged) {
+      writeJsonAtomic(leaseFile, lease);
+    }
+
+    // Update Waiter Presence ONLY on real transition
+    let nextPresence = prevPresence;
+    const expectedHash = tokenHashOf(nextBindToken);
+    if (requireToken && waiter) {
+      const targetPid = ownerPid ?? process.pid;
+      const alreadySamePresence = Boolean(
+        prevPresence?.online === true
+        && prevPresence.session_id === nextSessionId
+        && prevPresence.bind_token_hash === expectedHash
+        && prevPresence.waiter_pid === targetPid,
+      );
+      if (!alreadySamePresence) {
+        nextPresence = {
+          contract: PRESENCE_CONTRACT,
+          online: true,
+          session_id: nextSessionId,
+          bind_token_hash: expectedHash,
+          waiter_pid: targetPid,
+          started_at: nowIso,
+          updated_at: nowIso,
+        };
+        writeJsonAtomic(presenceFile, nextPresence);
+      }
+    } else if (!sameSession || explicitNewToken || !requireToken) {
+      // Takeover / unbound transition clears any stale waiter presence from previous session
+      if (prevPresence?.online) {
+        nextPresence = {
+          contract: PRESENCE_CONTRACT,
+          online: false,
+          session_id: prevPresence.session_id ?? null,
+          bind_token_hash: null,
+          waiter_pid: null,
+          started_at: null,
+          updated_at: nowIso,
+        };
+        writeJsonAtomic(presenceFile, nextPresence);
+      }
+    }
+
     return {
       ok: true,
-      path,
-      lease: computeView(lease, { now: () => nowMs }),
+      path: leaseFile,
+      lease: computeView(lease, nextPresence, { isPidAlive: checkPid }),
       superseded,
     };
   });
@@ -261,67 +420,111 @@ export async function verifyLease(docPath, options = {}) {
   return withDocLock(docPath, () => verifyLeaseUnlocked(docPath, options));
 }
 
+/**
+ * Backward-compatible heartbeat / presence renewal:
+ * - Verifies active bound lease ownership (still rejects `session_superseded` / `lease_invalid`).
+ * - NEVER writes `lease.json` (Session Lease has no TTL).
+ * - For client/read-only heartbeats (`!waiter`): ZERO disk writes.
+ * - For waiter presence (`waiter: true`): writes `presence.json` ONLY when transitioning
+ *   from offline -> online or switching waiter PID; ZERO disk writes when unchanged.
+ */
 export async function renewLease(docPath, {
   sessionId = null,
   bindToken = null,
   ownerPid = null,
-  ttlMs = DEFAULT_LEASE_TTL_MS,
   waiter = false,
-  role = null,
   now = () => Date.now(),
+  isPidAlive: checkPid = isPidAlive,
 } = {}) {
   return withDocLock(docPath, () => {
-    const verified = verifyLeaseUnlocked(docPath, { sessionId, bindToken, allowUnbound: false, now });
-    const current = readJsonSafe(leasePathFor(docPath), null);
-    const nowMs = now();
-    const nowIso = new Date(nowMs).toISOString();
+    const verified = verifyLeaseUnlocked(docPath, {
+      sessionId,
+      bindToken,
+      allowUnbound: false,
+      isPidAlive: checkPid,
+    });
+    const { current, presence } = readCurrentPair(docPath);
 
-    if (role === 'client' && !waiter) {
-      const next = {
-        ...current,
-        client_seen_at: nowIso,
-        updated_at: nowIso,
+    if (!waiter) {
+      return {
+        ok: true,
+        changed: false,
+        lease: verified.lease,
+        previous_status: verified.lease.status,
       };
-      writeJsonAtomic(leasePathFor(docPath), next);
-      return { ok: true, lease: computeView(next, { now: () => nowMs }) };
     }
 
-    const expiresIso = new Date(nowMs + ttlMs).toISOString();
-    const next = {
-      ...current,
-      status: 'active',
-      lease_expires_at: expiresIso,
-      ...(ownerPid ? { owner_pid: ownerPid } : {}),
-      ...(waiter ? {
-        waiter_active: true,
-        waiter_pid: ownerPid ?? current.waiter_pid ?? process.pid,
-        waiter_expires_at: expiresIso,
-      } : {}),
+    const targetPid = ownerPid ?? presence?.waiter_pid ?? process.pid;
+    const expectedHash = tokenHashOf(current.bind_token);
+    const alreadySamePresence = Boolean(
+      presence?.online === true
+      && presence.session_id === current.session_id
+      && presence.bind_token_hash === expectedHash
+      && presence.waiter_pid === targetPid,
+    );
+    if (alreadySamePresence) {
+      return {
+        ok: true,
+        changed: false,
+        lease: verified.lease,
+        previous_status: verified.lease.status,
+      };
+    }
+
+    const nowIso = new Date(now()).toISOString();
+    const nextPresence = {
+      contract: PRESENCE_CONTRACT,
+      online: true,
+      session_id: current.session_id,
+      bind_token_hash: expectedHash,
+      waiter_pid: targetPid,
+      started_at: nowIso,
       updated_at: nowIso,
     };
-    writeJsonAtomic(leasePathFor(docPath), next);
-    return { ok: true, lease: computeView(next, { now: () => nowMs }), previous_status: verified.lease.status };
+    writeJsonAtomic(presencePathFor(docPath), nextPresence);
+    return {
+      ok: true,
+      changed: true,
+      lease: computeView(current, nextPresence, { isPidAlive: checkPid }),
+      previous_status: verified.lease.status,
+    };
   });
 }
 
-export async function releaseWaiter(docPath, { sessionId = null, bindToken = null, ownerPid = null, now = () => Date.now() } = {}) {
+export async function releaseWaiter(docPath, {
+  sessionId = null,
+  bindToken = null,
+  ownerPid = null,
+  now = () => Date.now(),
+  isPidAlive: checkPid = isPidAlive,
+} = {}) {
   return withDocLock(docPath, () => {
-    const current = readJsonSafe(leasePathFor(docPath), null);
-    if (!current) return { ok: true, released: false };
-    if (sessionId && current.session_id !== sessionId) return { ok: true, released: false };
-    if (bindToken && current.bind_token !== bindToken) return { ok: true, released: false };
-    if (ownerPid && current.waiter_pid && current.waiter_pid !== ownerPid) return { ok: true, released: false };
+    const { current, presence } = readCurrentPair(docPath);
+    if (!presence || !presence.online) return { ok: true, released: false };
+    if (sessionId && presence.session_id !== sessionId) return { ok: true, released: false };
+    if (bindToken && presence.bind_token_hash && presence.bind_token_hash !== tokenHashOf(bindToken)) {
+      return { ok: true, released: false };
+    }
+    if (ownerPid && presence.waiter_pid && presence.waiter_pid !== ownerPid) {
+      return { ok: true, released: false };
+    }
 
     const nowIso = new Date(now()).toISOString();
-    const next = {
-      ...current,
-      waiter_active: false,
+    const nextPresence = {
+      contract: PRESENCE_CONTRACT,
+      online: false,
+      session_id: presence.session_id ?? current?.session_id ?? null,
+      bind_token_hash: null,
       waiter_pid: null,
-      waiter_expires_at: null,
+      started_at: null,
       updated_at: nowIso,
     };
-    writeJsonAtomic(leasePathFor(docPath), next);
-    return { ok: true, released: true, lease: computeView(next, { now }) };
+    writeJsonAtomic(presencePathFor(docPath), nextPresence);
+    return {
+      ok: true,
+      released: true,
+      lease: computeView(current, nextPresence, { isPidAlive: checkPid }),
+    };
   });
 }
 
@@ -329,10 +532,22 @@ export async function readLease(docPath, options = {}) {
   return withDocLock(docPath, () => readLeaseUnlocked(docPath, options));
 }
 
+/** Lock-free stat-cached (`ino`, `size`, `mtimeNs`) public lease+presence snapshot with full auth/superseded verification. */
+export function readPublicLeaseCached(docPath, options = {}) {
+  const view = readLeaseUnlocked(docPath, { ...options, cached: true });
+  const { bind_token: _secret, ...safe } = view;
+  return safe;
+}
+
+/** Lock-free synchronous public lease+presence snapshot (safe on POSIX atomic rename). */
+export function readPublicLeaseSync(docPath, options = {}) {
+  return readPublicLeaseCached(docPath, options);
+}
+
 export async function publicLeaseView(docPathOrLease, options = {}) {
   const view = typeof docPathOrLease === 'string'
     ? await readLease(docPathOrLease, options)
-    : (docPathOrLease ?? computeView(null, options));
+    : (docPathOrLease ?? computeView(null, null, options));
   const { bind_token: _secret, ...safe } = view;
   return safe;
 }

@@ -22,6 +22,7 @@ const TRACKED_BLOCK_TYPES = [
   'docImage',
   'horizontalRule',
   'frontmatter',
+  'linkRefDef',
 ];
 
 const AUTO_PAIRS = new Map([

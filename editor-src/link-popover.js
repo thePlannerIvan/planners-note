@@ -3,15 +3,32 @@
  * Icon-first controls with hover tooltips (`应用 ↵`, `打开链接`, `取消链接`).
  */
 
-const ICON_CHECK = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg>';
-const ICON_EXTERNAL = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2.5h4v4M13.5 2.5 7 9M6.5 4.5H4a1.5 1.5 0 0 0-1.5 1.5v6A1.5 1.5 0 0 0 4 13.5h6a1.5 1.5 0 0 0 1.5-1.5V9.5"/></svg>';
-const ICON_UNLINK = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6.5 9.5 3-3M5 7.5 3.8 8.7a2.1 2.1 0 0 0 3 3L8 10.5M8 5.5l1.2-1.2a2.1 2.1 0 0 1 3 3L11 8.5M2.5 2.5l11 11"/></svg>';
+import { positionFloating, UI_ICONS } from './ui-utils.js';
+
+const LOCAL_FILE_EXT_RE = /\.(?:md|mdx|markdown|txt|pdf|html?|json|ya?ml|csv|tsv|png|jpe?g|gif|webp|svg|avif|bmp|ico|pptx?|docx?|xlsx?|m?js|cjs|tsx?|py|css|sh)(?:[?#].*)?$/i;
+const BARE_HOST_RE = /^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?::\d+)?(?:[/?#].*)?$/;
 
 export function isSafeLinkHref(href) {
   const val = String(href ?? '').trim();
   if (!val) return false;
   if (/^(?:https?:|mailto:|\/|#|\.\.?\/)/i.test(val)) return true;
   return !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(val);
+}
+
+/**
+ * Normalize user-entered link target while preserving relative Markdown/local file links.
+ * Only prepends `https://` when the value looks like a bare external domain (e.g. `example.com/a`)
+ * and does not match a local file extension or the unchanged original href.
+ */
+export function normalizeLinkHref(rawUrl, originalHref = '') {
+  const val = String(rawUrl ?? '').trim();
+  if (!val) return '';
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(val)) return val;
+  if (val.startsWith('/') || val.startsWith('#') || val.startsWith('./') || val.startsWith('../')) return val;
+  if (originalHref && val === String(originalHref).trim()) return val;
+  if (LOCAL_FILE_EXT_RE.test(val)) return val;
+  if (BARE_HOST_RE.test(val)) return `https://${val}`;
+  return val;
 }
 
 export function createLinkPopover({ getEditor }) {
@@ -45,21 +62,21 @@ export function createLinkPopover({ getEditor }) {
   applyBtn.className = 'pm-icon-btn is-primary';
   applyBtn.title = '确认 (Enter)';
   applyBtn.setAttribute('aria-label', '确认链接');
-  applyBtn.innerHTML = ICON_CHECK;
+  applyBtn.innerHTML = UI_ICONS.check14;
 
   const openBtn = document.createElement('button');
   openBtn.type = 'button';
   openBtn.className = 'pm-icon-btn';
   openBtn.title = '打开链接';
   openBtn.setAttribute('aria-label', '在新标签页打开链接');
-  openBtn.innerHTML = ICON_EXTERNAL;
+  openBtn.innerHTML = UI_ICONS.external;
 
   const unlinkBtn = document.createElement('button');
   unlinkBtn.type = 'button';
   unlinkBtn.className = 'pm-icon-btn is-danger';
   unlinkBtn.title = '取消链接';
   unlinkBtn.setAttribute('aria-label', '取消链接');
-  unlinkBtn.innerHTML = ICON_UNLINK;
+  unlinkBtn.innerHTML = UI_ICONS.unlink;
 
   actions.append(applyBtn, openBtn, unlinkBtn);
   form.append(textInput, urlInput, actions);
@@ -84,15 +101,7 @@ export function createLinkPopover({ getEditor }) {
 
   const positionAt = (coords) => {
     pop.hidden = false;
-    const w = pop.offsetWidth || 320;
-    const h = pop.offsetHeight || 44;
-    const left = Math.max(12, Math.min(coords.left, window.innerWidth - w - 12));
-    const fitsBelow = coords.bottom + 8 + h <= window.innerHeight - 12;
-    const top = fitsBelow
-      ? coords.bottom + 8
-      : Math.max(54, coords.top - h - 8);
-    pop.style.left = `${left}px`;
-    pop.style.top = `${top}px`;
+    positionFloating(pop, coords, { prefer: 'below', margin: 12, gap: 8, minTop: 54, fallbackWidth: 320, fallbackHeight: 44 });
   };
 
   const open = () => {
@@ -105,7 +114,7 @@ export function createLinkPopover({ getEditor }) {
     const { from, to, empty } = editor.state.selection;
     const currentHref = editor.getAttributes('link')?.href ?? '';
     const originalText = empty ? '' : editor.state.doc.textBetween(from, to, ' ', ' ');
-    savedRange = { from, to, empty, hadLink: Boolean(currentHref), originalText };
+    savedRange = { from, to, empty, hadLink: Boolean(currentHref), originalText, originalHref: currentHref };
 
     textInput.hidden = false;
     textInput.value = originalText;
@@ -147,9 +156,7 @@ export function createLinkPopover({ getEditor }) {
       }
       return close();
     }
-    const href = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawUrl) || rawUrl.startsWith('/') || rawUrl.startsWith('#')
-      ? rawUrl
-      : `https://${rawUrl}`;
+    const href = normalizeLinkHref(rawUrl, savedRange?.originalHref ?? '');
     if (!isSafeLinkHref(href)) return close();
 
     const linkAttrs = { href, target: '_blank', rel: 'noopener noreferrer nofollow' };

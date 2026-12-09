@@ -13,7 +13,6 @@ import {
   completeTask,
   decideSuggestion,
   deleteNote,
-  dispatchCmdk,
   dispatchFlags,
   listNotes,
   listSuggestions,
@@ -107,7 +106,7 @@ test('3-tier anchoring: Tier 1 exact, Tier 2 after 50-line shift + block edit, T
   assert.equal(rStale.from, null);
 });
 
-test('unified review queue: suggest never mutates .md; accept/accept-all apply cleanly; cmdk/notes/flag share tasks.json', async () => {
+test('unified review queue: suggest never mutates .md; accept/accept-all apply cleanly; notes/flag share tasks.json', async () => {
   const initial = [
     '# Draft',
     '',
@@ -171,15 +170,7 @@ test('unified review queue: suggest never mutates .md; accept/accept-all apply c
     assert.ok(updatedDisk.includes('clear phrasing.'));
     assert.equal(updatedDisk.includes('<!-- b:'), false);
 
-    // Cmd+K immediate dispatch & notes batching -> unified tasks.json
-    const cmdkRes = await dispatchCmdk(docPath, {
-      prompt: '把第一段改得更犀利',
-      anchor: { exact: 'First sentence with typo the here.' },
-      sessionId: 'sess-1',
-    });
-    assert.equal(cmdkRes.task.kind, 'cmdk');
-    assert.equal(cmdkRes.task.priority, 'high');
-
+    // Notes batching -> unified tasks.json
     const n1 = await addNote(docPath, { text: '补充竞品对比', scope: 'doc' });
     const n2 = await addNote(docPath, { text: '删除多余形容词', anchor: { exact: 'Second sentence' } });
     await deleteNote(docPath, { id: n2.note.id });
@@ -188,16 +179,20 @@ test('unified review queue: suggest never mutates .md; accept/accept-all apply c
 
     const sub = await submitNotes(docPath, { sessionId: 'sess-1' });
     assert.equal(sub.task.kind, 'notes');
-    await reopenNote(docPath, { id: n1.note.id });
+    const reop = await reopenNote(docPath, { id: n1.note.id });
+    assert.equal(reop.task_cancelled, true, 'Reopening the sole note of a pending task auto-cancels the empty task');
     assert.equal((await listNotes(docPath)).notes.find((n) => n.id === n1.note.id).status, 'draft');
+    // Re-submit reopened draft so there is an active pending notes task to test claimTask/completeTask below
+    const subAgain = await submitNotes(docPath, { sessionId: 'sess-1' });
+    assert.equal(subAgain.task.kind, 'notes');
 
     // Task lifecycle via unified tasks.json (no inbox/ or wake-queue/)
     const allTasks = await listTasks(docPath);
     assert.equal(allTasks.tasks.length, 3);
+    assert.equal(allTasks.tasks.filter((t) => t.status === 'pending').length, 2);
     const taken = await takeNextTask(docPath);
     assert.equal(taken.task.status, 'claimed');
-    // High priority cmdk should be taken first!
-    assert.equal(taken.task.kind, 'cmdk');
+    assert.equal(taken.task.kind, 'flag_verify');
     await completeTask(docPath, { task_id: taken.task.id });
 
     const sdir = stateDirFor(docPath);
@@ -349,16 +344,24 @@ test('note lifecycle: completeTask marks only matching task submitted notes as h
     assert.equal(sub2.task.kind, 'notes');
     assert.notEqual(sub2.task.id, sub1.task.id);
 
-    // Remaining draft note (not submitted yet) + unrelated cmdk task
+    // Remaining draft note (not submitted yet) + unrelated flag_verify task
     const d1 = await addNote(docPath, { text: '第三段先记个草稿', anchor: { exact: 'Third paragraph stays draft.' } });
-    const cmdk = await dispatchCmdk(docPath, { prompt: '无关指令', sessionId: 'sess-life' });
+    const flagPush = await pushSuggestions(docPath, [{
+      kind: 'flag',
+      source: 'editor',
+      anchor: { exact: 'First paragraph for task one.' },
+      reason: '核实来源',
+      verifyHint: '核对原文',
+    }]);
+    await decideSuggestion(docPath, { id: flagPush.added[0].id, decision: 'check' });
+    const flagTask = await dispatchFlags(docPath, { sessionId: 'sess-life' });
 
     // Completing a non-notes task MUST NOT affect any notes
-    await completeTask(docPath, { task_id: cmdk.task.id, summary: 'cmdk done' });
-    const afterCmdk = (await listNotes(docPath)).notes;
-    assert.equal(afterCmdk.find((n) => n.id === a1.note.id).status, 'submitted');
-    assert.equal(afterCmdk.find((n) => n.id === b1.note.id).status, 'submitted');
-    assert.equal(afterCmdk.find((n) => n.id === d1.note.id).status, 'draft');
+    await completeTask(docPath, { task_id: flagTask.task.id, summary: 'flag done' });
+    const afterNonNotes = (await listNotes(docPath)).notes;
+    assert.equal(afterNonNotes.find((n) => n.id === a1.note.id).status, 'submitted');
+    assert.equal(afterNonNotes.find((n) => n.id === b1.note.id).status, 'submitted');
+    assert.equal(afterNonNotes.find((n) => n.id === d1.note.id).status, 'draft');
 
     // Completing task1 transitions ONLY task1's submitted notes to handled
     const done1 = await completeTask(docPath, { task_id: sub1.task.id, summary: 'batch 1 done' });

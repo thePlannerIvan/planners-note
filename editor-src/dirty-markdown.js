@@ -10,23 +10,183 @@
 import MarkdownIt from 'markdown-it';
 import {
   CALLOUT_FIRST_LINE_RE,
-  formatMarkdownTable,
-  htmlTableToMarkdownTable,
   isFenceClose,
   isFenceOpen,
   parseImageLine,
-  parseTableBlock,
   scanMarkdownBlocks,
-  tsvToMarkdownTable,
+  TABLE_SEP_RE,
   wordCountOf,
-} from './blocks.js';
+} from '../scripts/lib/block-scanner.mjs';
+
+export function splitTableRow(line) {
+  let s = String(line ?? '').trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|')) s = s.slice(0, -1);
+  const cells = [];
+  let cur = '';
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === '\\' && i + 1 < s.length) {
+      cur += s[i + 1] === '|' ? '|' : s.slice(i, i + 2);
+      i += 1;
+      continue;
+    }
+    if (ch === '|') {
+      cells.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function parseAlignCell(cell) {
+  const t = String(cell ?? '').trim();
+  const left = t.startsWith(':');
+  const right = t.endsWith(':');
+  if (left && right) return 'center';
+  if (left) return 'left';
+  if (right) return 'right';
+  return null;
+}
+
+export function parseTableBlock(raw) {
+  const lines = String(raw ?? '').split(/\r?\n/).filter((l) => l.trim() !== '');
+  if (lines.length < 2 || !TABLE_SEP_RE.test(lines[1])) return null;
+  const header = splitTableRow(lines[0]);
+  const sep = splitTableRow(lines[1]);
+  const colCount = Math.max(header.length, sep.length);
+  const padRow = (row) => {
+    const out = row.slice(0, colCount);
+    while (out.length < colCount) out.push('');
+    return out;
+  };
+  const align = padRow(sep).map(parseAlignCell);
+  const rows = lines.slice(2).map((l) => padRow(splitTableRow(l)));
+  return {
+    header: padRow(header),
+    align,
+    rows,
+  };
+}
+
+export function formatMarkdownTable(allRows, align = null) {
+  if (!Array.isArray(allRows) || allRows.length === 0) return '';
+  const colCount = Math.max(...allRows.map((r) => r.length), 1);
+  const norm = (row) => {
+    const out = [];
+    for (let c = 0; c < colCount; c += 1) {
+      out.push(
+        String(row[c] ?? '')
+          .replace(/(\\*)(\|)/g, (_, bs, p) => (bs.length % 2 === 1 ? `${bs}${p}` : `${bs}\\${p}`))
+          .replace(/\r?\n/g, ' ')
+          .trim(),
+      );
+    }
+    return `| ${out.join(' | ')} |`;
+  };
+  const sepCells = [];
+  for (let c = 0; c < colCount; c += 1) {
+    const a = align?.[c] ?? null;
+    if (a === 'center') sepCells.push(':---:');
+    else if (a === 'left') sepCells.push(':---');
+    else if (a === 'right') sepCells.push('---:');
+    else sepCells.push('---');
+  }
+  const lines = [norm(allRows[0]), `| ${sepCells.join(' | ')} |`];
+  for (let r = 1; r < allRows.length; r += 1) {
+    lines.push(norm(allRows[r]));
+  }
+  return lines.join('\n');
+}
+
+export function tsvToMarkdownTable(text) {
+  const raw = String(text ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (!raw.includes('\t')) return null;
+  const rows = [];
+  let row = [];
+  let cell = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (inQuotes) {
+      if (ch === '"' && raw[i + 1] === '"') {
+        cell += '"';
+        i += 1;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cell += ch;
+      }
+      continue;
+    }
+    if (ch === '"' && cell === '') {
+      inQuotes = true;
+    } else if (ch === '\t') {
+      row.push(cell.trim());
+      cell = '';
+    } else if (ch === '\n') {
+      row.push(cell.trim());
+      if (row.some((c) => c !== '')) rows.push(row);
+      row = [];
+      cell = '';
+    } else {
+      cell += ch;
+    }
+  }
+  row.push(cell.trim());
+  if (row.some((c) => c !== '')) rows.push(row);
+
+  if (rows.length < 2) return null;
+  const maxCols = Math.max(...rows.map((r) => r.length));
+  if (maxCols < 2) return null;
+  const tabRows = rows.filter((r) => r.length >= 2);
+  if (tabRows.length < 2) return null;
+  return formatMarkdownTable(rows);
+}
+
+function decodeHtmlEntities(str) {
+  return String(str ?? '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'");
+}
+
+export function htmlTableToMarkdownTable(html) {
+  const src = String(html ?? '');
+  const tableMatch = src.match(/<table\b[^>]*>([\s\S]*?)<\/table>/i);
+  if (!tableMatch) return null;
+  const tableHtml = tableMatch[1];
+  const rows = [];
+  const trRe = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+  let trMatch;
+  while ((trMatch = trRe.exec(tableHtml)) !== null) {
+    const cells = [];
+    const cellRe = /<(th|td)\b[^>]*>([\s\S]*?)<\/\1>/gi;
+    let cellMatch;
+    while ((cellMatch = cellRe.exec(trMatch[1])) !== null) {
+      const cleaned = decodeHtmlEntities(
+        cellMatch[2]
+          .replace(/<br\s*\/?>/gi, ' ')
+          .replace(/<[^>]+>/g, ''),
+      ).replace(/\s+/g, ' ').trim();
+      cells.push(cleaned);
+    }
+    if (cells.length > 0) rows.push(cells);
+  }
+  if (rows.length === 0) return null;
+  if (rows.length === 1) rows.push(rows[0].map(() => ''));
+  return formatMarkdownTable(rows);
+}
 
 export {
-  formatMarkdownTable,
-  htmlTableToMarkdownTable,
   parseImageLine,
-  parseTableBlock,
-  tsvToMarkdownTable,
   wordCountOf,
 };
 
@@ -37,6 +197,10 @@ const mdParser = new MarkdownIt('commonmark', {
   linkify: false,
   typographer: false,
 }).enable(['table', 'strikethrough']);
+
+export function parseMarkdownTokens(raw, env = {}) {
+  return mdParser.parse(typeof raw === 'string' ? raw : String(raw ?? ''), env);
+}
 
 let uidCounter = 0;
 function nextUid() {
@@ -55,9 +219,6 @@ export function splitRawBlocks(rawInput) {
   }
   const rawSpans = scanMarkdownBlocks(raw, {
     allowFrontmatter: true,
-    detectCallout: true,
-    includeHeadingText: false,
-    includeParsedTable: false,
   });
 
   if (rawSpans.length === 0) {
@@ -184,7 +345,11 @@ function normalizeTaskAndBulletLists(bulletListNode) {
   const classified = items.map((li) => {
     const firstChild = li.content?.[0];
     if (firstChild?.type === 'paragraph') {
-      const stripped = stripTaskPrefixFromContent(firstChild.content);
+      const allowTask = firstChild._rawStartsWithTaskMarker !== false;
+      if ('_rawStartsWithTaskMarker' in firstChild) {
+        delete firstChild._rawStartsWithTaskMarker;
+      }
+      const stripped = allowTask ? stripTaskPrefixFromContent(firstChild.content) : null;
       if (stripped) {
         const nextFirst = {
           ...firstChild,
@@ -300,6 +465,15 @@ function tokensToPmBlocks(tokens) {
       if (top.type === 'tableHeader' || top.type === 'tableCell') {
         top.content[0].content = inlineNodes;
       } else {
+        if (
+          top.type === 'paragraph'
+          && stack.length >= 3
+          && stack[stack.length - 3].type === 'bulletList'
+          && stack[stack.length - 2].type === 'listItem'
+          && stack[stack.length - 2].content.length === 0
+        ) {
+          top._rawStartsWithTaskMarker = TASK_MARKER_RE.test(tok.content ?? '');
+        }
         top.content.push(...inlineNodes);
       }
     } else if (tok.type === 'fence' || tok.type === 'code_block') {
@@ -337,16 +511,17 @@ function parseCodeBlockRaw(raw) {
   }];
 }
 
-function parseCalloutRaw(raw) {
+function parseCalloutRaw(raw, docReferences = null) {
+  const makeEnv = () => (docReferences ? { references: { ...docReferences } } : {});
   const lines = raw.split(/\r?\n/);
   const firstMatch = (lines[0] ?? '').match(CALLOUT_FIRST_LINE_RE);
-  if (!firstMatch) return tokensToPmBlocks(mdParser.parse(raw, {}));
+  if (!firstMatch) return tokensToPmBlocks(mdParser.parse(raw, makeEnv()));
   const calloutType = firstMatch[1].toLowerCase();
   const foldChar = firstMatch[2] ?? '';
   const title = (firstMatch[3] ?? '').trim();
   const bodyLines = lines.slice(1).map((l) => l.replace(/^\s{0,3}>\s?/, ''));
   const bodyMd = bodyLines.join('\n').trim();
-  const bodyNodes = bodyMd ? tokensToPmBlocks(mdParser.parse(bodyMd, {})) : [{ type: 'paragraph' }];
+  const bodyNodes = bodyMd ? tokensToPmBlocks(mdParser.parse(bodyMd, makeEnv())) : [{ type: 'paragraph' }];
   return [{
     type: 'callout',
     attrs: {
@@ -359,61 +534,171 @@ function parseCalloutRaw(raw) {
   }];
 }
 
-function parseSingleBlockToPmNodes(block) {
+function collectDocumentReferences(blocks) {
+  const refEnv = {};
+  for (const blk of blocks) {
+    if (blk.type !== 'link_ref_def') continue;
+    mdParser.parse(blk.raw, refEnv);
+    if (Array.isArray(blk.refs)) {
+      if (!refEnv.references) refEnv.references = {};
+      for (const ref of blk.refs) {
+        const key = mdParser.utils.normalizeReference(ref.label ?? '');
+        if (key && !Object.prototype.hasOwnProperty.call(refEnv.references, key)) {
+          refEnv.references[key] = { href: ref.href ?? '', title: ref.title ?? '' };
+        }
+      }
+    }
+  }
+  return refEnv.references ?? null;
+}
+
+function parseSingleBlockToPmNodes(block, docReferences = null) {
   if (block.type === 'frontmatter') {
     return [{ type: 'frontmatter', attrs: { raw: block.raw } }];
   }
-  if (block.type === 'rule') {
+  if (block.type === 'hr') {
     return [{ type: 'horizontalRule' }];
   }
-  if (block.type === 'image') {
+  if (block.isImage || block.type === 'image') {
     const img = block.image ?? parseImageLine(block.raw);
     if (img) {
       return [{
         type: 'docImage',
-        attrs: { src: img.path, alt: img.alt || '', title: img.title || '', width: null },
+        attrs: { src: img.path, alt: img.alt || '', title: img.title || '' },
       }];
     }
   }
   if (block.type === 'code') {
     return parseCodeBlockRaw(block.raw);
   }
-  if (block.type === 'callout') {
-    return parseCalloutRaw(block.raw);
+  if (block.type === 'blockquote' && block.isCallout) {
+    return parseCalloutRaw(block.raw, docReferences);
   }
-  const parsed = tokensToPmBlocks(mdParser.parse(block.raw, {}));
+  if (block.type === 'link_ref_def') {
+    return [{ type: 'linkRefDef', attrs: { raw: block.raw } }];
+  }
+  const env = docReferences ? { references: { ...docReferences } } : {};
+  const beforeRefCount = docReferences ? Object.keys(docReferences).length : 0;
+  const parsed = tokensToPmBlocks(mdParser.parse(block.raw, env));
   if (parsed.length === 0) {
+    if (env.references && Object.keys(env.references).length > beforeRefCount) {
+      return [{ type: 'linkRefDef', attrs: { raw: block.raw } }];
+    }
     return [{ type: 'paragraph' }];
   }
   return parsed;
 }
 
+const pmNodeFingerprintCache = new WeakMap();
+
+export function isPmNode(node) {
+  return Boolean(
+    node
+    && typeof node === 'object'
+    && node.type
+    && typeof node.type === 'object'
+    && typeof node.type.name === 'string'
+    && typeof node.childCount === 'number'
+    && typeof node.toJSON === 'function',
+  );
+}
+
+const IGNORED_LINK_MARK_ATTRS = new Set(['target', 'rel', 'class', 'title']);
+
+function cleanNodeAttrs(attrs) {
+  if (!attrs || typeof attrs !== 'object') return null;
+  let clean = null;
+  const keys = Object.keys(attrs).sort();
+  for (const k of keys) {
+    if (k === 'blockUid' || k === 'width' || k === 'collapsed') continue;
+    const v = attrs[k];
+    if (v !== undefined && v !== null) {
+      if (!clean) clean = {};
+      clean[k] = v;
+    }
+  }
+  return clean;
+}
+
+function cleanMarkAttrs(markType, attrs) {
+  if (!attrs || typeof attrs !== 'object') return null;
+  let clean = null;
+  const keys = Object.keys(attrs).sort();
+  for (const k of keys) {
+    if (markType === 'link' && IGNORED_LINK_MARK_ATTRS.has(k)) continue;
+    const v = attrs[k];
+    if (v !== undefined && v !== null) {
+      if (!clean) clean = {};
+      clean[k] = v;
+    }
+  }
+  return clean;
+}
+
+function cleanMarksList(marks, isPm) {
+  if (!Array.isArray(marks) || marks.length === 0) return null;
+  const out = marks.map((m) => {
+    const type = isPm ? m.type.name : m.type;
+    const attrs = cleanMarkAttrs(type, m.attrs);
+    return attrs ? { type, attrs } : { type };
+  });
+  if (out.length > 1) {
+    out.sort((a, b) => (a.type < b.type ? -1 : a.type > b.type ? 1 : 0));
+  }
+  return out;
+}
+
+function cleanJsonNode(node) {
+  const copy = { type: node.type };
+  if (node.text !== undefined) copy.text = node.text;
+  const attrs = cleanNodeAttrs(node.attrs);
+  if (attrs) copy.attrs = attrs;
+  const cleanMarks = cleanMarksList(node.marks, false);
+  if (cleanMarks) {
+    copy.marks = cleanMarks;
+  }
+  if (Array.isArray(node.content) && node.content.length > 0) {
+    copy.content = node.content.map((c) => (c && typeof c === 'object' ? cleanJsonNode(c) : c));
+  }
+  return copy;
+}
+
+function pmNodeFingerprint(node) {
+  const cached = pmNodeFingerprintCache.get(node);
+  if (cached !== undefined) return cached;
+
+  let out = `{"type":${JSON.stringify(node.type.name)}`;
+  if (node.isText) {
+    out += `,"text":${JSON.stringify(node.text ?? '')}`;
+  }
+  const attrs = cleanNodeAttrs(node.attrs);
+  if (attrs) {
+    out += `,"attrs":${JSON.stringify(attrs)}`;
+  }
+  const cleanMarks = cleanMarksList(node.marks, true);
+  if (cleanMarks) {
+    out += `,"marks":${JSON.stringify(cleanMarks)}`;
+  }
+  if (node.childCount > 0) {
+    const childParts = new Array(node.childCount);
+    for (let i = 0; i < node.childCount; i += 1) {
+      childParts[i] = pmNodeFingerprint(node.child(i));
+    }
+    out += `,"content":[${childParts.join(',')}]`;
+  }
+  out += '}';
+  pmNodeFingerprintCache.set(node, out);
+  return out;
+}
+
 /**
- * Canonical semantic fingerprint for a ProseMirror JSON node (ignores transient attrs).
+ * Canonical semantic fingerprint for a ProseMirror `Node` (O(1) WeakMap-memoized)
+ * or plain ProseMirror JSON node (single-pass serialization, zero `JSON.parse`).
  */
 export function nodeFingerprint(node) {
   if (!node || typeof node !== 'object') return JSON.stringify(node);
-  const copy = {};
-  copy.type = node.type;
-  if (node.text !== undefined) copy.text = node.text;
-  if (node.attrs && typeof node.attrs === 'object') {
-    const cleanAttrs = {};
-    for (const [k, v] of Object.entries(node.attrs)) {
-      if (k === 'blockUid' || k === 'width' || k === 'collapsed') continue;
-      if (v !== undefined && v !== null) cleanAttrs[k] = v;
-    }
-    if (Object.keys(cleanAttrs).length > 0) copy.attrs = cleanAttrs;
-  }
-  if (Array.isArray(node.marks) && node.marks.length > 0) {
-    copy.marks = node.marks.map((m) => ({
-      type: m.type,
-      ...(m.attrs ? { attrs: m.attrs } : {}),
-    }));
-  }
-  if (Array.isArray(node.content) && node.content.length > 0) {
-    copy.content = node.content.map((c) => JSON.parse(nodeFingerprint(c)));
-  }
-  return JSON.stringify(copy);
+  if (isPmNode(node)) return pmNodeFingerprint(node);
+  return JSON.stringify(cleanJsonNode(node));
 }
 
 /**
@@ -422,26 +707,34 @@ export function nodeFingerprint(node) {
  */
 export function parseMarkdownToPmDoc(rawInput) {
   const { leadingWs, blocks, trailingWs } = splitRawBlocks(rawInput);
+  const docReferences = collectDocumentReferences(blocks);
   const content = [];
   const snapshots = new Map();
 
   for (const blk of blocks) {
-    const pmNodes = parseSingleBlockToPmNodes(blk);
-    if (pmNodes.length === 1) {
-      const node = {
-        ...pmNodes[0],
-        attrs: { ...(pmNodes[0].attrs ?? {}), blockUid: blk.uid },
-      };
-      snapshots.set(blk.uid, {
-        uid: blk.uid,
+    const pmNodes = parseSingleBlockToPmNodes(blk, docReferences);
+    const memberUids = pmNodes.length === 1
+      ? [blk.uid]
+      : pmNodes.map((_, k) => `${blk.uid}#${k}`);
+    const taggedNodes = pmNodes.map((n, k) => ({
+      ...n,
+      attrs: { ...(n.attrs ?? {}), blockUid: memberUids[k] },
+    }));
+    const memberFingerprints = taggedNodes.map((n) => nodeFingerprint(n));
+
+    for (let k = 0; k < taggedNodes.length; k += 1) {
+      snapshots.set(memberUids[k], {
+        uid: memberUids[k],
+        groupUid: blk.uid,
+        memberIndex: k,
+        memberUids,
+        memberFingerprints,
         raw: blk.raw,
         sepAfter: blk.sepAfter,
         origIndex: blk.origIndex,
-        fingerprint: nodeFingerprint(node),
+        fingerprint: memberFingerprints[k],
       });
-      content.push(node);
-    } else {
-      for (const n of pmNodes) content.push(n);
+      content.push(taggedNodes[k]);
     }
   }
 
@@ -487,6 +780,62 @@ export function parseMarkdownFragmentToPmNodes(rawInput) {
 
 // ── ProseMirror JSON -> Clean GFM Markdown Serializer ──
 
+const ASCII_WORD_RE = /[A-Za-z0-9]/;
+const HTML_ENTITY_HEAD_RE = /^&(?:#x[0-9a-fA-F]{1,6}|#[0-9]{1,7}|[A-Za-z][A-Za-z0-9]{1,31});/;
+
+function escapeMarkdownInlineText(text) {
+  const str = String(text ?? '');
+  let out = '';
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str[i];
+    if (ch === '\\' || ch === '*' || ch === '`' || ch === '[' || ch === ']') {
+      out += `\\${ch}`;
+    } else if (ch === '_') {
+      const prev = i > 0 ? str[i - 1] : '';
+      const next = i + 1 < str.length ? str[i + 1] : '';
+      out += ASCII_WORD_RE.test(prev) && ASCII_WORD_RE.test(next) ? '_' : '\\_';
+    } else if (ch === '~') {
+      const prev = i > 0 ? str[i - 1] : '';
+      const next = i + 1 < str.length ? str[i + 1] : '';
+      out += prev === '~' || next === '~' ? '\\~' : '~';
+    } else if (ch === '<') {
+      const next = i + 1 < str.length ? str[i + 1] : '';
+      out += /[A-Za-z]/.test(next) ? '\\<' : '<';
+    } else if (ch === '&') {
+      out += HTML_ENTITY_HEAD_RE.test(str.slice(i)) ? '\\&' : '&';
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function escapeBlockStartLine(line) {
+  if (!line) return line;
+  if (/^[ \t]{0,3}#{1,6}(?:[ \t]|$)/.test(line)) {
+    return line.replace(/^([ \t]{0,3})(#)/, '$1\\$2');
+  }
+  if (/^[ \t]{0,3}>/.test(line)) {
+    return line.replace(/^([ \t]{0,3})(>)/, '$1\\$2');
+  }
+  if (/^[ \t]{0,3}(?:[-+](?:[ \t]|$)|(?:-[ \t]*){3,}$)/.test(line)) {
+    return line.replace(/^([ \t]{0,3})([-+])/, '$1\\$2');
+  }
+  if (/^[ \t]{0,3}=+[ \t]*$/.test(line)) {
+    return line.replace(/^([ \t]{0,3})(=)/, '$1\\$2');
+  }
+  if (/^[ \t]{0,3}\d{1,9}[.)](?:[ \t]|$)/.test(line)) {
+    return line.replace(/^([ \t]{0,3}\d{1,9})([.)])/, '$1\\$2');
+  }
+  return line;
+}
+
+function serializeParagraphInline(nodes) {
+  const raw = serializeInline(nodes);
+  if (!raw) return '';
+  return raw.split('\n').map(escapeBlockStartLine).join('\n');
+}
+
 function wrapInlineCode(text) {
   const str = String(text ?? '');
   let maxRun = 0;
@@ -500,7 +849,9 @@ function wrapInlineCode(text) {
     }
   }
   const fence = '`'.repeat(maxRun + 1);
-  const pad = str.startsWith('`') || str.endsWith('`') ? ' ' : '';
+  const pad = str.startsWith('`') || str.endsWith('`') || (str.startsWith(' ') && str.endsWith(' ') && /[^ ]/.test(str))
+    ? ' '
+    : '';
   return `${fence}${pad}${str}${pad}${fence}`;
 }
 
@@ -603,6 +954,14 @@ function serializeInline(nodes = []) {
     const hasCode = (node.marks ?? []).some((m) => m.type === 'code');
     if (hasCode) {
       chunk = wrapInlineCode(chunk);
+    } else {
+      chunk = escapeMarkdownInlineText(chunk);
+      if (out.endsWith('~') && chunk.startsWith('~')) {
+        chunk = `\\${chunk}`;
+      }
+      if (chunk.endsWith('~') && openStack.some((m) => m.type === 'strike')) {
+        chunk = `${chunk.slice(0, -1)}\\~`;
+      }
     }
     out += chunk;
   }
@@ -618,7 +977,7 @@ function serializeListItem(itemNode, prefix, indent) {
   const childIndent = `${indent}${' '.repeat(prefix.length)}`;
   children.forEach((child, idx) => {
     if (child.type === 'paragraph') {
-      const txt = serializeInline(child.content);
+      const txt = serializeParagraphInline(child.content);
       if (idx === 0) lines.push(`${indent}${prefix}${txt}`);
       else lines.push(`${childIndent}${txt}`);
     } else if (child.type === 'bulletList' || child.type === 'orderedList' || child.type === 'taskList') {
@@ -687,14 +1046,15 @@ export function serializeNodeToMarkdown(node) {
   if (!node || typeof node !== 'object') return '';
   switch (node.type) {
     case 'frontmatter':
+    case 'linkRefDef':
       return String(node.attrs?.raw ?? '').trimEnd();
     case 'heading': {
       const level = Math.min(6, Math.max(1, Number(node.attrs?.level) || 1));
-      const text = serializeInline(node.content);
+      const text = serializeInline(node.content).replace(/(^|[ \t]+)(#+[ \t]*)$/, '$1\\$2');
       return text ? `${'#'.repeat(level)} ${text}` : `${'#'.repeat(level)} `;
     }
     case 'paragraph':
-      return serializeInline(node.content);
+      return serializeParagraphInline(node.content);
     case 'bulletList':
     case 'orderedList':
     case 'taskList':
@@ -738,38 +1098,72 @@ export function serializeNodeToMarkdown(node) {
 }
 
 /**
- * Serialize a ProseMirror doc JSON back to Markdown while preserving untouched blocks byte-for-byte.
+ * Serialize a ProseMirror `Node` or doc JSON back to Markdown while preserving untouched blocks byte-for-byte.
+ * When passed an immutable ProseMirror `Node`, untouched blocks resolve in O(1) via WeakMap without calling `toJSON()`.
  */
-export function serializePmDocDirty(pmDocJSON, snapshotStore = null) {
-  const nodes = pmDocJSON?.content ?? [];
-  if (nodes.length === 0) return '';
+export function serializePmDocDirty(pmDocOrJson, snapshotStore = null) {
+  const fromPm = isPmNode(pmDocOrJson);
+  const nodeCount = fromPm ? pmDocOrJson.childCount : (pmDocOrJson?.content?.length ?? 0);
+  if (nodeCount === 0) return '';
+  const nodeAt = fromPm ? (i) => pmDocOrJson.child(i) : (i) => pmDocOrJson.content[i];
 
   const storeMap = snapshotStore?.snapshots instanceof Map ? snapshotStore.snapshots : null;
-  const claimed = new Set();
+  const claimedGroups = new Set();
 
   // Handle single empty paragraph for an originally empty doc
-  if (nodes.length === 1 && nodes[0].type === 'paragraph' && (!nodes[0].content || nodes[0].content.length === 0)) {
-    if (!storeMap || storeMap.size === 0) return '';
+  if (nodeCount === 1) {
+    const first = nodeAt(0);
+    const firstType = fromPm ? first.type.name : first?.type;
+    const isEmptyPara = fromPm ? first.childCount === 0 : (!first?.content || first.content.length === 0);
+    if (firstType === 'paragraph' && isEmptyPara && (!storeMap || storeMap.size === 0)) {
+      return '';
+    }
   }
 
   const emitted = [];
-  for (const node of nodes) {
+  let idx = 0;
+  while (idx < nodeCount) {
+    const node = nodeAt(idx);
     const uid = node.attrs?.blockUid;
     const snap = uid && storeMap ? storeMap.get(uid) : null;
-    if (snap && !claimed.has(uid) && nodeFingerprint(node) === snap.fingerprint) {
-      claimed.add(uid);
-      emitted.push({
-        raw: snap.raw,
-        origIndex: snap.origIndex,
-        sepAfter: snap.sepAfter,
-      });
-    } else {
-      emitted.push({
-        raw: serializeNodeToMarkdown(node),
-        origIndex: null,
-        sepAfter: null,
-      });
+    const memberIndex = snap ? (snap.memberIndex ?? 0) : -1;
+    const groupUid = snap ? (snap.groupUid ?? uid) : null;
+
+    if (snap && memberIndex === 0 && !claimedGroups.has(groupUid)) {
+      const memberUids = snap.memberUids ?? [uid];
+      const memberFingerprints = snap.memberFingerprints ?? [snap.fingerprint];
+      const groupLen = memberUids.length;
+      let groupMatches = idx + groupLen <= nodeCount;
+      if (groupMatches) {
+        for (let k = 0; k < groupLen; k += 1) {
+          const memberNode = nodeAt(idx + k);
+          if (
+            memberNode?.attrs?.blockUid !== memberUids[k]
+            || nodeFingerprint(memberNode) !== memberFingerprints[k]
+          ) {
+            groupMatches = false;
+            break;
+          }
+        }
+      }
+      if (groupMatches) {
+        claimedGroups.add(groupUid);
+        emitted.push({
+          raw: snap.raw,
+          origIndex: snap.origIndex,
+          sepAfter: snap.sepAfter,
+        });
+        idx += groupLen;
+        continue;
+      }
     }
+
+    emitted.push({
+      raw: serializeNodeToMarkdown(fromPm ? node.toJSON() : node),
+      origIndex: null,
+      sepAfter: null,
+    });
+    idx += 1;
   }
 
   const leadingWs = snapshotStore?.leadingWs ?? '';

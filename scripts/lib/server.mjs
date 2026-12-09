@@ -9,26 +9,11 @@ import { existsSync, readFileSync, realpathSync, statSync, watch } from 'node:fs
 import { createServer } from 'node:http';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readAssetCached, saveUploadedAsset } from './assets.mjs';
-import { readJsonSafe, sha256, stateDirFor } from './doc-io.mjs';
-import { listVersions } from './history.mjs';
-import { acquireLease, publicLeaseView, readLease, renewLease, verifyLease } from './lease.mjs';
-import {
-  acceptAllSuggestions,
-  addNote,
-  decideSuggestion,
-  deleteNote,
-  dispatchCmdk,
-  dispatchFlags,
-  listNotes,
-  listSuggestions,
-  listTasks,
-  openDocumentSnapshot,
-  reopenNote,
-  restoreHistoryVersion,
-  submitNotes,
-  syncDocument,
-} from './review-queue.mjs';
+import { readAssetCached } from './assets.mjs';
+import { sha256, stateDirFor } from './doc-io.mjs';
+import { acquireLease, isPidAlive, leasePathFor, presencePathFor, readLease, readPublicLeaseSync } from './lease.mjs';
+import { openDocumentSnapshot } from './review-queue.mjs';
+import { dispatchRoute, httpStatusForError, resolveHttpRoute } from './router.mjs';
 
 const HERE = fileURLToPath(new URL('../..', import.meta.url));
 const ASSETS_DIR = realpathSync(join(HERE, 'assets'));
@@ -60,16 +45,8 @@ function serveStaticShellAsset(reqPath, res) {
   return true;
 }
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
-const DEFAULT_IDLE_EXIT_GRACE_MS = 5000;
-
-const BAD_REQUEST_CODES = new Set([
-  'sync_request', 'suggest_shape', 'suggest_kind', 'suggest_source', 'suggest_severity',
-  'suggest_replacement', 'suggest_request', 'suggest_decision', 'suggest_missing',
-  'suggestion_anchor', 'cmdk_prompt', 'flags_empty',
-  'note_text', 'note_scope', 'note_id', 'note_missing', 'notes_empty',
-  'history_request', 'history_id', 'history_missing',
-  'asset_request', 'asset_type', 'asset_content', 'asset_missing',
-]);
+export const DEFAULT_IDLE_EXIT_GRACE_MS = 120_000;
+const SSE_KEEPALIVE_MS = 25_000;
 
 let cachedIndexHtml = null;
 function loadIndexHtml(htmlPath = DEFAULT_HTML_PATH) {
@@ -125,8 +102,8 @@ function allowWrite(req, res, server, host) {
 
 function extractAuth(payload, req) {
   return {
-    sessionId: payload?.session_id ?? req?.headers?.['x-doc-session-id'] ?? null,
-    bindToken: payload?.bind_token ?? req?.headers?.['x-doc-bind-token'] ?? null,
+    sessionId: (payload?.session_id || req?.headers?.['x-doc-session-id']) || null,
+    bindToken: (payload?.bind_token || req?.headers?.['x-doc-bind-token']) || null,
   };
 }
 
@@ -161,14 +138,13 @@ export async function startServer({
     activeSessionId = acquired.lease.session_id;
     activeBindToken = acquired.lease.bind_token;
   } else if ((await readLease(file)).bound) {
-    const acquired = await acquireLease(file, {
+    await acquireLease(file, {
       sessionId: `local-${process.pid}`,
       runtime,
       ownerPid: process.pid,
       waiter: false,
       requireToken: false,
     });
-    activeSessionId = acquired.lease.session_id;
   }
 
   // Ensure sidecar bucket & baseline exist from startup
@@ -181,6 +157,104 @@ export async function startServer({
   let lastDocSha = initialSnap.sha256;
   const sidecarShas = new Map();
 
+  const WATCHED_SIDECAR_LIST = [
+    'suggestions.json',
+    'tasks.json',
+    'notes.json',
+    'lease.json',
+    'presence.json',
+    'lease-history.json',
+  ];
+  const LEASE_SIDECAR_FILES = new Set(['lease.json', 'presence.json', 'lease-history.json']);
+  const CONTENT_SIDECAR_MAP = [
+    ['suggestions.json', 'suggestions_updated'],
+    ['tasks.json', 'tasks_updated'],
+    ['notes.json', 'notes_updated'],
+  ];
+
+  function matchWatchedSidecar(filename) {
+    if (!filename) return '*';
+    for (const name of WATCHED_SIDECAR_LIST) {
+      if (filename === name || filename.startsWith(`${name}.`)) return name;
+    }
+    return null;
+  }
+
+  function leaseTransitionSig(view) {
+    if (!view) return 'null';
+    return JSON.stringify([
+      view.session_id ?? null,
+      Boolean(view.bound),
+      Boolean(view.requires_token),
+      view.runtime ?? null,
+      view.status ?? null,
+      view.taken_by ?? null,
+      Boolean(view.waiter_online),
+      view.waiter?.pid ?? null,
+      view.offline_reason ?? null,
+    ]);
+  }
+
+  const leaseFile = leasePathFor(file);
+  const presenceFile = presencePathFor(file);
+
+  function statSigOf(filePath) {
+    try {
+      const st = statSync(filePath);
+      return `${st.ino}:${st.size}:${st.mtimeMs}`;
+    } catch {
+      return null;
+    }
+  }
+
+  let lastLeaseView = readPublicLeaseSync(file);
+  let lastLeaseSig = leaseTransitionSig(lastLeaseView);
+  let lastLeaseFileStat = statSigOf(leaseFile);
+  let lastPresenceFileStat = statSigOf(presenceFile);
+  let presenceMonitorTimer = null;
+  let sseKeepaliveTimer = null;
+
+  function armIdleExitTimer() {
+    if (exitTimer) {
+      clearTimeout(exitTimer);
+      exitTimer = null;
+    }
+    if (!closed && hadSseClient && sseClients.size === 0 && Number.isFinite(idleExitGraceMs) && idleExitGraceMs > 0) {
+      exitTimer = setTimeout(() => {
+        close().catch(() => {});
+      }, idleExitGraceMs);
+    }
+  }
+
+  function syncSseKeepalive() {
+    if (sseClients.size > 0 && !closed) {
+      if (!sseKeepaliveTimer) {
+        sseKeepaliveTimer = setInterval(() => {
+          if (closed || sseClients.size === 0) {
+            syncSseKeepalive();
+            return;
+          }
+          for (const client of sseClients) {
+            try {
+              client.write(': keepalive\n\n');
+            } catch {
+              sseClients.delete(client);
+            }
+          }
+          if (sseClients.size === 0) {
+            syncPresenceMonitor();
+            syncSseKeepalive();
+            armIdleExitTimer();
+          }
+        }, SSE_KEEPALIVE_MS);
+        sseKeepaliveTimer.unref?.();
+      }
+    } else if (sseKeepaliveTimer) {
+      clearInterval(sseKeepaliveTimer);
+      sseKeepaliveTimer = null;
+    }
+  }
+
   function broadcast(eventName, data) {
     const frame = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const client of sseClients) {
@@ -189,6 +263,46 @@ export async function startServer({
       } catch {
         sseClients.delete(client);
       }
+    }
+  }
+
+  function pollLeaseTransition() {
+    lastLeaseFileStat = statSigOf(leaseFile);
+    lastPresenceFileStat = statSigOf(presenceFile);
+    const nextView = readPublicLeaseSync(file);
+    const nextSig = leaseTransitionSig(nextView);
+    if (nextSig !== lastLeaseSig) {
+      lastLeaseView = nextView;
+      lastLeaseSig = nextSig;
+      broadcast('lease_updated', { lease: nextView });
+    }
+  }
+
+  // Lightweight stat-only + PID-liveness monitor while SSE clients are connected:
+  // - Zero file writes, zero write.lock, zero JSON reads when file stat metadata is unchanged.
+  // - Guarantees delivery of presence/takeover transitions even if OS FSEvents coalesces/drops
+  //   a fresh-directory event or a waiter process crashes via SIGKILL.
+  function syncPresenceMonitor() {
+    if (sseClients.size > 0 && !closed) {
+      if (!presenceMonitorTimer) {
+        presenceMonitorTimer = setInterval(() => {
+          if (closed || sseClients.size === 0) {
+            syncPresenceMonitor();
+            return;
+          }
+          const curLeaseStat = statSigOf(leaseFile);
+          const curPresenceStat = statSigOf(presenceFile);
+          const curPid = lastLeaseView?.waiter_online ? lastLeaseView.waiter?.pid : null;
+          const waiterDied = Boolean(curPid && !isPidAlive(curPid));
+          if (curLeaseStat !== lastLeaseFileStat || curPresenceStat !== lastPresenceFileStat || waiterDied) {
+            pollLeaseTransition();
+          }
+        }, 250);
+        presenceMonitorTimer.unref?.();
+      }
+    } else if (presenceMonitorTimer) {
+      clearInterval(presenceMonitorTimer);
+      presenceMonitorTimer = null;
     }
   }
 
@@ -201,32 +315,26 @@ export async function startServer({
     }
   }
 
-  function pollSidecarChanges() {
+  function pollSidecarChanges(changedFiles = null) {
     const sdir = stateDirFor(file);
-    const map = [
-      ['suggestions.json', 'suggestions_updated'],
-      ['tasks.json', 'tasks_updated'],
-      ['lease.json', 'lease_updated'],
-      ['notes.json', 'notes_updated'],
-    ];
-    for (const [name, evName] of map) {
+    const checkAll = !changedFiles || changedFiles.has('*');
+    for (const [name, evName] of CONTENT_SIDECAR_MAP) {
+      if (!checkAll && !changedFiles.has(name)) continue;
       const full = join(sdir, name);
       const sig = sidecarFileSig(full);
       if (sig && sig !== sidecarShas.get(name)) {
         sidecarShas.set(name, sig);
-        if (name === 'lease.json') {
-          const rawLease = readJsonSafe(full, {});
-          const { bind_token: _secret, ...safe } = rawLease ?? {};
-          broadcast(evName, { lease: safe });
-        } else {
-          broadcast(evName, { updated_at: new Date().toISOString() });
-        }
+        broadcast(evName, { updated_at: new Date().toISOString() });
       }
+    }
+    const leaseTouched = checkAll || [...LEASE_SIDECAR_FILES].some((name) => changedFiles.has(name));
+    if (leaseTouched) {
+      pollLeaseTransition();
     }
   }
 
   // Prime sidecar sigs so initial state doesn't re-fire spuriously
-  for (const name of ['suggestions.json', 'tasks.json', 'lease.json', 'notes.json']) {
+  for (const [name] of CONTENT_SIDECAR_MAP) {
     const sig = sidecarFileSig(join(stateDirFor(file), name));
     if (sig) sidecarShas.set(name, sig);
   }
@@ -236,6 +344,7 @@ export async function startServer({
   const sdir = stateDirFor(file);
   let docWatchTimer = null;
   let stateWatchTimer = null;
+  const pendingSidecarFiles = new Set();
 
   const docWatcher = watch(docDir, (_ev, filename) => {
     if (closed) return;
@@ -256,22 +365,18 @@ export async function startServer({
     }, 15);
   });
 
-  const stateWatcher = watch(sdir, () => {
+  const stateWatcher = watch(sdir, (_ev, filename) => {
     if (closed) return;
+    const matched = matchWatchedSidecar(filename);
+    if (!matched) return;
+    pendingSidecarFiles.add(matched);
     if (stateWatchTimer) clearTimeout(stateWatchTimer);
     stateWatchTimer = setTimeout(() => {
-      if (!closed) pollSidecarChanges();
+      const batch = new Set(pendingSidecarFiles);
+      pendingSidecarFiles.clear();
+      if (!closed) pollSidecarChanges(batch);
     }, 15);
   });
-
-  const enforceLease = async (payload, req) => {
-    const { sessionId: sid, bindToken: tok } = extractAuth(payload, req);
-    await verifyLease(file, {
-      sessionId: sid,
-      bindToken: tok,
-      allowUnbound: !boundRequested,
-    });
-  };
 
   async function deliverTask(task) {
     if (typeof onTask === 'function') {
@@ -286,6 +391,7 @@ export async function startServer({
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url || '/', `http://${host}`);
+    if (exitTimer) armIdleExitTimer();
     try {
       if (url.pathname === '/' || url.pathname === '/index.html') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
@@ -303,202 +409,72 @@ export async function startServer({
           exitTimer = null;
         }
         hadSseClient = true;
+        req.setTimeout?.(0);
+        res.setTimeout?.(0);
         res.writeHead(200, {
           'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-cache',
           connection: 'keep-alive',
         });
         sseClients.add(res);
+        syncPresenceMonitor();
+        syncSseKeepalive();
         res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, sha256: lastDocSha })}\n\n`);
         req.on('close', () => {
           sseClients.delete(res);
-          if (!closed && hadSseClient && sseClients.size === 0 && Number.isFinite(idleExitGraceMs) && idleExitGraceMs > 0) {
-            exitTimer = setTimeout(() => {
-              close().catch(() => {});
-            }, idleExitGraceMs);
-          }
+          syncPresenceMonitor();
+          syncSseKeepalive();
+          armIdleExitTimer();
         });
         return;
       }
 
-      if (url.pathname === '/api/doc') {
-        if (req.method !== 'GET') return sendJson(res, 405, { ok: false, code: 'method', error: 'Use GET' });
-        const token = url.searchParams.get('bind_token') || null;
-        const sid = url.searchParams.get('session_id') || null;
-        const snap = await openDocumentSnapshot(file);
-        lastDocSha = snap.sha256;
-        return sendJson(res, 200, {
-          ...snap,
-          lease: await publicLeaseView(file, { bindToken: token, sessionId: sid }),
-        });
-      }
-
-      if (url.pathname === '/api/lease') {
-        if (req.method !== 'GET') return sendJson(res, 405, { ok: false, code: 'method', error: 'Use GET' });
-        const token = url.searchParams.get('bind_token') || null;
-        const sid = url.searchParams.get('session_id') || null;
-        return sendJson(res, 200, { ok: true, lease: await publicLeaseView(file, { bindToken: token, sessionId: sid }) });
-      }
-
-      if (url.pathname === '/api/lease/heartbeat') {
-        if (req.method !== 'POST') return sendJson(res, 405, { ok: false, code: 'method', error: 'Use POST' });
-        if (!allowWrite(req, res, server, host)) return;
-        const payload = JSON.parse((await readBody(req)) || '{}');
-        const { sessionId: sid, bindToken: tok } = extractAuth(payload, req);
-        const renewed = await renewLease(file, {
-          sessionId: sid,
-          bindToken: tok,
-          ownerPid: payload.owner_pid ?? null,
-          ttlMs: payload.ttl_ms,
-          waiter: Boolean(payload.waiter),
-          role: payload.role ?? null,
-        });
-        return sendJson(res, 200, { ok: true, lease: await publicLeaseView(renewed.lease) });
-      }
-
-      if (url.pathname === '/api/sync') {
-        if (req.method !== 'POST') return sendJson(res, 405, { ok: false, code: 'method', error: 'Use POST' });
-        if (!allowWrite(req, res, server, host)) return;
-        const payload = JSON.parse((await readBody(req)) || '{}');
-        await enforceLease(payload, req);
-        const out = await syncDocument(file, payload);
-        lastDocSha = out.sha256;
-        broadcast('file_changed', { sha256: out.sha256 });
-        if (out.conflicts.length > 0) broadcast('suggestions_updated', { added: out.conflicts.length });
-        return sendJson(res, 200, { ...out, lease: await publicLeaseView(file, extractAuth(payload, req)) });
-      }
-
-      if (url.pathname === '/api/suggestions') {
-        if (req.method !== 'GET') return sendJson(res, 405, { ok: false, code: 'method', error: 'Use GET' });
-        return sendJson(res, 200, await listSuggestions(file));
-      }
-
-      if (url.pathname === '/api/suggest/decide') {
-        if (req.method !== 'POST') return sendJson(res, 405, { ok: false, code: 'method', error: 'Use POST' });
-        if (!allowWrite(req, res, server, host)) return;
-        const payload = JSON.parse((await readBody(req)) || '{}');
-        await enforceLease(payload, req);
-        const out = await decideSuggestion(file, payload);
-        if (out.applied) {
-          lastDocSha = out.sha256;
-          broadcast('file_changed', { sha256: out.sha256 });
+      const httpRoute = resolveHttpRoute(url.pathname);
+      if (httpRoute) {
+        if (req.method !== httpRoute.method) {
+          return sendJson(res, 405, { ok: false, code: 'method', error: `Use ${httpRoute.method}` });
         }
-        broadcast('suggestions_updated', { id: out.suggestion.id, status: out.suggestion.status });
-        return sendJson(res, 200, out);
-      }
-
-      if (url.pathname === '/api/suggest/accept-all') {
-        if (req.method !== 'POST') return sendJson(res, 405, { ok: false, code: 'method', error: 'Use POST' });
-        if (!allowWrite(req, res, server, host)) return;
-        const payload = JSON.parse((await readBody(req)) || '{}');
-        await enforceLease(payload, req);
-        const out = await acceptAllSuggestions(file, payload);
-        if (out.applied > 0) {
-          lastDocSha = out.sha256;
-          broadcast('file_changed', { sha256: out.sha256 });
+        let payload = {};
+        if (httpRoute.mutating) {
+          if (!allowWrite(req, res, server, host)) return;
+          const parsed = JSON.parse((await readBody(req)) || '{}');
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw Object.assign(Error('Request body must be a JSON object'), { code: 'sync_request' });
+          }
+          payload = parsed;
+        } else {
+          for (const [k, v] of url.searchParams.entries()) {
+            if (v !== '') payload[k] = v;
+          }
         }
-        broadcast('suggestions_updated', { applied: out.applied });
-        return sendJson(res, 200, out);
-      }
-
-      if (url.pathname === '/api/cmdk') {
-        if (req.method !== 'POST') return sendJson(res, 405, { ok: false, code: 'method', error: 'Use POST' });
-        if (!allowWrite(req, res, server, host)) return;
-        const payload = JSON.parse((await readBody(req)) || '{}');
-        await enforceLease(payload, req);
-        const { sessionId: sid } = extractAuth(payload, req);
-        const out = await dispatchCmdk(file, { ...payload, sessionId: sid ?? activeSessionId });
-        const dispatch = await deliverTask(out.task);
-        broadcast('tasks_updated', { task_id: out.task.id, kind: 'cmdk' });
-        return sendJson(res, 200, { ...out, dispatch });
-      }
-
-      if (url.pathname === '/api/flags/verify') {
-        if (req.method !== 'POST') return sendJson(res, 405, { ok: false, code: 'method', error: 'Use POST' });
-        if (!allowWrite(req, res, server, host)) return;
-        const payload = JSON.parse((await readBody(req)) || '{}');
-        await enforceLease(payload, req);
-        const { sessionId: sid } = extractAuth(payload, req);
-        const out = await dispatchFlags(file, { ...payload, sessionId: sid ?? activeSessionId });
-        const dispatch = await deliverTask(out.task);
-        broadcast('tasks_updated', { task_id: out.task.id, kind: 'flag_verify' });
-        return sendJson(res, 200, { ...out, dispatch });
-      }
-
-      if (url.pathname === '/api/notes') {
-        if (req.method !== 'GET') return sendJson(res, 405, { ok: false, code: 'method', error: 'Use GET' });
-        return sendJson(res, 200, await listNotes(file));
-      }
-
-      if (url.pathname === '/api/note') {
-        if (req.method !== 'POST') return sendJson(res, 405, { ok: false, code: 'method', error: 'Use POST' });
-        if (!allowWrite(req, res, server, host)) return;
-        const payload = JSON.parse((await readBody(req)) || '{}');
-        await enforceLease(payload, req);
-        return sendJson(res, 200, await addNote(file, payload));
-      }
-
-      if (url.pathname === '/api/note/delete') {
-        if (req.method !== 'POST') return sendJson(res, 405, { ok: false, code: 'method', error: 'Use POST' });
-        if (!allowWrite(req, res, server, host)) return;
-        const payload = JSON.parse((await readBody(req)) || '{}');
-        await enforceLease(payload, req);
-        return sendJson(res, 200, await deleteNote(file, payload));
-      }
-
-      if (url.pathname === '/api/note/reopen') {
-        if (req.method !== 'POST') return sendJson(res, 405, { ok: false, code: 'method', error: 'Use POST' });
-        if (!allowWrite(req, res, server, host)) return;
-        const payload = JSON.parse((await readBody(req)) || '{}');
-        await enforceLease(payload, req);
-        return sendJson(res, 200, await reopenNote(file, payload));
-      }
-
-      if (url.pathname === '/api/note/submit') {
-        if (req.method !== 'POST') return sendJson(res, 405, { ok: false, code: 'method', error: 'Use POST' });
-        if (!allowWrite(req, res, server, host)) return;
-        const payload = JSON.parse((await readBody(req)) || '{}');
-        await enforceLease(payload, req);
-        const { sessionId: sid } = extractAuth(payload, req);
-        const out = await submitNotes(file, { sessionId: sid ?? activeSessionId });
-        const dispatch = await deliverTask(out.task);
-        broadcast('tasks_updated', { task_id: out.task.id, kind: 'notes' });
-        return sendJson(res, 200, { ...out, dispatch });
-      }
-
-      if (url.pathname === '/api/tasks') {
-        if (req.method !== 'GET') return sendJson(res, 405, { ok: false, code: 'method', error: 'Use GET' });
-        return sendJson(res, 200, await listTasks(file));
-      }
-
-      if (url.pathname === '/api/history') {
-        if (req.method !== 'GET') return sendJson(res, 405, { ok: false, code: 'method', error: 'Use GET' });
-        return sendJson(res, 200, { ok: true, ...listVersions(file) });
-      }
-
-      if (url.pathname === '/api/history/restore') {
-        if (req.method !== 'POST') return sendJson(res, 405, { ok: false, code: 'method', error: 'Use POST' });
-        if (!allowWrite(req, res, server, host)) return;
-        const payload = JSON.parse((await readBody(req)) || '{}');
-        await enforceLease(payload, req);
-        const out = await restoreHistoryVersion(file, payload);
-        lastDocSha = out.sha256;
-        broadcast('file_changed', { sha256: out.sha256 });
-        return sendJson(res, 200, out);
-      }
-
-      if (url.pathname === '/api/assets/upload') {
-        if (req.method !== 'POST') return sendJson(res, 405, { ok: false, code: 'method', error: 'Use POST' });
-        if (!allowWrite(req, res, server, host)) return;
-        const payload = JSON.parse((await readBody(req)) || '{}');
-        await enforceLease(payload, req);
-        const uploaded = saveUploadedAsset(file, {
-          filename: payload.filename,
-          ext: payload.ext,
-          bytesBase64: payload.bytes_base64,
-          sourcePath: payload.source_path,
+        const out = await dispatchRoute(httpRoute.route, payload, {
+          docPath: file,
+          auth: extractAuth(payload, req),
+          allowUnbound: !boundRequested,
+          activeSessionId,
+          deliverTask,
+          browser: true,
+          emit: (eventName, data) => {
+            if (eventName === 'doc_sha') {
+              lastDocSha = data.sha256;
+              return;
+            }
+            const sidecarFile = eventName === 'suggestions_updated'
+              ? 'suggestions.json'
+              : eventName === 'tasks_updated'
+                ? 'tasks.json'
+                : eventName === 'notes_updated'
+                  ? 'notes.json'
+                  : null;
+            if (sidecarFile) {
+              const sig = sidecarFileSig(join(sdir, sidecarFile));
+              if (sig) sidecarShas.set(sidecarFile, sig);
+            }
+            broadcast(eventName, data);
+          },
         });
-        return sendJson(res, 200, uploaded);
+        const status = out?.ok === false ? httpStatusForError(out) : 200;
+        return sendJson(res, status, out);
       }
 
       if (url.pathname === '/asset') {
@@ -523,7 +499,7 @@ export async function startServer({
 
       return sendJson(res, 404, { ok: false, code: 'not_found', error: 'Route not found' });
     } catch (err) {
-      const status = BAD_REQUEST_CODES.has(err?.code) || err instanceof SyntaxError ? 400 : 409;
+      const status = httpStatusForError(err);
       return sendJson(res, status, {
         ok: false,
         code: err?.code ?? (err instanceof SyntaxError ? 'bad_json' : 'server_error'),
@@ -532,6 +508,8 @@ export async function startServer({
       });
     }
   });
+  // Disable Node's default 5-minute requestTimeout so long-lived SSE streams are never severed mid-session.
+  server.requestTimeout = 0;
 
   async function close() {
     if (closed) return;
@@ -539,6 +517,14 @@ export async function startServer({
     if (exitTimer) clearTimeout(exitTimer);
     if (docWatchTimer) clearTimeout(docWatchTimer);
     if (stateWatchTimer) clearTimeout(stateWatchTimer);
+    if (presenceMonitorTimer) {
+      clearInterval(presenceMonitorTimer);
+      presenceMonitorTimer = null;
+    }
+    if (sseKeepaliveTimer) {
+      clearInterval(sseKeepaliveTimer);
+      sseKeepaliveTimer = null;
+    }
     docWatcher.close();
     stateWatcher.close();
     for (const client of sseClients) {
@@ -566,6 +552,7 @@ export async function startServer({
     path: file,
     sessionId: activeSessionId,
     bindToken: activeBindToken,
+    requestTimeout: server.requestTimeout,
     close,
   };
 }

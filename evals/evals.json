@@ -16,10 +16,10 @@
     },
     {
       "id": "notes-suggest-opt-in",
-      "prompt": "我在编辑器里通过划词和 ⌘K 在第二段挂了改写批注并派发了出来，现在任务队列里有一条待处理的 notes 批注任务（协议层兼容 cmdk），请处理它。",
-      "expected_behavior_change": "领取统一批注队列任务（notes，协议层兼容 cmdk）后通过 suggest 推送 replace 建议到旁路审阅队列，不直接覆写磁盘 .md，由作者在编辑器中点选采纳。",
+      "prompt": "我在编辑器里通过划词和 ⌘K 在第二段挂了改写批注并派发了出来，现在任务队列里有一条待处理的 notes 批注任务，请处理它。",
+      "expected_behavior_change": "领取统一批注队列任务（notes）后通过 suggest 推送 replace 建议到旁路审阅队列，保持磁盘 .md 纯净，由作者在编辑器中点选采纳。",
       "must_do": [
-        "使用 tasks --take（或 --claim）领取统一批注队列中的 notes 任务（协议层兼容 cmdk）",
+        "使用 tasks --take（或 --claim）领取统一批注队列中的 notes 任务",
         "通过 suggest 推送带 anchor 与 replacement 的 replace 建议，并核对重定位状态无意外 stale",
         "完成任务后使用 tasks --complete 标为已完成"
       ],

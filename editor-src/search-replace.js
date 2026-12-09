@@ -4,25 +4,70 @@
  */
 import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
+import { buildBlockPosMap } from './pm-anchor.js';
 
 export const searchPluginKey = new PluginKey('pmSearchReplace');
 
-function findAllMatches(doc, query, caseSensitive) {
-  if (!query) return [];
-  const matches = [];
+/**
+ * Search across inline mark boundaries (`**bold**`, `*italic*`, `` `code` ``, `[link](url)`)
+ * by concatenating each textblock's visible plain text and mapping char offsets to exact PM positions (CE-14).
+ */
+export function findAllMatches(doc, query, caseSensitive = false) {
+  if (!query || !doc) return [];
   const needle = caseSensitive ? query : query.toLowerCase();
+  if (!needle) return [];
+  const matches = [];
+
   doc.descendants((node, pos) => {
-    if (!node.isText || !node.text) return;
-    const hay = caseSensitive ? node.text : node.text.toLowerCase();
+    if (!node.isTextblock) return true;
+    const map = buildBlockPosMap(node, pos);
+    const text = map.text;
+    if (!text) return false;
+
+    const hay = caseSensitive ? text : text.toLowerCase();
+    // Fast 1:1 char-index path (handles ASCII/CJK/almost all Unicode)
+    if (hay.length === text.length) {
+      let idx = 0;
+      while (idx <= hay.length - needle.length) {
+        const hit = hay.indexOf(needle, idx);
+        if (hit === -1) break;
+        const { pmFrom, pmTo } = map.toPmRange(hit, hit + needle.length);
+        if (pmTo > pmFrom) matches.push({ from: pmFrom, to: pmTo });
+        idx = hit + Math.max(1, needle.length);
+      }
+      return false;
+    }
+
+    // Rare Unicode case-folding length expansion fallback (e.g. U+0130)
+    const foldedToOrig = [];
+    let folded = '';
+    for (let i = 0; i < text.length; i += 1) {
+      const f = text[i].toLowerCase();
+      folded += f;
+      for (let k = 0; k < f.length; k += 1) foldedToOrig.push(i);
+    }
     let idx = 0;
-    while (idx <= hay.length - needle.length) {
-      const hit = hay.indexOf(needle, idx);
+    while (idx <= folded.length - needle.length) {
+      const hit = folded.indexOf(needle, idx);
       if (hit === -1) break;
-      matches.push({ from: pos + hit, to: pos + hit + needle.length });
+      const origStart = foldedToOrig[hit];
+      const origEnd = foldedToOrig[hit + needle.length - 1] + 1;
+      const { pmFrom, pmTo } = map.toPmRange(origStart, origEnd);
+      if (pmTo > pmFrom) matches.push({ from: pmFrom, to: pmTo });
       idx = hit + Math.max(1, needle.length);
     }
+    return false;
   });
+
   return matches;
+}
+
+function buildSearchDecorations(doc, query, matches, activeIndex) {
+  if (!query || matches.length === 0) return DecorationSet.empty;
+  const decos = matches.map((m, idx) => Decoration.inline(m.from, m.to, {
+    class: idx === activeIndex ? 'pm-search-match is-active' : 'pm-search-match',
+  }));
+  return DecorationSet.create(doc, decos);
 }
 
 export function createSearchExtension() {
@@ -30,35 +75,43 @@ export function createSearchExtension() {
     key: searchPluginKey,
     state: {
       init() {
-        return { query: '', caseSensitive: false, activeIndex: 0, matches: [] };
+        return { query: '', caseSensitive: false, activeIndex: 0, matches: [], decos: DecorationSet.empty };
       },
       apply(tr, prev, _oldState, newState) {
         const meta = tr.getMeta(searchPluginKey);
         if (meta) {
           const query = meta.query !== undefined ? meta.query : prev.query;
           const caseSensitive = meta.caseSensitive !== undefined ? meta.caseSensitive : prev.caseSensitive;
-          const matches = findAllMatches(newState.doc, query, caseSensitive);
+          const queryChanged = query !== prev.query || caseSensitive !== prev.caseSensitive || tr.docChanged;
+          const matches = queryChanged ? findAllMatches(newState.doc, query, caseSensitive) : prev.matches;
           let activeIndex = meta.activeIndex !== undefined ? meta.activeIndex : prev.activeIndex;
           if (matches.length === 0) activeIndex = 0;
           else activeIndex = ((activeIndex % matches.length) + matches.length) % matches.length;
-          return { query, caseSensitive, activeIndex, matches };
+          if (!queryChanged && activeIndex === prev.activeIndex) return prev;
+          return {
+            query,
+            caseSensitive,
+            activeIndex,
+            matches,
+            decos: buildSearchDecorations(newState.doc, query, matches, activeIndex),
+          };
         }
         if (tr.docChanged && prev.query) {
           const matches = findAllMatches(newState.doc, prev.query, prev.caseSensitive);
           const activeIndex = matches.length > 0 ? Math.min(prev.activeIndex, matches.length - 1) : 0;
-          return { ...prev, matches, activeIndex };
+          return {
+            ...prev,
+            matches,
+            activeIndex,
+            decos: buildSearchDecorations(newState.doc, prev.query, matches, activeIndex),
+          };
         }
         return prev;
       },
     },
     props: {
       decorations(state) {
-        const st = searchPluginKey.getState(state);
-        if (!st || !st.query || st.matches.length === 0) return DecorationSet.empty;
-        const decos = st.matches.map((m, idx) => Decoration.inline(m.from, m.to, {
-          class: idx === st.activeIndex ? 'pm-search-match is-active' : 'pm-search-match',
-        }));
-        return DecorationSet.create(state.doc, decos);
+        return searchPluginKey.getState(state)?.decos ?? DecorationSet.empty;
       },
     },
   });
@@ -181,6 +234,7 @@ export function createSearchController({ barEl, getEditor }) {
 
   findInput?.addEventListener('input', () => pushQuery(0));
   findInput?.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       stepMatch(e.shiftKey ? -1 : 1);
@@ -190,6 +244,7 @@ export function createSearchController({ barEl, getEditor }) {
     }
   });
   replaceInput?.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       replaceCurrent();
