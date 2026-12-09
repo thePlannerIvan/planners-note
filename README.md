@@ -11,11 +11,13 @@
 ---
 
 <p align="center">
-  <img src="assets/showcase/note-demo.gif" alt="Planners-note 交互演示：点选式红绿修订采纳与纯净落盘" width="100%" />
+  <a href="https://demyth.info/skills/#planners-note" title="点击观看 1080p 有声完整产品演示">
+    <img src="https://demyth.info/skills/media/planners-note-preview-v1.webp" alt="Planners Note 产品交互演示：划词批注，与 AI 共写" width="100%" />
+  </a>
 </p>
 
 <p align="center">
-  <em>点选绿字采纳修订，原磁盘 Markdown 文档保持 100% 纯净无锚点</em>
+  <em>划词批注，与 AI 共写：自己写得顺，关键处叫 AI 精修 · <a href="https://demyth.info/skills/#planners-note">观看 1080p 有声完整演示 ↗</a></em>
 </p>
 
 <p align="center">
