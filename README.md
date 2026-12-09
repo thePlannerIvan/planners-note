@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://demyth.info/skills/#planners-note" title="点击观看 1080p 有声完整产品演示">
-    <img src="https://demyth.info/skills/media/planners-note-preview-v1.webp" alt="Planners Note 产品交互演示：划词批注，与 AI 共写" width="100%" />
+    <img src="https://demyth.info/skills/media/planners-note-preview-v1.webp?v=2" alt="Planners Note 产品交互演示：划词批注，与 AI 共写" width="100%" />
   </a>
 </p>
 
