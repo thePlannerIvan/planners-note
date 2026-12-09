@@ -231,12 +231,13 @@
       tocCompactOpen: false,
       notesIntent: null,
       notesAutoOpen: false,
+      notesTransientOpen: false,
       scrolled: false,
     };
 
     const isTocOverlay = () => state.width > 0 && state.width < LAYOUT_COMPACT;
     const tocOpen = () => (isTocOverlay() ? state.tocCompactOpen : !state.tocCollapsed);
-    const notesOpen = () => state.notesIntent ?? (state.notesAutoOpen && state.mode !== 'narrow');
+    const notesOpen = () => state.notesIntent ?? (state.notesTransientOpen || (state.notesAutoOpen && state.mode !== 'narrow'));
     let notesHome = null;
     let tocHome = null;
 
@@ -325,6 +326,7 @@
           else state.tocCollapsed = !state.tocCollapsed;
         } else if (panel === 'notes') {
           state.notesIntent = !notesOpen();
+          state.notesTransientOpen = false;
         }
         return apply();
       });
@@ -332,6 +334,15 @@
 
     function setAutoNotes(open) {
       state.notesAutoOpen = Boolean(open);
+      if (!state.notesAutoOpen) state.notesTransientOpen = false;
+      return apply();
+    }
+
+    function openAuto(panel) {
+      if (panel !== 'notes') return apply();
+      if (state.notesIntent === false) state.notesIntent = null;
+      state.notesAutoOpen = true;
+      if (state.mode === 'narrow') state.notesTransientOpen = true;
       return apply();
     }
 
@@ -376,7 +387,7 @@
       };
     }
 
-    return { state, apply, bind, measure, toggle, setAutoNotes, tocOpen, notesOpen, isTocOverlay };
+    return { state, apply, bind, measure, toggle, setAutoNotes, openAuto, tocOpen, notesOpen, isTocOverlay };
   }
 
   return { clampFontSize, createFontSize, createViewPrefs, createLayout, layoutMode };

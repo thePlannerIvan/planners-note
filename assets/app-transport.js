@@ -160,6 +160,7 @@
             handlers.file_changed?.(payload);
             handlers.suggestions_updated?.(payload);
             handlers.tasks_updated?.(payload);
+            handlers.notes_updated?.(payload);
           });
         }
         return () => {};

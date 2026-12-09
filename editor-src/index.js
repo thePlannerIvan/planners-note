@@ -15,6 +15,7 @@ import {
   htmlTableToMarkdownTable,
   nodeFingerprint,
   parseImageLine,
+  parseInlineMarkdownToPmNodes,
   parseMarkdownFragmentToPmNodes,
   parseMarkdownToPmDoc,
   parseTableBlock,
@@ -29,21 +30,29 @@ import { createClipboardHandlers } from './clipboard.js';
 import { copyRichHtml, exportStandaloneHtml, printPdf } from './export.js';
 import { createLinkPopover } from './link-popover.js';
 import {
+  buildBlockPosMap,
+  buildDocPosMap,
   capturePmAnchor,
   computeHeadingSubtreeIndices,
   extractTopBlocks,
   headingAtPmPos,
   outlineOfPm,
   resolveAnchorInPm,
+  resolveMinimalNoteRange,
 } from './pm-anchor.js';
 import { createSearchController, createSearchExtension } from './search-replace.js';
 import { createSlashMenuController } from './slash-menu.js';
+import {
+  classifyReplaceSuggestion,
+  computeRichInlineDiff,
+} from './suggestions.js';
 import {
   createAiSuggestionsPlugin,
   dispatchAcceptAllPmSuggestions,
   dispatchAcceptPmSuggestion,
   dispatchStepPmSuggestion,
   getPendingReplaceList,
+  getSuggestionResolutionSummary,
   suggestionsPluginKey,
 } from './extensions/ai-suggestions.js';
 import { CalloutNode, createCollapsibleQuotePlugin } from './extensions/callout.js';
@@ -58,6 +67,7 @@ export {
   Editor,
   splitRawBlocks,
   parseMarkdownToPmDoc,
+  parseInlineMarkdownToPmNodes,
   parseMarkdownFragmentToPmNodes,
   serializePmDocDirty,
   serializeNodeToMarkdown,
@@ -68,6 +78,14 @@ export {
   tsvToMarkdownTable,
   htmlTableToMarkdownTable,
   parseImageLine,
+  buildBlockPosMap,
+  buildDocPosMap,
+  capturePmAnchor,
+  resolveAnchorInPm,
+  resolveMinimalNoteRange,
+  classifyReplaceSuggestion,
+  computeRichInlineDiff,
+  getSuggestionResolutionSummary,
 };
 
 function bytesToBase64(bytes) {
@@ -203,6 +221,43 @@ export function createEditor({
       activeIndex: list.length > 0 ? activeIndex : -1,
       activeId: list[activeIndex]?.id ?? null,
     });
+  };
+
+  const scrollTopbarClearedTo = (viewportTop) => {
+    const bar = document.querySelector('.topbar');
+    const offset = (bar?.getBoundingClientRect().height ?? 48) + 28;
+    window.scrollTo({ top: Math.max(0, window.scrollY + viewportTop - offset), behavior: 'smooth' });
+  };
+
+  const scrollSuggestionSmooth = (suggestion) => {
+    if (!suggestion || !editor || editor.isDestroyed) return;
+    try {
+      const id = suggestion.id;
+      const el = id
+        ? [...wysiwygMount.querySelectorAll('.cm-pmd-replace[data-suggestion-id], .pm-pmd-stack-del[data-suggestion-id]')]
+            .find((node) => node.dataset.suggestionId === id)
+        : null;
+      const rect = el?.getBoundingClientRect?.();
+      if (rect && (rect.height > 0 || rect.width > 0)) {
+        scrollTopbarClearedTo(rect.top);
+        return;
+      }
+      const pmFrom = suggestion.pmResolved?.pmFrom;
+      if (Number.isInteger(pmFrom)) {
+        const safePos = Math.max(0, Math.min(pmFrom, editor.state.doc.content.size));
+        const coords = editor.view.coordsAtPos(safePos);
+        scrollTopbarClearedTo(coords.top);
+      }
+    } catch { /* ignore */ }
+  };
+
+  const stepAndRevealSuggestion = (delta) => {
+    if (destroyed || sourceMode || !editor || editor.isDestroyed) return null;
+    const hit = dispatchStepPmSuggestion(editor.view, delta, { scrollIntoView: false });
+    if (!hit) return null;
+    emitActiveSuggestionState();
+    scrollSuggestionSmooth(hit.suggestion);
+    return hit;
   };
 
   const applyRemoteContent = (nextText, nextSha256, { force = false } = {}) => {
@@ -522,16 +577,7 @@ export function createEditor({
       onOpenNoteShortcut(null);
       return;
     }
-    const { from, to, empty } = editor.state.selection;
-    let targetFrom = from;
-    let targetTo = to;
-    if (empty) {
-      const $from = editor.state.selection.$from;
-      if ($from.depth >= 1) {
-        targetFrom = $from.start(1);
-        targetTo = $from.end(1);
-      }
-    }
+    const { from: targetFrom, to: targetTo } = resolveMinimalNoteRange(editor.state);
     onOpenNoteShortcut(capturePmAnchor(editor.state, targetFrom, targetTo, getSerializedContent()));
   };
 
@@ -615,18 +661,8 @@ export function createEditor({
           searchCtrl.open(true);
           return true;
         },
-        'Alt-ArrowDown': () => {
-          const hit = dispatchStepPmSuggestion(this.editor.view, 1);
-          if (!hit) return false;
-          emitActiveSuggestionState();
-          return true;
-        },
-        'Alt-ArrowUp': () => {
-          const hit = dispatchStepPmSuggestion(this.editor.view, -1);
-          if (!hit) return false;
-          emitActiveSuggestionState();
-          return true;
-        },
+        'Alt-ArrowDown': () => Boolean(stepAndRevealSuggestion(1)),
+        'Alt-ArrowUp': () => Boolean(stepAndRevealSuggestion(-1)),
         'Alt-Enter': () => {
           const { list, activeIndex } = getPendingReplaceList(this.editor.state);
           const target = list[activeIndex];
@@ -853,9 +889,7 @@ export function createEditor({
     }
     try {
       const coords = editor.view.coordsAtPos(from);
-      const bar = document.querySelector('.topbar');
-      const offset = (bar?.getBoundingClientRect().height ?? 48) + 28;
-      window.scrollTo({ top: Math.max(0, window.scrollY + coords.top - offset), behavior: 'smooth' });
+      scrollTopbarClearedTo(coords.top);
     } catch { /* ignore */ }
     if (flash) {
       clearTimeout(flashTimer);
@@ -942,16 +976,13 @@ export function createEditor({
     acceptSuggestion: acceptSuggestionLocal,
     acceptAllSuggestions: acceptAllSuggestionsLocal,
     rejectSuggestion: rejectSuggestionLocal,
-    stepSuggestion: (delta) => {
-      if (destroyed || sourceMode) return null;
-      const hit = dispatchStepPmSuggestion(editor.view, delta);
-      emitActiveSuggestionState();
-      return hit;
-    },
+    stepSuggestion: (delta) => stepAndRevealSuggestion(delta),
     getActiveSuggestionState: () => {
       const { list, activeIndex } = getPendingReplaceList(editor.state);
       return { total: list.length, activeIndex, activeId: list[activeIndex]?.id ?? null };
     },
+    getResolvedSuggestionIds: () => getSuggestionResolutionSummary(editor.state).resolvedIds,
+    getSuggestionResolutionSummary: () => getSuggestionResolutionSummary(editor.state),
     setFlashRange: (range) => {
       if (destroyed) return;
       const pmRange = range && Number.isInteger(range.pmFrom)

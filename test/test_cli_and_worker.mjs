@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const CLI = join(ROOT, 'scripts', 'planners-note.mjs');
@@ -16,9 +16,9 @@ function makeTempDoc(content = '# CLI Doc\n\nTarget sentence for testing.\n') {
   return { dir, docPath };
 }
 
-function runCli(args, { stdin = null, env = {} } = {}) {
+function runCli(args, { stdin = null, env = {}, cliPath = CLI } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [CLI, ...args], {
+    const child = spawn(process.execPath, [cliPath, ...args], {
       cwd: ROOT,
       env: { ...process.env, ...env },
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -376,4 +376,123 @@ test('planners-note --help and subcommand --help print tailored usage and exit 0
   assert.equal(tasksHelp.code, 0);
   assert.ok(tasksHelp.stdout.includes('--complete <id>'));
   assert.ok(tasksHelp.stdout.includes('flag_verify'));
+});
+
+test('CLI executes --help, suggest, and tasks when invoked through a symlinked package path', async () => {
+  const linkDir = mkdtempSync(join(tmpdir(), 'planners-note-symlink-'));
+  const initial = '# Symlink Doc\n\nOriginal sentence for symlink check.\n';
+  const { dir: docDir, docPath } = makeTempDoc(initial);
+  try {
+    const symlinkRoot = join(linkDir, 'planners-note');
+    symlinkSync(ROOT, symlinkRoot, 'dir');
+    const symlinkCli = join(symlinkRoot, 'scripts', 'planners-note.mjs');
+
+    // 1. --help through symlink path
+    const helpRes = await runCli(['--help'], { cliPath: symlinkCli });
+    assert.equal(helpRes.code, 0, helpRes.stderr);
+    assert.ok(helpRes.stdout.includes('Planners-note CLI'), `Expected usage stdout, got: ${JSON.stringify(helpRes.stdout)}`);
+    for (const sub of ['open', 'surface', 'wait', 'suggest', 'tasks', 'validate-assets', 'command']) {
+      assert.ok(helpRes.stdout.includes(sub), `Missing subcommand ${sub} via symlink --help`);
+    }
+
+    // 2. suggest through symlink path
+    const payload = JSON.stringify({
+      suggestions: [
+        {
+          kind: 'replace',
+          source: 'editor',
+          anchor: { exact: 'Original sentence' },
+          replacement: 'Revised sentence',
+          reason: 'symlink regression test',
+        },
+      ],
+    });
+    const sugRes = await runCli(['suggest', docPath, '--json-stdin'], {
+      cliPath: symlinkCli,
+      stdin: payload,
+    });
+    assert.equal(sugRes.code, 0, sugRes.stderr);
+    assert.ok(sugRes.stdout.trim().length > 0, 'Expected non-empty JSON output from suggest via symlink');
+    const sugJson = JSON.parse(sugRes.stdout);
+    assert.equal(sugJson.ok, true);
+    assert.equal(sugJson.added.length, 1);
+    assert.equal(readFileSync(docPath, 'utf8'), initial);
+
+    // 3. tasks through symlink path
+    const tasksRes = await runCli(['tasks', docPath], { cliPath: symlinkCli });
+    assert.equal(tasksRes.code, 0, tasksRes.stderr);
+    assert.ok(tasksRes.stdout.trim().length > 0, 'Expected non-empty JSON output from tasks via symlink');
+    const tasksJson = JSON.parse(tasksRes.stdout);
+    assert.equal(tasksJson.ok, true);
+    assert.ok(Array.isArray(tasksJson.tasks));
+
+    // 4. Unknown subcommand exits 2 instead of silently exiting 0
+    const badRes = await runCli(['no-such-subcommand'], { cliPath: symlinkCli });
+    assert.equal(badRes.code, 2);
+    assert.ok(badRes.stderr.includes('Unknown subcommand'));
+  } finally {
+    rmSync(linkDir, { recursive: true, force: true });
+    rmSync(docDir, { recursive: true, force: true });
+  }
+});
+
+test('importing planners-note.mjs as an ES module does not trigger CLI execution', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'planners-note-esm-import-'));
+  try {
+    const symlinkRoot = join(tempDir, 'planners-note');
+    symlinkSync(ROOT, symlinkRoot, 'dir');
+    const symlinkCliUrl = pathToFileURL(join(symlinkRoot, 'scripts', 'planners-note.mjs')).href;
+    const realCliUrl = pathToFileURL(CLI).href;
+
+    // Case 1: imported by another script invoked with CLI-like args (`--help`)
+    const importerScript = join(tempDir, 'importer.mjs');
+    writeFileSync(
+      importerScript,
+      `import { COMMAND_BACKEND } from ${JSON.stringify(symlinkCliUrl)};\nprocess.stdout.write('IMPORTED:' + COMMAND_BACKEND + '\\n');\n`,
+      'utf8',
+    );
+    const scriptRes = await runCli(['--help'], { cliPath: importerScript });
+    assert.equal(scriptRes.code, 0, scriptRes.stderr);
+    assert.equal(scriptRes.stdout.trim(), 'IMPORTED:planners-note/1');
+
+    // Case 2: imported from node -e (where process.argv[1] is undefined)
+    const evalRes = await new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        ['--input-type=module', '-e', `import { COMMAND_BACKEND } from ${JSON.stringify(realCliUrl)}; process.stdout.write('EVAL:' + COMMAND_BACKEND + '\\n');`],
+        { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (c) => { stdout += c; });
+      child.stderr.on('data', (c) => { stderr += c; });
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+    assert.equal(evalRes.code, 0, evalRes.stderr);
+    assert.equal(evalRes.stdout.trim(), 'EVAL:planners-note/1');
+
+    // Case 3: nonexistent process.argv[1] does not throw during module load
+    const missingArgvRes = await new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `process.argv[1] = ${JSON.stringify(join(tempDir, 'does-not-exist.mjs'))}; const mod = await import(${JSON.stringify(realCliUrl)}); process.stdout.write('MISSING:' + mod.COMMAND_BACKEND + '\\n');`,
+        ],
+        { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (c) => { stdout += c; });
+      child.stderr.on('data', (c) => { stderr += c; });
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+    assert.equal(missingArgvRes.code, 0, missingArgvRes.stderr);
+    assert.equal(missingArgvRes.stdout.trim(), 'MISSING:planners-note/1');
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
 });

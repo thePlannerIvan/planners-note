@@ -321,3 +321,87 @@ test('queue roundtrip: external +55-line shift relocates replace/flag and rewrit
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('note lifecycle: completeTask marks only matching task submitted notes as handled; reopenNote resets submitted or handled note to draft with null task_id', async () => {
+  const initial = [
+    '# Lifecycle Doc',
+    '',
+    'First paragraph for task one.',
+    '',
+    'Second paragraph for task two.',
+    '',
+    'Third paragraph stays draft.',
+    '',
+  ].join('\n');
+
+  const { dir, docPath } = makeTempDoc(initial);
+  try {
+    // Batch 1 -> task1
+    const a1 = await addNote(docPath, { text: '优化第一段', anchor: { exact: 'First paragraph for task one.' } });
+    const a2 = await addNote(docPath, { text: '通篇加个总结', scope: 'doc' });
+    const sub1 = await submitNotes(docPath, { sessionId: 'sess-life' });
+    assert.equal(sub1.task.kind, 'notes');
+    assert.equal(sub1.notes.filter((n) => n.status === 'submitted' && n.task_id === sub1.task.id).length, 2);
+
+    // Batch 2 -> task2 (different notes task)
+    const b1 = await addNote(docPath, { text: '重写第二段', anchor: { exact: 'Second paragraph for task two.' } });
+    const sub2 = await submitNotes(docPath, { sessionId: 'sess-life' });
+    assert.equal(sub2.task.kind, 'notes');
+    assert.notEqual(sub2.task.id, sub1.task.id);
+
+    // Remaining draft note (not submitted yet) + unrelated cmdk task
+    const d1 = await addNote(docPath, { text: '第三段先记个草稿', anchor: { exact: 'Third paragraph stays draft.' } });
+    const cmdk = await dispatchCmdk(docPath, { prompt: '无关指令', sessionId: 'sess-life' });
+
+    // Completing a non-notes task MUST NOT affect any notes
+    await completeTask(docPath, { task_id: cmdk.task.id, summary: 'cmdk done' });
+    const afterCmdk = (await listNotes(docPath)).notes;
+    assert.equal(afterCmdk.find((n) => n.id === a1.note.id).status, 'submitted');
+    assert.equal(afterCmdk.find((n) => n.id === b1.note.id).status, 'submitted');
+    assert.equal(afterCmdk.find((n) => n.id === d1.note.id).status, 'draft');
+
+    // Completing task1 transitions ONLY task1's submitted notes to handled
+    const done1 = await completeTask(docPath, { task_id: sub1.task.id, summary: 'batch 1 done' });
+    assert.equal(done1.task.status, 'completed');
+    const afterDone1 = (await listNotes(docPath)).notes;
+    assert.equal(afterDone1.find((n) => n.id === a1.note.id).status, 'handled');
+    assert.equal(afterDone1.find((n) => n.id === a2.note.id).status, 'handled');
+    assert.equal(afterDone1.find((n) => n.id === b1.note.id).status, 'submitted');
+    assert.equal(afterDone1.find((n) => n.id === d1.note.id).status, 'draft');
+
+    // Reopening a handled note transitions it back to draft and clears task_id
+    const reopenedHandled = await reopenNote(docPath, { id: a1.note.id });
+    assert.equal(reopenedHandled.note.status, 'draft');
+    assert.equal(reopenedHandled.note.task_id, null);
+
+    // Reopening a submitted note also transitions it back to draft and clears task_id
+    const reopenedSubmitted = await reopenNote(docPath, { id: b1.note.id });
+    assert.equal(reopenedSubmitted.note.status, 'draft');
+    assert.equal(reopenedSubmitted.note.task_id, null);
+
+    // Completing task2 after b1 was reopened MUST NOT turn b1 into handled
+    await completeTask(docPath, { task_id: sub2.task.id, summary: 'batch 2 done' });
+    const afterDone2 = (await listNotes(docPath)).notes;
+    assert.equal(afterDone2.find((n) => n.id === b1.note.id).status, 'draft');
+    assert.equal(afterDone2.find((n) => n.id === b1.note.id).task_id, null);
+    assert.equal(afterDone2.find((n) => n.id === a2.note.id).status, 'handled');
+
+    // Submitting again creates a new task containing reopened a1, b1 and draft d1
+    const sub3 = await submitNotes(docPath, { sessionId: 'sess-life' });
+    assert.equal(sub3.task.kind, 'notes');
+    assert.notEqual(sub3.task.id, sub1.task.id);
+    assert.notEqual(sub3.task.id, sub2.task.id);
+    assert.equal(sub3.task.items.length, 3);
+    const idsInTask3 = new Set(sub3.task.items.map((item) => item.note_id));
+    assert.equal(idsInTask3.has(a1.note.id), true);
+    assert.equal(idsInTask3.has(b1.note.id), true);
+    assert.equal(idsInTask3.has(d1.note.id), true);
+    assert.equal(idsInTask3.has(a2.note.id), false);
+
+    const finalNotes = (await listNotes(docPath)).notes;
+    assert.equal(finalNotes.find((n) => n.id === a1.note.id).task_id, sub3.task.id);
+    assert.equal(finalNotes.find((n) => n.id === b1.note.id).task_id, sub3.task.id);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

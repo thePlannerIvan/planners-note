@@ -20,7 +20,7 @@
 | `index.html` | — | 自包含所见即所得`编辑前端（Editor Frontend）`（按内容哈希跳过重复写入） |
 | `baseline.json` | `planners-note-baseline/1` | 最多 16 份同步基线快照，供三路合并使用 |
 | `suggestions.json` | `planners-note-suggestions/1` | `审阅队列`（`replace` / `flag` 建议与`旁路锚定`信息） |
-| `notes.json` | `planners-note-notes/1` | 批注抽屉草稿、已提交及重开记录 |
+| `notes.json` | `planners-note-notes/1` | 批注抽屉记录（`draft` 待发 / `submitted` 已派发 / `handled` 已处理，支持撤回重编与删除） |
 | `tasks.json` | `planners-note-tasks/1` | 统一待办任务队列（`notes` / `flag_verify`，协议层兼容 `cmdk`） |
 | `lease.json` | `planners-note-lease/1` | 当前唯一活跃会话租约与 `waiter` 在线状态 |
 | `lease-history.json` | `planners-note-lease/1` | 已失效（`superseded`）会话审计记录（上限 64 条） |
@@ -35,7 +35,8 @@
 
 ## 4. 建议与图片资产结构
 
-- **`suggestion` 对象**：`id`、`kind`（`replace | flag`）、`source`（`agent | cmdk | editor | protocol | external`）、`anchor`（`{ headingPath, exact, prefix, suffix, blockHash }`）、`replacement`（`replace` 为字符串，纯删除为空串）、`reason`、`severity`（`high | medium | low | null`）、`verifyHint`、`status`（`pending | accepted | rejected | checked | stale`）。
+- **`suggestion` 对象**：`id`、`kind`（`replace | flag`）、`source`（`agent | cmdk | editor | protocol | external`）、`anchor`（`{ headingPath, exact, prefix, suffix, blockHash }`）、`replacement`（`replace` 为字符串，纯删除为空串）、`reason`、`severity`（`high | medium | low | null`）、`verifyHint`、`status`（`pending | accepted | rejected | checked | stale`）。前端在所见即所得文档树内映射不到某条建议时，不将其计入底栏`审阅微条`，而在右栏显式提供后端按 Markdown 偏移直接应用（`suggest_decide` `apply: true`）或忽略兜底。
+- **`note` 生命周期联动**：`tasks --complete` 完结 `kind: "notes"` 任务时，同步将关联 `task_id` 的 `submitted` 批注流转为 `handled` 并触发 `notes_updated`；`note_reopen` 可将 `submitted` 或 `handled` 批注重新拉回 `draft` 并解除旧 `task_id`。
 - **上传与 `doc-assets/1`**：前端贴图/拖图通过 `asset_upload` 或 `/api/assets/upload` 校验文件真实字节签名（magic bytes）后写入 `<doc-dir>/assets/<YYYYMMDD-HHmmss>-<4hex>.<ext>`（同目录已有图直接复用原相对路径）；下游使用 `validate-assets` 核验 `doc-assets/1` 与正文图片、磁盘字节三边一致。
 
 ## 5. 机器同步路由索引（由 `test/test_contract_sync.mjs` 守卫）

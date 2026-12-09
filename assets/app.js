@@ -2,7 +2,7 @@
  * Planners-note Frontend Orchestrator:
  *   - Refined Bear Float Paper + Icon-First Zero-Decoration-Bar Chrome
  *   - Unified `⌘K` & selection comment queue + bidirectional prose highlight
- *   - Floating keyboard-driven Review Dock (`↑/↓`, `Alt+↵`, `Alt+⌫`, Accept All, Verify Flags)
+ *   - Streamlined floating Review Dock (`↑/↓`, Accept All, Verify Flags) & right-drawer unmapped fallback
  *   - Dual-host transport (Local HTTP+SSE / DSH Sidebar ReviewBridge)
  */
 'use strict';
@@ -21,6 +21,7 @@
     search: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>',
     undo: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6.5H10a3 3 0 0 1 0 6H7M6 4 3.5 6.5 6 9"/></svg>',
     trash: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.2a1 1 0 0 0 1 .8h3.8a1 1 0 0 0 1-.8l.6-8.2"/></svg>',
+    chevronRight: '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg>',
   };
 
   const TOOLBAR_HTML = `
@@ -55,15 +56,23 @@
   let suggestionsState = [];
   let tasksState = [];
   let activeSuggestionInfo = { total: 0, activeIndex: -1, activeId: null };
+  let lastUnmappedReplaceSig = '';
   let pendingDraft = null;
   let savingDraftPromise = null;
+  let editingNote = null;
+  let committingEditPromise = null;
+  let editingReplacingId = null;
+  let isRenderingNotes = false;
   let selectionPayload = null;
   let toastTimer = null;
   let toastHideTimer = null;
   let toastGen = 0;
   let latestWordCount = null;
   let wordCountDetailed = false;
+  let handledGroupOpen = false;
   const pendingNoteDeletes = new Map();
+  const pendingNoteDeletePromises = new Map();
+  const applyingUnmappedIds = new Set();
 
   function readBindTokenFromHash() {
     try {
@@ -185,6 +194,7 @@
     const busyTasks = tasksState.filter((t) => t.status === 'pending' || t.status === 'claimed');
     const busy = busyTasks.length > 0;
 
+    const prevSuperseded = leaseSuperseded;
     if (effectiveLease?.status === 'superseded') {
       leaseSuperseded = true;
       editor?.setReadOnlySuperseded?.(true);
@@ -197,7 +207,8 @@
       if (popTitle) popTitle.textContent = '当前会话已被接管';
       if (popSession) popSession.textContent = shortId || '—';
       if (popChannel) popChannel.textContent = '请切换到新会话窗口';
-      renderSubmitState();
+      if (prevSuperseded !== leaseSuperseded && editor) renderNotes();
+      else renderSubmitState();
       renderReviewDock();
       return;
     }
@@ -225,7 +236,8 @@
       if (popSession) popSession.textContent = shortId || '本地收件箱';
       if (popChannel) popChannel.textContent = '批注暂存本地，回到对话即可处理';
     }
-    renderSubmitState();
+    if (prevSuperseded !== leaseSuperseded && editor) renderNotes();
+    else renderSubmitState();
     renderReviewDock();
   }
 
@@ -299,15 +311,35 @@
     pop.style.top = `${top}px`;
   }
 
+  function getSuggestionResolutionBuckets() {
+    const summary = editor?.getSuggestionResolutionSummary?.();
+    const resolvedReplaceIds = Array.isArray(summary?.resolvedReplaceIds) ? summary.resolvedReplaceIds : [];
+    const unmappedReplaceIds = Array.isArray(summary?.unmappedReplaceIds) ? summary.unmappedReplaceIds : [];
+    const unmappedReplaceIdSet = new Set(unmappedReplaceIds);
+    const unmappedReplaces = suggestionsState.filter(
+      (s) => s.kind === 'replace' && s.status === 'pending' && s.resolved?.status !== 'stale' && unmappedReplaceIdSet.has(s.id),
+    );
+    const activeFlags = suggestionsState.filter(
+      (s) => s.kind === 'flag' && (s.status === 'pending' || s.status === 'checked'),
+    );
+    const checkedFlags = activeFlags.filter((s) => s.status === 'checked');
+    const staleItems = suggestionsState.filter((s) => s.status === 'stale');
+    return {
+      mappedTotal: resolvedReplaceIds.length,
+      resolvedReplaceIds,
+      unmappedReplaces,
+      activeFlags,
+      checkedFlags,
+      staleItems,
+    };
+  }
+
   function renderReviewDock() {
     const dock = $('#reviewDock');
     if (!dock) return;
-    const pendingReplaces = suggestionsState.filter(
-      (s) => s.kind === 'replace' && s.status === 'pending' && s.resolved?.status !== 'stale',
-    );
-    const checkedFlags = suggestionsState.filter((s) => s.kind === 'flag' && s.status === 'checked');
+    const { mappedTotal, checkedFlags } = getSuggestionResolutionBuckets();
 
-    if (pendingReplaces.length === 0 && checkedFlags.length === 0) {
+    if (mappedTotal === 0 && checkedFlags.length === 0) {
       dock.hidden = true;
       dock.replaceChildren();
       return;
@@ -328,14 +360,13 @@
       return btn;
     };
 
-    if (pendingReplaces.length > 0) {
-      const total = activeSuggestionInfo.total || pendingReplaces.length;
+    if (mappedTotal > 0) {
       const curNum = activeSuggestionInfo.activeIndex >= 0
-        ? Math.min(total, activeSuggestionInfo.activeIndex + 1)
+        ? Math.min(mappedTotal, activeSuggestionInfo.activeIndex + 1)
         : 1;
       const count = document.createElement('span');
       count.className = 'review-dock-count';
-      count.textContent = `${curNum} / ${total}`;
+      count.textContent = `${curNum} / ${mappedTotal}`;
 
       const prevBtn = makeIconBtn(ICON.prev, '上一条 (Alt+↑)', 'prev');
       prevBtn.addEventListener('click', () => { editor?.stepSuggestion?.(-1); });
@@ -346,27 +377,15 @@
       const sep = document.createElement('span');
       sep.className = 'review-dock-sep';
 
-      const acceptBtn = makeIconBtn(ICON.check, '采纳当前 (Alt+↵)', 'accept', 'is-primary');
-      acceptBtn.addEventListener('click', () => {
-        const id = activeSuggestionInfo.activeId || pendingReplaces[0]?.id;
-        if (id) void handleAcceptSuggestion(id);
-      });
-
-      const rejectBtn = makeIconBtn(ICON.cross, '保留原文 (Alt+⌫)', 'reject', 'is-danger');
-      rejectBtn.addEventListener('click', () => {
-        const id = activeSuggestionInfo.activeId || pendingReplaces[0]?.id;
-        if (id) void handleRejectSuggestion(id);
-      });
-
-      const acceptAllBtn = makeIconBtn(ICON.checkAll, `全部采纳 (${pendingReplaces.length})`, 'accept-all', 'is-primary');
+      const acceptAllBtn = makeIconBtn(ICON.checkAll, `全部采纳 (${mappedTotal})`, 'accept-all', 'is-primary');
       acceptAllBtn.id = 'acceptAllBtn';
       acceptAllBtn.addEventListener('click', () => { void acceptAllPendingReplaces(); });
 
-      dock.append(count, prevBtn, nextBtn, sep, acceptBtn, rejectBtn, acceptAllBtn);
+      dock.append(count, prevBtn, nextBtn, sep, acceptAllBtn);
     }
 
     if (checkedFlags.length > 0) {
-      if (pendingReplaces.length > 0) {
+      if (mappedTotal > 0) {
         const sep2 = document.createElement('span');
         sep2.className = 'review-dock-sep';
         dock.append(sep2);
@@ -384,23 +403,97 @@
     }
   }
 
+  function formatUnmappedPreview(raw) {
+    const cleaned = formatNoteQuote(raw);
+    if (cleaned) return cleaned;
+    return String(raw ?? '').replace(/\s+/g, ' ').trim();
+  }
+
   function renderSuggestionsUi() {
     const drawer = $('#suggestionsDrawer');
-    const pendingReplaces = suggestionsState.filter(
-      (s) => s.kind === 'replace' && s.status === 'pending' && s.resolved?.status !== 'stale',
-    );
-    const activeFlags = suggestionsState.filter(
-      (s) => s.kind === 'flag' && (s.status === 'pending' || s.status === 'checked'),
-    );
-    const staleItems = suggestionsState.filter((s) => s.status === 'stale');
+    const { unmappedReplaces, activeFlags, staleItems } = getSuggestionResolutionBuckets();
+    lastUnmappedReplaceSig = unmappedReplaces.map((s) => s.id).join(',');
 
     renderReviewDock();
 
     if (drawer) {
       drawer.replaceChildren();
-      const hasDrawerItems = activeFlags.length > 0 || staleItems.length > 0;
+      const hasDrawerItems = unmappedReplaces.length > 0 || activeFlags.length > 0 || staleItems.length > 0;
       drawer.hidden = !hasDrawerItems;
       if (hasDrawerItems) {
+        if (unmappedReplaces.length > 0) {
+          const head = document.createElement('div');
+          head.className = 'suggestions-drawer-head';
+          head.textContent = `未能在正文定位 (${unmappedReplaces.length})`;
+          drawer.append(head);
+
+          const list = document.createElement('div');
+          list.className = 'unmapped-list';
+          list.id = 'unmappedList';
+          for (const s of unmappedReplaces) {
+            const row = document.createElement('div');
+            row.className = 'unmapped-row';
+            row.dataset.suggestionId = s.id;
+
+            const rowHead = document.createElement('div');
+            rowHead.className = 'unmapped-row-head';
+
+            const orig = document.createElement('span');
+            orig.className = 'unmapped-row-orig';
+            orig.textContent = formatUnmappedPreview(s.anchor?.exact) || '原片段';
+
+            const acts = document.createElement('div');
+            acts.className = 'unmapped-row-actions';
+
+            const applyBtn = document.createElement('button');
+            applyBtn.type = 'button';
+            applyBtn.className = 'pm-icon-btn is-primary';
+            applyBtn.dataset.unmappedAction = 'apply';
+            applyBtn.title = '直接应用到原文';
+            applyBtn.setAttribute('aria-label', '直接应用到原文');
+            applyBtn.disabled = leaseSuperseded;
+            applyBtn.innerHTML = ICON.check;
+            applyBtn.addEventListener('mousedown', (e) => e.preventDefault());
+            applyBtn.addEventListener('click', () => { void handleApplyUnmappedSuggestion(s.id); });
+
+            const rejectBtn = document.createElement('button');
+            rejectBtn.type = 'button';
+            rejectBtn.className = 'pm-icon-btn is-danger';
+            rejectBtn.dataset.unmappedAction = 'reject';
+            rejectBtn.title = '忽略';
+            rejectBtn.setAttribute('aria-label', '忽略');
+            rejectBtn.disabled = leaseSuperseded;
+            rejectBtn.innerHTML = ICON.cross;
+            rejectBtn.addEventListener('mousedown', (e) => e.preventDefault());
+            rejectBtn.addEventListener('click', () => { void handleRejectSuggestion(s.id); });
+
+            acts.append(applyBtn, rejectBtn);
+            rowHead.append(orig, acts);
+
+            const replRow = document.createElement('div');
+            replRow.className = 'unmapped-row-repl';
+            const arrow = document.createElement('span');
+            arrow.className = 'unmapped-row-arrow';
+            arrow.setAttribute('aria-hidden', 'true');
+            arrow.textContent = '→';
+            const replText = document.createElement('span');
+            const isDelete = String(s.replacement ?? '').trim() === '';
+            replText.className = isDelete ? 'unmapped-row-repl-text is-delete' : 'unmapped-row-repl-text';
+            replText.textContent = isDelete ? '删除' : formatUnmappedPreview(s.replacement);
+            replRow.append(arrow, replText);
+
+            row.append(rowHead, replRow);
+            if (s.reason) {
+              const reason = document.createElement('span');
+              reason.className = 'unmapped-row-reason';
+              reason.textContent = s.reason;
+              row.append(reason);
+            }
+            list.append(row);
+          }
+          drawer.append(list);
+        }
+
         if (activeFlags.length > 0) {
           const head = document.createElement('div');
           head.className = 'suggestions-drawer-head';
@@ -424,7 +517,7 @@
             body.className = 'flag-check-body';
             const q = document.createElement('span');
             q.className = 'flag-check-quote';
-            q.textContent = f.anchor?.exact || '存疑片段';
+            q.textContent = formatNoteQuote(f.anchor?.exact) || '存疑片段';
             const meta = document.createElement('span');
             meta.className = 'flag-check-meta';
             meta.textContent = f.verifyHint ? `${f.reason} · ${f.verifyHint}` : (f.reason || '待核实');
@@ -446,12 +539,13 @@
             row.className = 'stale-row';
             const q = document.createElement('span');
             q.className = 'stale-row-quote';
-            q.textContent = `原文已变动：${st.anchor?.exact || ''}`;
+            q.textContent = `原文已变动：${formatUnmappedPreview(st.anchor?.exact)}`;
             const dismiss = document.createElement('button');
             dismiss.type = 'button';
             dismiss.className = 'pm-icon-btn';
             dismiss.title = '忽略';
             dismiss.setAttribute('aria-label', '忽略失效建议');
+            dismiss.disabled = leaseSuperseded;
             dismiss.innerHTML = ICON.cross;
             dismiss.addEventListener('click', () => { void handleRejectSuggestion(st.id); });
             row.append(q, dismiss);
@@ -462,11 +556,17 @@
       }
     }
 
-    const activeNotes = notesState.filter((n) => n.status === 'draft' || n.status === 'submitted');
+    const activeNotes = notesState.filter((n) => (n.status === 'draft' || n.status === 'submitted') && !pendingNoteDeletes.has(n.id));
+    const hasDrawerAutoOpen = activeNotes.length > 0
+      || Boolean(pendingDraft)
+      || unmappedReplaces.length > 0
+      || activeFlags.length > 0
+      || staleItems.length > 0;
     const dot = $('#notesDot');
     if (dot) {
-      dot.hidden = !(activeNotes.length > 0 || Boolean(pendingDraft) || pendingReplaces.length > 0 || activeFlags.length > 0);
+      dot.hidden = !hasDrawerAutoOpen;
     }
+    layout?.setAutoNotes?.(hasDrawerAutoOpen);
   }
 
   async function flushSavesSafe() {
@@ -475,6 +575,75 @@
       return res ?? { ok: true };
     } catch (err) {
       return { ok: false, error: err?.message ?? String(err) };
+    }
+  }
+
+  async function handleApplyUnmappedSuggestion(id) {
+    if (leaseSuperseded) {
+      status('当前会话已被接管，已禁止操作', true);
+      return;
+    }
+    if (!id || applyingUnmappedIds.has(id)) return;
+    applyingUnmappedIds.add(id);
+    try {
+      const syncRes = await flushSavesSafe();
+      if (!syncRes || syncRes.ok === false) {
+        if (syncRes?.code === 'session_superseded') {
+          applyLeaseState({ status: 'superseded', taken_by: syncRes.details?.taken_by });
+        }
+        status(`保存未完成，无法直接应用 · ${syncRes?.error ?? '同步失败'}`, true);
+        renderSuggestionsUi();
+        return;
+      }
+
+      let res;
+      try {
+        res = await transport.decideSuggestion(withAuth({ id, decision: 'accept', apply: true }));
+      } catch (err) {
+        status(`直接应用失败 · ${err?.message ?? String(err)}`, true);
+        return;
+      }
+
+      if (res?.ok) {
+        if (typeof res.content === 'string') {
+          editor?.applyRemoteContent?.(res.content, res.sha256, { force: true });
+          if (res.sha256) docMeta.sha256 = res.sha256;
+        }
+        if (Array.isArray(res.suggestions)) {
+          suggestionsState = applyInFlightStatuses(res.suggestions);
+        } else {
+          suggestionsState = suggestionsState.map((s) => (s.id === id ? { ...s, status: 'accepted' } : s));
+        }
+        editor?.setSuggestions?.(suggestionsState);
+        renderSuggestionsUi();
+        showToast('已直接应用到原文');
+        return;
+      }
+
+      if (res?.code === 'session_superseded') {
+        applyLeaseState({ status: 'superseded', taken_by: res.details?.taken_by });
+        status('当前会话已被接管，已禁止操作', true);
+        return;
+      }
+
+      if (res?.code === 'suggestion_stale') {
+        const refreshed = await transport.suggestions().catch(() => null);
+        if (refreshed?.ok && Array.isArray(refreshed.suggestions)) {
+          suggestionsState = applyInFlightStatuses(refreshed.suggestions);
+        } else {
+          suggestionsState = suggestionsState.map((s) => (
+            s.id === id ? { ...s, status: 'stale', resolved: { ...(s.resolved || {}), status: 'stale' } } : s
+          ));
+        }
+        editor?.setSuggestions?.(suggestionsState);
+        renderSuggestionsUi();
+        status('原文已变动，该建议已失效', true);
+        return;
+      }
+
+      status(`直接应用失败 · ${res?.error ?? '未知错误'}`, true);
+    } finally {
+      applyingUnmappedIds.delete(id);
     }
   }
 
@@ -625,11 +794,56 @@
 
   // ── Unified Notes Drawer + Bidirectional Prose Linkage ──
 
+  function formatNoteQuote(raw) {
+    if (typeof raw !== 'string') return '';
+    const lines = raw.replace(/\r\n?/g, '\n').split('\n');
+    const cleanedLines = [];
+    for (const rawLine of lines) {
+      let line = rawLine.trim();
+      if (!line) continue;
+      if (/^(?:`{3,}|~{3,})/.test(line)) continue;
+      if (/^\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?$/.test(line)) continue;
+      let prev;
+      do {
+        prev = line;
+        line = line
+          .replace(/^>\s?/, '')
+          .replace(/^#{1,6}\s+/, '')
+          .replace(/^[-*+]\s+\[[ xX]\]\s+/, '')
+          .replace(/^[-*+]\s+/, '')
+          .replace(/^\d+[.)]\s+/, '')
+          .trimStart();
+      } while (line !== prev);
+      if (line.includes('|') && /^\|.*\|$/.test(line)) {
+        line = line.replace(/^\||\|$/g, '').replace(/\s*\|\s*/g, ' ');
+      }
+      if (line) cleanedLines.push(line);
+    }
+
+    let text = cleanedLines.join(' ');
+    text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
+    text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+    text = text.replace(/(`+)([^`]+?)\1/g, '$2');
+    let prevText;
+    do {
+      prevText = text;
+      text = text
+        .replace(/\*\*([^\s*](?:[\s\S]*?[^\s*])?)\*\*/g, '$1')
+        .replace(/(?<![A-Za-z0-9_])__([^\s_](?:[\s\S]*?[^\s_])?)__(?![A-Za-z0-9_])/g, '$1')
+        .replace(/~~([^\s~](?:[\s\S]*?[^\s~])?)~~/g, '$1')
+        .replace(/(?<!\*)\*([^\s*](?:[^*]*?[^\s*])?)\*(?!\*)/g, '$1')
+        .replace(/(?<![A-Za-z0-9_])_([^\s_](?:[^_]*?[^\s_])?)_(?![A-Za-z0-9_])/g, '$1');
+    } while (text !== prevText);
+    text = text.replace(/^(?:\*\*|__|~~|`+)|(?:\*\*|__|~~|`+)$/g, '');
+    text = text.replace(/\\([\\`*_{}[\]()#+\-.!~|])/g, '$1');
+    return text.replace(/\s+/g, ' ').trim();
+  }
+
   function renderSubmitState() {
     const foot = $('#notesFoot');
     const submitBtn = $('#notesSubmit');
     if (!submitBtn || !foot) return;
-    const drafts = notesState.filter((n) => n.status === 'draft');
+    const drafts = notesState.filter((n) => n.status === 'draft' && !pendingNoteDeletes.has(n.id));
     const count = drafts.length + (pendingDraft?.text?.trim() ? 1 : 0);
     foot.hidden = count === 0;
     submitBtn.hidden = count === 0;
@@ -639,7 +853,10 @@
 
   function focusNoteInDrawer(noteId) {
     if (!noteId) return;
-    if (layout && !layout.notesOpen()) layout.toggle('notes');
+    if (layout && !layout.notesOpen()) {
+      if (typeof layout.openAuto === 'function') layout.openAuto('notes');
+      else layout.toggle('notes');
+    }
     const row = $(`#notesList .note-row[data-note-id="${noteId}"]`);
     if (row) {
       row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
@@ -648,160 +865,376 @@
     }
   }
 
+  function autoGrowTextarea(ta) {
+    if (!ta) return;
+    if (typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content')) {
+      return;
+    }
+    ta.style.height = 'auto';
+    ta.style.height = `${Math.max(28, ta.scrollHeight)}px`;
+  }
+
+  function startEditingNote(note, { focus = true } = {}) {
+    if (leaseSuperseded || !note || note.status !== 'draft') return;
+    editingNote = { id: note.id, text: note.text, originalText: note.text };
+    renderNotes();
+    if (focus) {
+      const ta = $(`#notesList .note-row[data-note-id="${note.id}"] .note-edit-text`);
+      if (ta) {
+        ta.focus();
+        const len = ta.value.length;
+        ta.setSelectionRange(len, len);
+        autoGrowTextarea(ta);
+      }
+    }
+  }
+
+  function cancelEditingNote({ refocusEditor = false } = {}) {
+    if (!editingNote) return;
+    editingNote = null;
+    renderNotes();
+    if (refocusEditor) editor?.view?.focus?.();
+  }
+
+  async function commitEditingNote() {
+    if (committingEditPromise) return committingEditPromise;
+    if (!editingNote) return { ok: true, changed: false };
+    const current = editingNote;
+    const note = notesState.find((n) => n.id === current.id && n.status === 'draft' && !pendingNoteDeletes.has(n.id));
+    const nextText = String(current.text ?? '').trim();
+    editingNote = null;
+    if (!note || !nextText || nextText === note.text) {
+      renderNotes();
+      return { ok: true, changed: false };
+    }
+    committingEditPromise = (async () => {
+      editingReplacingId = note.id;
+      await flushSaves();
+      const addRes = await transport.addNote(withAuth({
+        text: nextText,
+        scope: note.scope,
+        ...(note.anchor ? { anchor: note.anchor } : {}),
+      }));
+      if (!addRes?.ok) {
+        if (addRes?.code === 'session_superseded') {
+          applyLeaseState({ status: 'superseded', taken_by: addRes.details?.taken_by });
+        }
+        status(`更新批注失败 · ${addRes?.error ?? '未知错误'}`, true);
+        renderNotes();
+        return { ok: false, error: addRes?.error ?? '未知错误' };
+      }
+      const delRes = await transport.deleteNote(withAuth({ id: note.id }));
+      const nextNotes = (delRes?.ok && Array.isArray(delRes.notes))
+        ? delRes.notes
+        : (addRes.notes ?? notesState);
+      notesState = nextNotes.filter((n) => !pendingNoteDeletes.has(n.id) && (delRes?.ok ? n.id !== note.id : true));
+      renderNotes();
+      return { ok: true, changed: true };
+    })();
+    try {
+      return await committingEditPromise;
+    } finally {
+      editingReplacingId = null;
+      committingEditPromise = null;
+    }
+  }
+
+  async function handleReopenNote(noteId) {
+    if (leaseSuperseded) {
+      status('当前会话已被接管，已禁止操作', true);
+      return;
+    }
+    await commitEditingNote();
+    const res = await transport.reopenNote(withAuth({ id: noteId }));
+    if (res?.ok) {
+      notesState = (res.notes ?? notesState).filter((n) => !pendingNoteDeletes.has(n.id));
+      const reopened = notesState.find((n) => n.id === noteId && n.status === 'draft');
+      if (reopened) startEditingNote(reopened, { focus: true });
+      else renderNotes();
+    } else if (res?.code === 'session_superseded') {
+      applyLeaseState({ status: 'superseded', taken_by: res.details?.taken_by });
+    } else if (res) {
+      status(`撤回失败 · ${res.error ?? '未知错误'}`, true);
+    }
+  }
+
+  function buildNoteRow(note, { isHandled = false } = {}) {
+    const isEditing = !isHandled && note.status === 'draft' && editingNote?.id === note.id;
+    const li = document.createElement('li');
+    li.className = isHandled ? 'note-row is-handled' : (isEditing ? 'note-row is-editing' : 'note-row');
+    li.dataset.noteId = note.id;
+
+    const head = document.createElement('div');
+    head.className = 'note-row-head';
+    const tags = document.createElement('div');
+    tags.className = 'note-row-tags';
+    const q = document.createElement('span');
+    q.className = note.scope === 'doc' ? 'note-scope' : 'note-quote';
+    q.textContent = note.scope === 'doc' ? '整篇批注' : `“${formatNoteQuote(note.anchor?.exact) || '片段'}”`;
+    tags.append(q);
+    if (!isHandled && note.status === 'submitted') {
+      const st = document.createElement('span');
+      st.className = 'note-status-chip';
+      st.textContent = '已派发';
+      tags.append(st);
+    }
+
+    const acts = document.createElement('div');
+    acts.className = 'note-row-actions';
+    if (note.status === 'submitted' || note.status === 'handled') {
+      const reopen = document.createElement('button');
+      reopen.type = 'button';
+      reopen.className = 'pm-icon-btn note-reopen-btn';
+      reopen.title = '撤回编辑';
+      reopen.setAttribute('aria-label', '撤回编辑');
+      reopen.disabled = leaseSuperseded;
+      reopen.innerHTML = ICON.undo;
+      reopen.addEventListener('mousedown', (e) => { e.preventDefault(); });
+      reopen.addEventListener('click', () => {
+        void handleReopenNote(note.id);
+      });
+      acts.append(reopen);
+    }
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'pm-icon-btn is-danger note-delete-btn';
+    del.title = '删除批注';
+    del.setAttribute('aria-label', '删除批注');
+    del.disabled = leaseSuperseded;
+    del.innerHTML = ICON.cross;
+    del.addEventListener('mousedown', (e) => { e.preventDefault(); });
+    del.addEventListener('click', () => {
+      scheduleNoteDelete(note);
+    });
+    acts.append(del);
+    head.append(tags, acts);
+
+    if (isEditing) {
+      const ta = document.createElement('textarea');
+      ta.className = 'note-edit-text';
+      ta.rows = 1;
+      ta.placeholder = '编辑批注（Enter 保存，⌘↵ 提交，Esc 取消）…';
+      ta.setAttribute('aria-label', '编辑批注');
+      ta.value = editingNote.text;
+      ta.addEventListener('input', () => {
+        if (editingNote && editingNote.id === note.id) {
+          editingNote.text = ta.value;
+        }
+        autoGrowTextarea(ta);
+      });
+      ta.addEventListener('blur', () => {
+        if (!isRenderingNotes && editingNote && editingNote.id === note.id) {
+          void commitEditingNote();
+        }
+      });
+      ta.addEventListener('keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+          e.preventDefault();
+          void submitNotes();
+        } else if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          void commitEditingNote();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          cancelEditingNote();
+        }
+      });
+      li.append(head, ta);
+      queueMicrotask(() => autoGrowTextarea(ta));
+      return li;
+    }
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = note.scope === 'doc' ? 'note-jump is-static' : 'note-jump';
+    const txt = document.createElement('span');
+    txt.className = 'note-text';
+    txt.textContent = note.text;
+    btn.append(txt);
+    btn.addEventListener('click', () => {
+      if (note.scope !== 'doc') {
+        editor?.revealNoteAnchor?.(note);
+      }
+      if (!isHandled && note.status === 'draft' && !leaseSuperseded) {
+        void (async () => {
+          await commitEditingNote();
+          const fresh = notesState.find((n) => n.id === note.id && n.status === 'draft' && !pendingNoteDeletes.has(n.id));
+          if (fresh) startEditingNote(fresh, { focus: true });
+        })();
+      }
+    });
+
+    li.append(head, btn);
+    return li;
+  }
+
   function renderNotes() {
     const list = $('#notesList');
     if (!list) return;
-    list.replaceChildren();
+    const prevEditEl = document.activeElement?.classList?.contains?.('note-edit-text') ? document.activeElement : null;
+    const prevEditSel = prevEditEl
+      ? { start: prevEditEl.selectionStart, end: prevEditEl.selectionEnd }
+      : null;
+
     const active = notesState.filter((n) => (n.status === 'draft' || n.status === 'submitted') && !pendingNoteDeletes.has(n.id));
-    if (!active.length && !pendingDraft) {
-      const wrap = document.createElement('div');
-      wrap.className = 'notes-empty-wrap';
-      wrap.innerHTML = `${ICON.comment.replace('viewBox="0 0 24 24"', 'viewBox="0 0 24 24" width="22" height="22"')}<span>暂无批注</span>`;
-      list.append(wrap);
-    } else {
-      const ul = document.createElement('ul');
-      ul.className = 'note-list';
-      if (pendingDraft) {
-        const li = document.createElement('li');
-        li.className = 'note-row note-draft';
+    const handled = notesState.filter((n) => n.status === 'handled' && !pendingNoteDeletes.has(n.id));
+    if (editingNote && !active.some((n) => n.id === editingNote.id && n.status === 'draft')) {
+      editingNote = null;
+    }
 
-        const head = document.createElement('div');
-        head.className = 'note-row-head';
-        const tags = document.createElement('div');
-        tags.className = 'note-row-tags';
-        const scope = document.createElement('span');
-        scope.className = pendingDraft.scope === 'doc' ? 'note-scope' : 'note-quote';
-        scope.textContent = pendingDraft.scope === 'doc' ? '整篇批注' : `“${pendingDraft.anchor?.exact || '片段'}”`;
-        tags.append(scope);
+    isRenderingNotes = true;
+    try {
+      list.replaceChildren();
+      if (!active.length && !pendingDraft) {
+        const wrap = document.createElement('div');
+        wrap.className = handled.length > 0 ? 'notes-empty-wrap is-compact' : 'notes-empty-wrap';
+        const emptyLabel = handled.length > 0 ? '暂无待处理批注' : '暂无批注';
+        wrap.innerHTML = `${ICON.comment.replace('viewBox="0 0 24 24"', 'viewBox="0 0 24 24" width="22" height="22"')}<span>${emptyLabel}</span>`;
+        list.append(wrap);
+      } else {
+        const ul = document.createElement('ul');
+        ul.className = 'note-list';
+        if (pendingDraft) {
+          const li = document.createElement('li');
+          li.className = 'note-row note-draft';
 
-        const acts = document.createElement('div');
-        acts.className = 'note-row-actions';
-        const discard = document.createElement('button');
-        discard.type = 'button';
-        discard.className = 'pm-icon-btn is-danger note-discard-btn';
-        discard.title = '取消批注';
-        discard.setAttribute('aria-label', '取消批注');
-        discard.innerHTML = ICON.cross;
-        discard.addEventListener('mousedown', (e) => { e.preventDefault(); });
-        discard.addEventListener('click', () => {
-          pendingDraft = null;
-          renderNotes();
-          editor?.view?.focus?.();
-        });
-        acts.append(discard);
-        head.append(tags, acts);
+          const head = document.createElement('div');
+          head.className = 'note-row-head';
+          const tags = document.createElement('div');
+          tags.className = 'note-row-tags';
+          const scope = document.createElement('span');
+          scope.className = pendingDraft.scope === 'doc' ? 'note-scope' : 'note-quote';
+          scope.textContent = pendingDraft.scope === 'doc' ? '整篇批注' : `“${formatNoteQuote(pendingDraft.anchor?.exact) || '片段'}”`;
+          tags.append(scope);
 
-        const ta = document.createElement('textarea');
-        ta.className = 'note-draft-text';
-        ta.rows = 1;
-        ta.placeholder = '写下批注（⌘↵ 提交）…';
-        ta.value = pendingDraft.text || '';
-        const autoGrow = () => {
-          ta.style.height = 'auto';
-          ta.style.height = `${Math.max(28, ta.scrollHeight)}px`;
-        };
-        ta.addEventListener('input', () => {
-          pendingDraft.text = ta.value;
-          autoGrow();
-          renderSubmitState();
-        });
-        ta.addEventListener('blur', () => {
-          if ((pendingDraft?.text || '').trim()) {
-            void savePendingDraft();
-          }
-        });
-        ta.addEventListener('keydown', (e) => {
-          if (e.isComposing || e.keyCode === 229) return;
-          if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-            e.preventDefault();
-            void submitNotes();
-          } else if (e.key === 'Escape' && !(ta.value || '').trim()) {
-            e.preventDefault();
+          const acts = document.createElement('div');
+          acts.className = 'note-row-actions';
+          const discard = document.createElement('button');
+          discard.type = 'button';
+          discard.className = 'pm-icon-btn is-danger note-discard-btn';
+          discard.title = '取消批注';
+          discard.setAttribute('aria-label', '取消批注');
+          discard.innerHTML = ICON.cross;
+          discard.addEventListener('mousedown', (e) => { e.preventDefault(); });
+          discard.addEventListener('click', () => {
             pendingDraft = null;
             renderNotes();
             editor?.view?.focus?.();
-          }
-        });
-        li.append(head, ta);
-        ul.append(li);
-        queueMicrotask(autoGrow);
-      }
-      for (const note of active) {
-        const li = document.createElement('li');
-        li.className = 'note-row';
-        li.dataset.noteId = note.id;
+          });
+          acts.append(discard);
+          head.append(tags, acts);
 
-        const head = document.createElement('div');
-        head.className = 'note-row-head';
-        const tags = document.createElement('div');
-        tags.className = 'note-row-tags';
-        const q = document.createElement('span');
-        q.className = note.scope === 'doc' ? 'note-scope' : 'note-quote';
-        q.textContent = note.scope === 'doc' ? '整篇批注' : `“${note.anchor?.exact || '片段'}”`;
-        tags.append(q);
-        if (note.status === 'submitted') {
-          const st = document.createElement('span');
-          st.className = 'note-status-chip';
-          st.textContent = '已派发';
-          tags.append(st);
-        }
-
-        const acts = document.createElement('div');
-        acts.className = 'note-row-actions';
-        if (note.status === 'submitted') {
-          const reopen = document.createElement('button');
-          reopen.type = 'button';
-          reopen.className = 'pm-icon-btn';
-          reopen.title = '撤回编辑';
-          reopen.setAttribute('aria-label', '撤回编辑');
-          reopen.innerHTML = ICON.undo;
-          reopen.addEventListener('click', async () => {
-            const res = await transport.reopenNote(withAuth({ id: note.id }));
-            if (res?.ok) {
-              notesState = res.notes ?? notesState;
-              renderNotes();
+          const ta = document.createElement('textarea');
+          ta.className = 'note-draft-text';
+          ta.rows = 1;
+          ta.placeholder = '写下批注（⌘↵ 提交）…';
+          ta.value = pendingDraft.text || '';
+          ta.addEventListener('input', () => {
+            pendingDraft.text = ta.value;
+            autoGrowTextarea(ta);
+            renderSubmitState();
+          });
+          ta.addEventListener('blur', () => {
+            if (!isRenderingNotes && (pendingDraft?.text || '').trim()) {
+              void savePendingDraft();
             }
           });
-          acts.append(reopen);
-        }
-        const del = document.createElement('button');
-        del.type = 'button';
-        del.className = 'pm-icon-btn is-danger note-delete-btn';
-        del.title = '删除批注';
-        del.setAttribute('aria-label', '删除批注');
-        del.innerHTML = ICON.cross;
-        del.addEventListener('click', () => {
-          scheduleNoteDelete(note);
-        });
-        acts.append(del);
-        head.append(tags, acts);
-
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = note.scope === 'doc' ? 'note-jump is-static' : 'note-jump';
-        const txt = document.createElement('span');
-        txt.className = 'note-text';
-        txt.textContent = note.text;
-        btn.append(txt);
-        if (note.scope !== 'doc') {
-          btn.addEventListener('click', () => {
-            editor?.revealNoteAnchor?.(note);
+          ta.addEventListener('keydown', (e) => {
+            if (e.isComposing || e.keyCode === 229) return;
+            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+              e.preventDefault();
+              void submitNotes();
+            } else if (e.key === 'Escape' && !(ta.value || '').trim()) {
+              e.preventDefault();
+              pendingDraft = null;
+              renderNotes();
+              editor?.view?.focus?.();
+            }
           });
+          li.append(head, ta);
+          ul.append(li);
+          queueMicrotask(() => autoGrowTextarea(ta));
+        }
+        for (const note of active) {
+          ul.append(buildNoteRow(note, { isHandled: false }));
+        }
+        list.append(ul);
+      }
+
+      if (handled.length > 0) {
+        const section = document.createElement('section');
+        section.className = 'notes-handled-group';
+        section.id = 'notesHandledGroup';
+        section.setAttribute('aria-label', '已处理批注');
+
+        const head = document.createElement('div');
+        head.className = 'notes-handled-head';
+
+        const toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'notes-handled-toggle';
+        toggle.id = 'notesHandledToggle';
+        toggle.setAttribute('aria-expanded', String(handledGroupOpen));
+        toggle.setAttribute('aria-controls', 'notesHandledList');
+        const chevron = document.createElement('span');
+        chevron.className = 'notes-handled-chevron';
+        chevron.setAttribute('aria-hidden', 'true');
+        chevron.innerHTML = ICON.chevronRight;
+        const label = document.createElement('span');
+        label.className = 'notes-handled-label';
+        label.textContent = `已处理 (${handled.length})`;
+        toggle.append(chevron, label);
+
+        const handledUl = document.createElement('ul');
+        handledUl.className = 'note-list notes-handled-list';
+        handledUl.id = 'notesHandledList';
+        handledUl.hidden = !handledGroupOpen;
+        for (const note of handled) {
+          handledUl.append(buildNoteRow(note, { isHandled: true }));
         }
 
-        li.append(head, btn);
-        ul.append(li);
+        toggle.addEventListener('click', () => {
+          handledGroupOpen = !handledGroupOpen;
+          toggle.setAttribute('aria-expanded', String(handledGroupOpen));
+          handledUl.hidden = !handledGroupOpen;
+        });
+
+        const handledActs = document.createElement('div');
+        handledActs.className = 'notes-handled-actions';
+        const clearBtn = document.createElement('button');
+        clearBtn.type = 'button';
+        clearBtn.className = 'pm-icon-btn is-danger notes-clear-handled-btn';
+        clearBtn.id = 'notesClearHandledBtn';
+        clearBtn.title = '清空已处理';
+        clearBtn.setAttribute('aria-label', '清空已处理');
+        clearBtn.disabled = leaseSuperseded;
+        clearBtn.innerHTML = ICON.trash;
+        clearBtn.addEventListener('click', () => {
+          scheduleClearHandledNotes();
+        });
+        handledActs.append(clearBtn);
+
+        head.append(toggle, handledActs);
+        section.append(head, handledUl);
+        list.append(section);
       }
-      list.append(ul);
+
+      if (prevEditSel && editingNote) {
+        const nextEditEl = $(`#notesList .note-row[data-note-id="${editingNote.id}"] .note-edit-text`);
+        if (nextEditEl) {
+          nextEditEl.focus();
+          const max = nextEditEl.value.length;
+          nextEditEl.setSelectionRange(Math.min(prevEditSel.start, max), Math.min(prevEditSel.end, max));
+        }
+      }
+    } finally {
+      isRenderingNotes = false;
     }
 
-    editor?.setNotesTargets?.(notesState);
+    editor?.setNotesTargets?.(active);
     renderSuggestionsUi();
-    const hasSuggestionsOrNotes = active.length > 0
-      || Boolean(pendingDraft)
-      || suggestionsState.some((s) => s.kind === 'flag' && (s.status === 'pending' || s.status === 'checked'))
-      || suggestionsState.some((s) => s.status === 'stale');
-    layout?.setAutoNotes?.(hasSuggestionsOrNotes);
     renderSubmitState();
   }
 
@@ -837,78 +1270,195 @@
   }
 
   async function startNoteDraft({ scope = 'fragment', anchor = null } = {}) {
+    if (editingNote) {
+      await commitEditingNote();
+    }
     if (pendingDraft) {
       await savePendingDraft();
     }
     pendingDraft = { scope, anchor, text: '' };
-    if (layout && !layout.notesOpen()) layout.toggle('notes');
+    if (layout) {
+      if (typeof layout.openAuto === 'function') layout.openAuto('notes');
+      else layout.setAutoNotes?.(true);
+    }
     renderNotes();
     $('#notesList .note-draft-text')?.focus();
   }
 
-  async function commitPendingNoteDelete(noteId, { keepalive = false } = {}) {
-    const pending = pendingNoteDeletes.get(noteId);
-    if (!pending) return { ok: true };
-    clearTimeout(pending.timer);
-    pendingNoteDeletes.delete(noteId);
+  function restoreNoteEntries(entries) {
+    if (!entries.length) return;
+    const existingIds = new Set(notesState.map((n) => n.id));
+    const next = [...notesState];
+    for (const entry of [...entries].sort((a, b) => a.index - b.index)) {
+      if (existingIds.has(entry.note.id)) continue;
+      const at = Math.min(entry.index, next.length);
+      next.splice(at, 0, entry.note);
+      existingIds.add(entry.note.id);
+    }
+    notesState = next;
+  }
+
+  async function commitPendingNoteDeleteIds(noteIds, { keepalive = false } = {}) {
+    const targets = [];
+    for (const id of noteIds) {
+      const entry = pendingNoteDeletes.get(id);
+      if (!entry || entry.committing) continue;
+      clearTimeout(entry.timer);
+      entry.committing = true;
+      targets.push(entry);
+    }
+    if (!targets.length) return { ok: true };
+
     if (keepalive && transport?.mode === 'local' && typeof fetch === 'function') {
-      try {
-        await fetch('/api/note/delete', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(withAuth({ id: noteId })),
-          keepalive: true,
-        });
-      } catch {
-        // page is unloading
+      for (const entry of targets) {
+        pendingNoteDeletes.delete(entry.note.id);
+        try {
+          void fetch('/api/note/delete', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(withAuth({ id: entry.note.id })),
+            keepalive: true,
+          });
+        } catch {
+          // page is unloading
+        }
       }
       return { ok: true };
     }
-    const res = await transport.deleteNote(withAuth({ id: noteId }));
-    if (res?.ok) {
-      notesState = (res.notes ?? []).filter((n) => !pendingNoteDeletes.has(n.id));
+
+    let lastNotes = null;
+    const failedEntries = [];
+    let lastError = null;
+    let supersededBy = null;
+
+    const run = (async () => {
+      for (const entry of targets) {
+        const res = await transport.deleteNote(withAuth({ id: entry.note.id }));
+        pendingNoteDeletes.delete(entry.note.id);
+        if (res?.ok) {
+          if (Array.isArray(res.notes)) lastNotes = res.notes;
+        } else if (res?.code !== 'note_missing') {
+          if (res?.code === 'session_superseded') {
+            supersededBy = res.details?.taken_by;
+          }
+          failedEntries.push(entry);
+          lastError = res?.error ?? '未知错误';
+        }
+      }
+
+      if (lastNotes) {
+        notesState = lastNotes.filter((n) => !pendingNoteDeletes.has(n.id));
+      }
+      if (failedEntries.length) {
+        restoreNoteEntries(failedEntries);
+        if (supersededBy !== null) {
+          applyLeaseState({ status: 'superseded', taken_by: supersededBy });
+        }
+        status(`删除批注失败 · ${lastError}`, true);
+      }
       renderNotes();
-    } else {
-      const insertAt = Math.min(pending.index, notesState.length);
-      notesState = [...notesState.slice(0, insertAt), pending.note, ...notesState.slice(insertAt)];
-      renderNotes();
-      status(`删除批注失败 · ${res?.error ?? '未知错误'}`, true);
+      return { ok: failedEntries.length === 0 };
+    })();
+
+    for (const entry of targets) pendingNoteDeletePromises.set(entry.note.id, run);
+    try {
+      return await run;
+    } finally {
+      for (const entry of targets) {
+        if (pendingNoteDeletePromises.get(entry.note.id) === run) {
+          pendingNoteDeletePromises.delete(entry.note.id);
+        }
+      }
     }
-    return res;
   }
 
   async function flushPendingNoteDeletes({ keepalive = false } = {}) {
-    const ids = [...pendingNoteDeletes.keys()];
-    if (!ids.length) return;
-    await Promise.all(ids.map((id) => commitPendingNoteDelete(id, { keepalive })));
+    const uncommittedIds = [];
+    for (const [id, entry] of pendingNoteDeletes.entries()) {
+      if (!entry.committing) uncommittedIds.push(id);
+    }
+    const commitPromise = uncommittedIds.length
+      ? commitPendingNoteDeleteIds(uncommittedIds, { keepalive })
+      : null;
+    if (keepalive) return;
+    const inflight = [...new Set(pendingNoteDeletePromises.values())];
+    if (commitPromise) inflight.push(commitPromise);
+    if (inflight.length) await Promise.all(inflight);
   }
 
-  function scheduleNoteDelete(note) {
-    if (!note?.id || pendingNoteDeletes.has(note.id)) return;
-    for (const prevId of [...pendingNoteDeletes.keys()]) {
-      void commitPendingNoteDelete(prevId);
+  function scheduleNotesDelete(notes, { toastText, undoText } = {}) {
+    if (leaseSuperseded) {
+      status('当前会话已被接管，已禁止操作', true);
+      return;
     }
-    const index = notesState.findIndex((n) => n.id === note.id);
-    if (index === -1) return;
-    notesState = notesState.filter((n) => n.id !== note.id);
-    renderNotes();
+    const rawList = Array.isArray(notes) ? notes : [notes];
+    const batch = [];
+    const seen = new Set();
+    for (const note of rawList) {
+      if (!note?.id || seen.has(note.id) || pendingNoteDeletes.has(note.id)) continue;
+      const index = notesState.findIndex((n) => n.id === note.id);
+      if (index === -1) continue;
+      seen.add(note.id);
+      batch.push({ note, index });
+    }
+    if (!batch.length) return;
+
+    const prevIds = [];
+    for (const [id, entry] of pendingNoteDeletes.entries()) {
+      if (!entry.committing) prevIds.push(id);
+    }
+
+    const batchIds = batch.map((b) => b.note.id);
+    const batchIdSet = new Set(batchIds);
     const timer = setTimeout(() => {
-      void commitPendingNoteDelete(note.id);
+      void commitPendingNoteDeleteIds(batchIds);
     }, 5000);
-    pendingNoteDeletes.set(note.id, { note, index, timer });
-    showToast('已删除批注', {
+    for (const item of batch) {
+      pendingNoteDeletes.set(item.note.id, { note: item.note, index: item.index, timer, committing: false });
+    }
+
+    if (editingNote && batchIdSet.has(editingNote.id)) {
+      editingNote = null;
+    }
+    notesState = notesState.filter((n) => !batchIdSet.has(n.id));
+    renderNotes();
+
+    if (prevIds.length) {
+      void commitPendingNoteDeleteIds(prevIds);
+    }
+
+    const label = toastText || (batch.length > 1 ? `已清空 ${batch.length} 条已处理批注` : '已删除批注');
+    const undoneLabel = undoText || (batch.length > 1 ? `已撤销清空（${batch.length} 条）` : '已撤销删除');
+    showToast(label, {
       duration: 5000,
       actionLabel: '撤销',
       onAction: () => {
-        const entry = pendingNoteDeletes.get(note.id);
-        if (!entry) return;
-        clearTimeout(entry.timer);
-        pendingNoteDeletes.delete(note.id);
-        const restoreAt = Math.min(entry.index, notesState.length);
-        notesState = [...notesState.slice(0, restoreAt), entry.note, ...notesState.slice(restoreAt)];
+        const restored = [];
+        for (const id of batchIds) {
+          const entry = pendingNoteDeletes.get(id);
+          if (!entry || entry.committing) continue;
+          clearTimeout(entry.timer);
+          pendingNoteDeletes.delete(id);
+          restored.push(entry);
+        }
+        if (!restored.length) return;
+        restoreNoteEntries(restored);
         renderNotes();
-        showToast('已撤销删除', { duration: 1600 });
+        showToast(undoneLabel, { duration: 1600 });
       },
+    });
+  }
+
+  function scheduleNoteDelete(note) {
+    scheduleNotesDelete([note], { toastText: '已删除批注', undoText: '已撤销删除' });
+  }
+
+  function scheduleClearHandledNotes() {
+    const handled = notesState.filter((n) => n.status === 'handled' && !pendingNoteDeletes.has(n.id));
+    if (!handled.length) return;
+    scheduleNotesDelete(handled, {
+      toastText: `已清空 ${handled.length} 条已处理批注`,
+      undoText: `已撤销清空（${handled.length} 条）`,
     });
   }
 
@@ -918,6 +1468,7 @@
       return;
     }
     await flushPendingNoteDeletes();
+    await commitEditingNote();
     await savePendingDraft();
     await flushSaves();
     const res = await transport.submitNotes(withAuth());
@@ -1437,7 +1988,12 @@
         onClickNoteTarget: focusNoteInDrawer,
         onActiveSuggestionChange: (info) => {
           activeSuggestionInfo = info;
-          renderReviewDock();
+          const nextUnmappedSig = (editor?.getSuggestionResolutionSummary?.()?.unmappedReplaceIds ?? []).join(',');
+          if (nextUnmappedSig !== lastUnmappedReplaceSig) {
+            renderSuggestionsUi();
+          } else {
+            renderReviewDock();
+          }
         },
         onSourceModeChange: (isSource) => {
           $('#sourceModeToggle')?.setAttribute('aria-pressed', String(Boolean(isSource)));
@@ -1475,7 +2031,7 @@
         notes_updated: async () => {
           const res = await transport.notes().catch(() => null);
           if (res?.ok) {
-            notesState = (res.notes ?? []).filter((n) => !pendingNoteDeletes.has(n.id));
+            notesState = (res.notes ?? []).filter((n) => !pendingNoteDeletes.has(n.id) && n.id !== editingReplacingId);
             renderNotes();
           }
         },

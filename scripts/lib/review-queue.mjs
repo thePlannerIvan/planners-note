@@ -1,7 +1,7 @@
 /**
  * Unified sidecar review queue under `.planners-note/<bucket>/`:
  *   - `suggestions.json` (`replace` / `flag`)
- *   - `notes.json` (draft / submitted / archived annotations)
+ *   - `notes.json` (draft / submitted / handled annotations)
  *   - `tasks.json` (single unified store for `notes`, `cmdk`, `flag_verify`)
  *   - `baseline.json` (sync baseline snapshots for 3-way merge)
  *
@@ -534,6 +534,7 @@ export async function reopenNote(docPath, { id } = {}) {
     const note = store.notes.find((n) => n.id === id);
     if (!note) fail('note_missing', `Note not found: ${id}`);
     note.status = 'draft';
+    note.task_id = null;
     note.updated_at = new Date().toISOString();
     writeStore(notesPathFor(file), store);
     return { ok: true, note, notes: store.notes };
@@ -715,10 +716,27 @@ export async function completeTask(docPath, { task_id, summary = null } = {}) {
     const store = readStore(tasksPathFor(file), TASKS_CONTRACT, file, 'tasks');
     const task = store.tasks.find((t) => t.id === task_id);
     if (!task) fail('task_missing', `Task not found: ${task_id}`);
+    const nowIso = new Date().toISOString();
     task.status = 'completed';
-    task.completed_at = new Date().toISOString();
+    task.completed_at = nowIso;
     if (typeof summary === 'string') task.summary = summary;
     writeStore(tasksPathFor(file), store);
+
+    if (task.kind === 'notes') {
+      const notesStore = readStore(notesPathFor(file), NOTES_CONTRACT, file, 'notes');
+      let changed = false;
+      for (const note of notesStore.notes) {
+        if (note.task_id === task.id && note.status === 'submitted') {
+          note.status = 'handled';
+          note.updated_at = nowIso;
+          changed = true;
+        }
+      }
+      if (changed) {
+        writeStore(notesPathFor(file), notesStore);
+      }
+    }
+
     return { ok: true, task };
   });
 }

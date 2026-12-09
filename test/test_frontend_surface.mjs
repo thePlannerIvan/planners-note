@@ -137,4 +137,28 @@ test('workbench design guardrails: canonical token hash, light/dark parity, no n
     const decorativeStrip = /border-left\s*:\s*[2-9]\d*(?:\.\d+)?px\s+solid\s+(?!var\(--line)/i;
     assert.equal(decorativeStrip.test(css), false, `${cssName} must not contain decorative colored border-left strips`);
   }
+
+  // 5. Shared --diff-* tokens hoisted to body (light + dual-host dark parity), consumed by app.css, and --wb-dur-fast/--wb-ease-out motion grammar
+  const editorCss = readFileSync(join(ASSETS_DIR, 'editor.css'), 'utf8');
+  const appCss = readFileSync(join(ASSETS_DIR, 'app.css'), 'utf8');
+  const extractDiffTokens = (blockText) => [...blockText.matchAll(/(--diff-[a-z0-9-]+)\s*:/g)].map((m) => m[1]).sort();
+
+  const diffLightBlock = extractBraceSection(editorCss, /(?:^|\n)body\s*\{/);
+  const diffDshDarkBlock = extractBraceSection(editorCss, /(?:^|\n)body\[data-ds-dark-theme\]\s*\{/);
+  const diffMediaDarkWrapper = extractBraceSection(editorCss, /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{/);
+  const diffMediaDarkBlock = extractBraceSection(diffMediaDarkWrapper, /body:not\(\[data-ds-light-theme\]\)\s*\{/);
+
+  const diffLightKeys = extractDiffTokens(diffLightBlock);
+  const diffDshDarkKeys = extractDiffTokens(diffDshDarkBlock);
+  const diffMediaDarkKeys = extractDiffTokens(diffMediaDarkBlock);
+  assert.ok(diffLightKeys.length >= 10, `Expected shared --diff-* tokens on body, got ${diffLightKeys.length}`);
+  assert.deepEqual(diffLightKeys, diffDshDarkKeys, 'body and body[data-ds-dark-theme] must define identical --diff-* tokens');
+  assert.deepEqual(diffDshDarkKeys, diffMediaDarkKeys, 'DSH dark and system dark must define identical --diff-* tokens');
+
+  assert.ok(appCss.includes('var(--diff-del-ink)'), 'app.css unmapped rows must consume shared --diff-del-ink');
+  assert.ok(appCss.includes('var(--diff-del-bg-hover)'), 'app.css danger hover must consume shared --diff-del-bg-hover');
+  assert.ok(appCss.includes('var(--diff-ins-ink)'), 'app.css unmapped rows must consume shared --diff-ins-ink');
+  assert.equal(/\.unmapped-row-actions[\s\S]*?rgb\(180 35 24/.test(appCss), false, 'app.css must not hardcode light-mode rgb(180 35 24 ...) on unmapped danger hover');
+  assert.equal(appCss.includes('.review-dock .pm-icon-btn.is-danger:hover'), false, 'dead .review-dock .pm-icon-btn.is-danger:hover rule must be removed');
+  assert.equal(/\.(?:cm-pmd-del|pm-pmd-stack-del|pm-pmd-stack-ins)[^{]*\{[^}]*\.12s\s+ease/.test(editorCss), false, 'diff transitions in editor.css must use --wb-dur-fast and --wb-ease-out');
 });

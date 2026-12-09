@@ -461,6 +461,19 @@ export function parseMarkdownToPmDoc(rawInput) {
 }
 
 /**
+ * Parse a single-line inline Markdown snippet (preserving leading/trailing spaces)
+ * into an array of ProseMirror JSON inline nodes (`text` with marks, `hardBreak`).
+ */
+export function parseInlineMarkdownToPmNodes(rawInline) {
+  const str = typeof rawInline === 'string' ? rawInline : String(rawInline ?? '');
+  if (!str) return [];
+  const tokens = mdParser.parseInline(str, {});
+  const children = tokens?.[0]?.children;
+  if (!Array.isArray(children) || children.length === 0) return [];
+  return parseInlineTokens(children);
+}
+
+/**
  * Parse an arbitrary Markdown fragment (e.g. from clipboard) into an array of ProseMirror JSON block nodes.
  */
 export function parseMarkdownFragmentToPmNodes(rawInput) {
@@ -491,34 +504,110 @@ function wrapInlineCode(text) {
   return `${fence}${pad}${str}${pad}${fence}`;
 }
 
+function wrapMarkKey(mark) {
+  if (!mark) return '';
+  if (mark.type === 'link') {
+    return `link:${mark.attrs?.href ?? ''}:${mark.attrs?.title ?? ''}`;
+  }
+  return mark.type;
+}
+
+function openWrapMark(mark) {
+  if (mark.type === 'bold') return '**';
+  if (mark.type === 'italic') return '*';
+  if (mark.type === 'strike') return '~~';
+  if (mark.type === 'link') return '[';
+  return '';
+}
+
+function closeWrapMark(mark) {
+  if (mark.type === 'bold') return '**';
+  if (mark.type === 'italic') return '*';
+  if (mark.type === 'strike') return '~~';
+  if (mark.type === 'link') {
+    const href = mark.attrs?.href ?? '';
+    const title = mark.attrs?.title ? ` "${mark.attrs.title}"` : '';
+    return `](${href}${title})`;
+  }
+  return '';
+}
+
+const WRAP_MARK_ORDER = { link: 0, bold: 1, italic: 2, strike: 3 };
+
 function serializeInline(nodes = []) {
   if (!Array.isArray(nodes) || nodes.length === 0) return '';
   let out = '';
-  for (const node of nodes) {
+  const openStack = [];
+
+  const closeTo = (targetLen) => {
+    while (openStack.length > targetLen) {
+      out += closeWrapMark(openStack.pop());
+    }
+  };
+
+  const getWrapMarks = (node) => {
+    if (!node || node.type !== 'text') return [];
+    return (node.marks ?? []).filter((m) => m.type in WRAP_MARK_ORDER);
+  };
+
+  const persistenceOf = (markKey, startIdx) => {
+    let run = 0;
+    for (let j = startIdx; j < nodes.length; j += 1) {
+      const n = nodes[j];
+      if (n.type !== 'text') break;
+      if ((n.marks ?? []).some((m) => wrapMarkKey(m) === markKey)) run += 1;
+      else break;
+    }
+    return run;
+  };
+
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i];
     if (node.type === 'hardBreak') {
+      closeTo(0);
       out += '  \n';
       continue;
     }
     if (node.type !== 'text') continue;
-    let chunk = node.text ?? '';
-    const marks = node.marks ?? [];
-    const codeMark = marks.find((m) => m.type === 'code');
-    if (codeMark) {
-      chunk = wrapInlineCode(chunk);
-    }
-    for (const m of marks) {
-      if (m.type === 'code') continue;
-      if (m.type === 'bold') chunk = `**${chunk}**`;
-      else if (m.type === 'italic') chunk = `*${chunk}*`;
-      else if (m.type === 'strike') chunk = `~~${chunk}~~`;
-      else if (m.type === 'link') {
-        const href = m.attrs?.href ?? '';
-        const title = m.attrs?.title ? ` "${m.attrs.title}"` : '';
-        chunk = `[${chunk}](${href}${title})`;
+
+    const wrapMarks = getWrapMarks(node);
+    const nextKeys = new Set(wrapMarks.map(wrapMarkKey));
+
+    // Close down to the deepest open mark still active on this node
+    let keepLen = openStack.length;
+    for (let k = 0; k < openStack.length; k += 1) {
+      if (!nextKeys.has(wrapMarkKey(openStack[k]))) {
+        keepLen = k;
+        break;
       }
+    }
+    closeTo(keepLen);
+
+    // Open remaining marks not yet on stack (links outermost, longer-lived marks before shorter-lived)
+    const activeKeys = new Set(openStack.map(wrapMarkKey));
+    const toOpen = wrapMarks
+      .filter((m) => !activeKeys.has(wrapMarkKey(m)))
+      .sort((a, b) => {
+        if (a.type === 'link' && b.type !== 'link') return -1;
+        if (b.type === 'link' && a.type !== 'link') return 1;
+        const pDiff = persistenceOf(wrapMarkKey(b), i) - persistenceOf(wrapMarkKey(a), i);
+        if (pDiff !== 0) return pDiff;
+        return (WRAP_MARK_ORDER[a.type] ?? 9) - (WRAP_MARK_ORDER[b.type] ?? 9);
+      });
+    for (const m of toOpen) {
+      out += openWrapMark(m);
+      openStack.push(m);
+    }
+
+    let chunk = node.text ?? '';
+    const hasCode = (node.marks ?? []).some((m) => m.type === 'code');
+    if (hasCode) {
+      chunk = wrapInlineCode(chunk);
     }
     out += chunk;
   }
+
+  closeTo(0);
   return out;
 }
 

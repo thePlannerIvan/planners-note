@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'nod
 import { spawn } from 'node:child_process';
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { manifestPathFor, saveUploadedAsset, validateAssetManifest } from './lib/assets.mjs';
 import { atomicWrite, docBucketFor, sha256, stateDirFor } from './lib/doc-io.mjs';
 import { listVersions } from './lib/history.mjs';
@@ -767,8 +767,9 @@ async function cmdCommand(args) {
 }
 
 const isCli = (() => {
+  if (!process.argv[1]) return false;
   try {
-    return process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(resolve(process.argv[1]));
   } catch {
     return false;
   }
