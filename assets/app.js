@@ -1880,8 +1880,8 @@
     });
     $('#exportHtmlBtn')?.addEventListener('click', () => {
       closeDocMenu();
-      editor?.exportStandaloneHtml?.();
-      showToast('已导出独立 HTML 文件');
+      const ok = Boolean(editor?.exportStandaloneHtml?.());
+      showToast(ok ? '已导出独立 HTML 文件' : '导出 HTML 失败：文档内容为空或不可解析', { failed: !ok });
     });
     $('#exportPdfBtn')?.addEventListener('click', () => {
       closeDocMenu();

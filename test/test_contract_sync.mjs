@@ -107,6 +107,12 @@ test('contracts/planners-note.md exists and stays synced with router.mjs, server
   assert.deepEqual([...backend.model_only_routes].sort(), routerModelRoutes,
     'review-backend.json model_only_routes must match MODEL_ONLY_ROUTES in router.mjs');
   assert.equal(backend.backend_id, 'planners-note/1');
+  assert.deepEqual(backend.read_only_commands?.keys, ['route', 'op'],
+    'review-backend.json read_only_commands.keys must cover route and op');
+  for (const ro of ['open', 'doc', 'lease', 'heartbeat', 'suggestions', 'notes', 'tasks', 'history']) {
+    assert.ok(backend.read_only_commands?.values?.includes(ro),
+      `review-backend.json read_only_commands.values must include "${ro}"`);
+  }
 
   // 5. Every CLI subcommand in handlers (planners-note.mjs) must be documented
   const handlersMatch = cliSrc.match(/const handlers = \{([\s\S]*?)\};/);

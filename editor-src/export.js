@@ -5,6 +5,7 @@
  * - Print / PDF trigger
  */
 import { DOMSerializer } from '@tiptap/pm/model';
+import { isWellFormedStandaloneHtml } from '../scripts/lib/html-guard.mjs';
 import { serializePmDocDirty } from './dirty-markdown.js';
 
 function escapeHtml(str) {
@@ -174,10 +175,16 @@ export function buildStandaloneHtmlString(title, editor) {
 </html>`;
 }
 
+export function validateStandaloneHtml(html) {
+  return isWellFormedStandaloneHtml(html, { requireDoctype: true, requireMain: true });
+}
+
 export function exportStandaloneHtml(title, editor) {
   if (!editor || editor.isDestroyed) return false;
   const html = buildStandaloneHtmlString(title, editor);
+  if (!validateStandaloneHtml(html)) return false;
   const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+  if (!blob || blob.size <= 0) return false;
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   const slug = String(title || 'document').replace(/[\\/:*?"<>|]+/g, '-').slice(0, 60) || 'document';

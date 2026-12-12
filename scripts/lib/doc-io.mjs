@@ -18,6 +18,9 @@ import {
 } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { basename, dirname, extname, join, resolve } from 'node:path';
+import { isWellFormedStandaloneHtml } from './html-guard.mjs';
+
+export { isWellFormedStandaloneHtml };
 
 export const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 
@@ -51,10 +54,72 @@ export function stateDirFor(docPath) {
   return join(dirname(file), '.planners-note', docBucketFor(file));
 }
 
-/** Atomic write via temp (`O_EXCL`) + `fsync` + `rename`. Preserves existing mode or uses `0o600`. */
-export function atomicWrite(targetPath, data, mode = null) {
+/**
+ * Hard-assert that a written file exists on disk, has byte size > 0 (unless allowEmpty),
+ * and satisfies minimal parseable format structure (`json`, `html`, `markdown`, or `raw`).
+ */
+export function assertWrittenArtifact(targetPath, { format = 'auto', allowEmpty = false } = {}) {
+  if (!targetPath) {
+    throw Object.assign(Error('Missing target path for artifact verification'), { code: 'artifact_missing' });
+  }
+  const resolved = resolve(targetPath);
+  if (!existsSync(resolved)) {
+    throw Object.assign(Error(`Written artifact does not exist on disk: ${resolved}`), { code: 'artifact_missing' });
+  }
+  const st = statSync(resolved);
+  if (!st.isFile()) {
+    throw Object.assign(Error(`Written artifact path is not a regular file: ${resolved}`), { code: 'artifact_invalid' });
+  }
+  const ext = extname(resolved).toLowerCase();
+  const effectiveFormat = format === 'auto'
+    ? (ext === '.json' ? 'json' : (ext === '.html' || ext === '.htm' ? 'html' : 'raw'))
+    : String(format || 'raw').toLowerCase();
+
+  if ((!allowEmpty || effectiveFormat === 'json' || effectiveFormat === 'html') && st.size <= 0) {
+    throw Object.assign(Error(`Written artifact is empty (0 bytes): ${resolved}`), { code: 'artifact_empty' });
+  }
+
+  if (effectiveFormat === 'json') {
+    const raw = readFileSync(resolved, 'utf8');
+    try {
+      JSON.parse(raw);
+    } catch (err) {
+      throw Object.assign(
+        Error(`Written JSON artifact is unparseable (${resolved}): ${err.message}`),
+        { code: 'artifact_unparseable' },
+      );
+    }
+  } else if (effectiveFormat === 'html') {
+    const raw = readFileSync(resolved, 'utf8');
+    if (!isWellFormedStandaloneHtml(raw)) {
+      throw Object.assign(
+        Error(`Written HTML artifact is unparseable or missing closing </body></html> tags: ${resolved}`),
+        { code: 'artifact_unparseable' },
+      );
+    }
+  } else if (effectiveFormat === 'markdown' || effectiveFormat === 'md') {
+    const raw = readFileSync(resolved, 'utf8');
+    if (raw.includes('\0') || (!allowEmpty && !raw.trim())) {
+      throw Object.assign(
+        Error(`Written Markdown artifact is empty/blank or contains null bytes: ${resolved}`),
+        { code: 'artifact_unparseable' },
+      );
+    }
+  }
+
+  return { path: resolved, bytes: st.size };
+}
+
+/** Atomic write via temp (`O_EXCL`) + `fsync` + pre/post verification + `rename`. Preserves existing mode or uses `0o600`. */
+export function atomicWrite(targetPath, data, mode = null, options = {}) {
   mkdirSync(dirname(targetPath), { recursive: true });
   const targetMode = mode ?? (existsSync(targetPath) ? statSync(targetPath).mode & 0o777 : 0o600);
+  const expectedBytes = Buffer.isBuffer(data) || data instanceof Uint8Array
+    ? data.byteLength
+    : Buffer.byteLength(String(data ?? ''), 'utf8');
+  const explicitFormat = options?.format ?? null;
+  const enforceCheck = explicitFormat !== null || options?.allowEmpty === false;
+  const allowEmpty = options?.allowEmpty ?? (explicitFormat === null && expectedBytes === 0);
   const temp = `${targetPath}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`;
   if (existsSync(temp)) unlinkSync(temp);
   let renamed = false;
@@ -66,8 +131,28 @@ export function atomicWrite(targetPath, data, mode = null) {
     } finally {
       closeSync(fd);
     }
+    const tmpStat = statSync(temp);
+    if (tmpStat.size !== expectedBytes) {
+      throw Object.assign(
+        Error(`Atomic write byte count mismatch for ${targetPath}: expected ${expectedBytes}, got ${tmpStat.size}`),
+        { code: 'artifact_truncated' },
+      );
+    }
+    if (enforceCheck) {
+      assertWrittenArtifact(temp, { format: explicitFormat ?? 'raw', allowEmpty });
+    }
     renameSync(temp, targetPath);
     renamed = true;
+    const finalStat = statSync(targetPath);
+    if (!finalStat.isFile() || finalStat.size !== expectedBytes) {
+      throw Object.assign(
+        Error(`Atomic write target verification failed after rename: ${targetPath}`),
+        { code: 'artifact_truncated' },
+      );
+    }
+    if (enforceCheck) {
+      assertWrittenArtifact(targetPath, { format: explicitFormat ?? 'raw', allowEmpty });
+    }
   } finally {
     if (!renamed) {
       try { unlinkSync(temp); } catch { /* ignore */ }
@@ -162,7 +247,7 @@ export function readJsonSafe(filePath, fallback = null) {
 }
 
 export function writeJsonAtomic(filePath, value, mode = 0o600) {
-  atomicWrite(filePath, `${JSON.stringify(value, null, 2)}\n`, mode);
+  atomicWrite(filePath, `${JSON.stringify(value, null, 2)}\n`, mode, { format: 'json' });
 }
 
 // ───────────── Content-Addressed Blob Store (CAS) ─────────────

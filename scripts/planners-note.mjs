@@ -10,7 +10,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { manifestPathFor, validateAssetManifest } from './lib/assets.mjs';
 import { hasMermaidFence } from './lib/block-scanner.mjs';
-import { atomicWrite, docBucketFor, readJsonSafe, sha256, stateDirFor } from './lib/doc-io.mjs';
+import { assertWrittenArtifact, atomicWrite, docBucketFor, readJsonSafe, sha256, stateDirFor } from './lib/doc-io.mjs';
 import { acquireLease, resolveAmbientSession } from './lib/lease.mjs';
 import { parseDocument } from './lib/markdown.mjs';
 import {
@@ -220,7 +220,9 @@ export async function buildSurface({ docPath, includeMermaid = null, acquireLeas
   const existingHash = existsSync(entryPath) ? sha256(readFileSync(entryPath, 'utf8')) : null;
   const hashSkipped = existingHash === renderedHash;
   if (!hashSkipped) {
-    atomicWrite(entryPath, rendered, 0o644);
+    atomicWrite(entryPath, rendered, 0o644, { format: 'html' });
+  } else {
+    assertWrittenArtifact(entryPath, { format: 'html' });
   }
 
   const bindingPath = join(sdir, 'binding.json');
@@ -228,7 +230,7 @@ export async function buildSurface({ docPath, includeMermaid = null, acquireLeas
     contract: SURFACE_BINDING_CONTRACT,
     doc: `../../${basename(file)}`,
     mermaid_inlined: shouldInlineMermaid,
-  }, null, 2)}\n`, 0o600);
+  }, null, 2)}\n`, 0o600, { format: 'json' });
 
   const surfaceId = `planners-note/${bucket}`;
   const surface = {
@@ -248,7 +250,7 @@ export async function buildSurface({ docPath, includeMermaid = null, acquireLeas
     capabilities: ['command'],
   };
   const surfacePath = join(sdir, 'review-surface.json');
-  atomicWrite(surfacePath, `${JSON.stringify(surface, null, 2)}\n`, 0o600);
+  atomicWrite(surfacePath, `${JSON.stringify(surface, null, 2)}\n`, 0o600, { format: 'json' });
   await syncSidecarHead(file, { source: 'surface' });
 
   if (shouldAcquireLease) {

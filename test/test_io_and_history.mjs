@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  assertWrittenArtifact,
   atomicWrite,
   docBucketFor,
   hasBlob,
@@ -338,6 +339,39 @@ test('regression (Fix #10d): atomicWrite cleans up temporary file when rename fa
     assert.throws(() => atomicWrite(targetDir, 'should-not-leak-tmp'));
     const leftovers = readdirSync(dir).filter((name) => name.endsWith('.tmp'));
     assert.deepEqual(leftovers, [], `atomicWrite leaked temp files on error: ${JSON.stringify(leftovers)}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('artifact write guard: assertWrittenArtifact & atomicWrite reject 0/1-byte or unparseable HTML/JSON without clobbering good files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'planners-note-artifact-guard-'));
+  try {
+    const htmlFile = join(dir, 'index.html');
+    const jsonFile = join(dir, 'surface.json');
+    const goodHtml = '<!doctype html><html><head><meta charset="utf-8"></head><body><main>OK</main></body></html>\n';
+    const goodJson = '{"ok":true,"version":2}\n';
+
+    atomicWrite(htmlFile, goodHtml, 0o644, { format: 'html' });
+    atomicWrite(jsonFile, goodJson, 0o600, { format: 'json' });
+    assert.equal(assertWrittenArtifact(htmlFile, { format: 'html' }).bytes, Buffer.byteLength(goodHtml));
+    assert.equal(assertWrittenArtifact(jsonFile, { format: 'json' }).bytes, Buffer.byteLength(goodJson));
+
+    for (const badHtml of ['', '\n', '<html><body>truncated']) {
+      assert.throws(
+        () => atomicWrite(htmlFile, badHtml, 0o644, { format: 'html' }),
+        /empty|unparseable|closing/i,
+      );
+      assert.equal(readFileSync(htmlFile, 'utf8'), goodHtml, 'failed HTML atomicWrite must preserve existing file');
+    }
+
+    for (const badJson of ['', '\n', '{broken']) {
+      assert.throws(
+        () => atomicWrite(jsonFile, badJson, 0o600, { format: 'json' }),
+        /empty|unparseable|JSON/i,
+      );
+      assert.equal(readFileSync(jsonFile, 'utf8'), goodJson, 'failed JSON atomicWrite must preserve existing file');
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

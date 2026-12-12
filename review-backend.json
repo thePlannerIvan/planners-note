@@ -7,6 +7,10 @@
   "args": ["command", "--root", "{root}", "--command-json", "--browser"],
   "worker_stdio": true,
   "model_only_routes": ["claim", "complete", "suggest"],
+  "read_only_commands": {
+    "keys": ["route", "op"],
+    "values": ["open", "doc", "lease", "heartbeat", "suggestions", "notes", "tasks", "history"]
+  },
   "max_input_bytes": 16777216,
   "max_body_bytes": 16777216
 }
