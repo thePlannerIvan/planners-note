@@ -216,9 +216,36 @@ export function saveUploadedAsset(docPath, {
 
 function writeAssetFile(docRoot, validated) {
   const assetsDir = join(docRoot, 'assets');
-  mkdirSync(assetsDir, { recursive: true });
+  let existingStat = null;
+  try {
+    existingStat = lstatSync(assetsDir);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      throw Object.assign(Error('Unable to inspect assets directory'), { code: 'asset_forbidden' });
+    }
+  }
+  if (existingStat) {
+    if (existingStat.isSymbolicLink() || !existingStat.isDirectory()) {
+      throw Object.assign(Error('assets directory must be a real directory inside the document directory'), { code: 'asset_forbidden' });
+    }
+  } else {
+    mkdirSync(assetsDir, { recursive: true });
+  }
+  let realAssetsDir = null;
+  try {
+    if (lstatSync(assetsDir).isSymbolicLink()) {
+      throw Object.assign(Error('assets directory must not be a symbolic link'), { code: 'asset_forbidden' });
+    }
+    realAssetsDir = realpathSync(assetsDir);
+  } catch (err) {
+    if (err?.code === 'asset_forbidden') throw err;
+    throw Object.assign(Error('assets directory must stay inside the document directory'), { code: 'asset_forbidden' });
+  }
+  if (!isStrictlyInsideDir(realAssetsDir, docRoot)) {
+    throw Object.assign(Error('assets directory must stay inside the document directory'), { code: 'asset_forbidden' });
+  }
   const name = `${formatUploadTimestamp()}-${randomBytes(2).toString('hex')}${validated.ext}`;
-  const outPath = join(assetsDir, name);
+  const outPath = join(realAssetsDir, name);
   atomicWrite(outPath, validated.buffer, 0o644);
   return {
     ok: true,

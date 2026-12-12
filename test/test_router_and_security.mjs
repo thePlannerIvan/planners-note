@@ -570,7 +570,7 @@ test('unified router module is single source of truth shared by HTTP server, run
     const methodErr = await fetch(`${srv.baseUrl}/api/sync`, { method: 'GET' });
     assert.equal(methodErr.status, 405);
 
-    // HTTP transport guardrails: cross-origin 403, non-JSON 415, bad JSON / non-object JSON 400
+    // HTTP transport gates: cross-origin 403, non-JSON 415, bad JSON / non-object JSON 400
     const badOrigin = await fetch(`${srv.baseUrl}/api/sync`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', origin: 'http://evil.example' },

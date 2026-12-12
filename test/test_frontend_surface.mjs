@@ -96,7 +96,7 @@ function extractBraceSection(css, startPattern) {
   throw Error(`Unclosed CSS block for ${startPattern}`);
 }
 
-test('workbench design guardrails: canonical token hash, light/dark parity, no native modals/manual save, no colored border-left strips', () => {
+test('workbench design gates: canonical token hash, light/dark parity, no native modals/manual save, no colored border-left strips, and terminology/shortcut alignment', () => {
   const localTokensPath = join(ASSETS_DIR, 'workbench-tokens.css');
   assert.ok(existsSync(localTokensPath), 'Missing assets/workbench-tokens.css');
   const localTokens = readFileSync(localTokensPath, 'utf8');
@@ -175,4 +175,23 @@ test('workbench design guardrails: canonical token hash, light/dark parity, no n
   assert.equal(/\.unmapped-row-actions[\s\S]*?rgb\(180 35 24/.test(appCss), false, 'app.css must not hardcode light-mode rgb(180 35 24 ...) on unmapped danger hover');
   assert.equal(appCss.includes('.review-dock .pm-icon-btn.is-danger:hover'), false, 'dead .review-dock .pm-icon-btn.is-danger:hover rule must be removed');
   assert.equal(/\.(?:cm-pmd-del|pm-pmd-stack-del|pm-pmd-stack-ins)[^{]*\{[^}]*\.12s\s+ease/.test(editorCss), false, 'diff transitions in editor.css must use --wb-dur-fast and --wb-ease-out');
+
+  // 6. Terminology & shortcut alignment (Review Micro-bar, ⌥↑ / ⌥↓, no 红字删除线, no stale 3.37 MB, showcase preserved)
+  assert.ok(html.includes('<kbd>⌥↑ / ⌥↓</kbd>'), 'index.html shortcut sheet must display ⌥↑ / ⌥↓');
+  assert.equal(html.includes('<kbd>↑ / ↓</kbd>'), false, 'index.html shortcut sheet must not display bare ↑ / ↓');
+  const appJs = readFileSync(join(ASSETS_DIR, 'app.js'), 'utf8');
+  assert.ok(appJs.includes('上一条 (⌥↑)') && appJs.includes('下一条 (⌥↓)'), 'app.js Review Micro-bar buttons must display ⌥↑ / ⌥↓');
+  assert.equal(/(?<!DSH )Review Dock/.test(appJs), false, 'app.js must use Review Micro-bar instead of Review Dock');
+
+  const rootDir = resolve(HERE, '..');
+  const readme = readFileSync(join(rootDir, 'README.md'), 'utf8');
+  assert.ok(readme.includes('assets/showcase/note-demo.gif') && readme.includes('assets/showcase/note-workbench.png'), 'README.md must preserve showcase images');
+  for (const rel of ['README.md', 'SKILL.md', 'contracts/planners-note.md', 'scripts/planners-note.mjs']) {
+    const txt = readFileSync(join(rootDir, rel), 'utf8');
+    assert.equal(
+      /(?:红字删除线|红色删除线|Storyline 工作台|核查工作台|3\.37 MB|闸门|护栏|防线|工作稿|(?<!DSH )Review Dock)/.test(txt),
+      false,
+      `${rel} contains forbidden or stale terminology`,
+    );
+  }
 });

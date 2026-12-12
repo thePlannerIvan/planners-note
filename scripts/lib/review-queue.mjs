@@ -7,7 +7,7 @@
  *
  * Model NEVER overwrites `.md` directly; only human accept / accept-all / sync / restore writes `.md`.
  */
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, utimesSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { basename, join, resolve } from 'node:path';
 import {
@@ -33,11 +33,12 @@ export const SUGGESTIONS_CONTRACT = 'planners-note-suggestions/1';
 export const NOTES_CONTRACT = 'planners-note-notes/1';
 export const TASKS_CONTRACT = 'planners-note-tasks/1';
 export const BASELINE_CONTRACT = 'planners-note-baseline/1';
+export const HEAD_CONTRACT = 'planners-note-head/1';
 
 const VALID_KINDS = new Set(['replace', 'flag']);
 const VALID_SOURCES = new Set(['agent', 'cmdk', 'editor', 'protocol', 'external']);
 const VALID_SEVERITIES = new Set(['high', 'medium', 'low', null]);
-const VALID_SUGGESTION_OP_STATUSES = new Set(['accepted', 'rejected', 'pending', 'checked']);
+const VALID_SUGGESTION_OP_STATUSES = new Set(['accepted', 'rejected', 'pending', 'checked', 'dismissed']);
 export const MAX_BASELINE_RING = 128;
 
 const fail = (code, message, details = null) => {
@@ -51,6 +52,7 @@ export const suggestionsPathFor = (docPath) => join(stateDirFor(docPath), 'sugge
 export const notesPathFor = (docPath) => join(stateDirFor(docPath), 'notes.json');
 export const tasksPathFor = (docPath) => join(stateDirFor(docPath), 'tasks.json');
 export const baselinePathFor = (docPath) => join(stateDirFor(docPath), 'baseline.json');
+export const headPathFor = (docPath) => join(stateDirFor(docPath), 'head.json');
 
 function genId(prefix) {
   return `${prefix}_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
@@ -157,7 +159,10 @@ function isBaselineUpToDateCached(file, digest) {
   if (data.current_sha256 !== digest) return false;
   if (data.snapshots.some((s) => typeof s?.raw === 'string')) return false;
   const last = data.snapshots[data.snapshots.length - 1];
-  return baselineEntrySha(last) === digest;
+  if (baselineEntrySha(last) !== digest) return false;
+  const { data: head } = readJsonCached(headPathFor(file), null);
+  if (!head || head.contract !== HEAD_CONTRACT || head.sha256 !== digest) return false;
+  return true;
 }
 
 function readStore(path, contract, docPath, key) {
@@ -173,9 +178,55 @@ function readStore(path, contract, docPath, key) {
   };
 }
 
+function ensureMonotonicMtime(filePath, prevMtimeMs) {
+  if (!Number.isFinite(prevMtimeMs)) return;
+  try {
+    const st = statSync(filePath);
+    if (st.mtimeMs <= prevMtimeMs) {
+      const nextSec = (Math.floor(prevMtimeMs) + 2) / 1000;
+      utimesSync(filePath, Math.max(st.atimeMs / 1000, nextSec), nextSec);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 function writeStore(path, store) {
+  let prevMtimeMs = null;
+  try { prevMtimeMs = existsSync(path) ? statSync(path).mtimeMs : null; } catch { prevMtimeMs = null; }
   store.updated_at = new Date().toISOString();
   writeJsonAtomic(path, store);
+  ensureMonotonicMtime(path, prevMtimeMs);
+}
+
+function writeHeadUnlocked(docPath, { sha256: digest, source = 'sync', historyId = null, force = false } = {}) {
+  const headFile = headPathFor(docPath);
+  const prev = readJsonSafe(headFile, null);
+  if (!force && prev && prev.contract === HEAD_CONTRACT && prev.sha256 === digest) {
+    return prev;
+  }
+  let prevMtimeMs = null;
+  try { prevMtimeMs = existsSync(headFile) ? statSync(headFile).mtimeMs : null; } catch { prevMtimeMs = null; }
+  const next = {
+    contract: HEAD_CONTRACT,
+    doc: basename(resolve(docPath)),
+    sha256: digest,
+    seq: (Number.isInteger(prev?.seq) ? prev.seq : 0) + 1,
+    history_id: historyId ?? prev?.history_id ?? null,
+    source,
+    updated_at: new Date().toISOString(),
+  };
+  writeJsonAtomic(headFile, next);
+  ensureMonotonicMtime(headFile, prevMtimeMs);
+  return next;
+}
+
+export async function syncSidecarHead(docPath, { source = 'surface', force = false } = {}) {
+  return withDocLock(docPath, () => {
+    const { file, raw, sha256: digest } = readDiskDoc(docPath);
+    recordBaselineUnlocked(file, raw, source);
+    return writeHeadUnlocked(file, { sha256: digest, source, force });
+  });
 }
 
 // ───────────── Baseline management (128-slot CAS-backed 3-way merge) ─────────────
@@ -352,6 +403,7 @@ export async function openDocumentSnapshot(docPath) {
     await withDocLock(docPath, () => {
       const fresh = readDiskDoc(docPath);
       recordBaselineUnlocked(fresh.file, fresh.raw, 'open');
+      writeHeadUnlocked(fresh.file, { sha256: fresh.sha256, source: 'open' });
     });
   }
   const finalDoc = readParsedDocCached(docPath);
@@ -425,6 +477,7 @@ export async function syncDocument(
     if (compareMode) {
       const suggestionsStore = readStore(suggestionsPathFor(file), SUGGESTIONS_CONTRACT, file, 'suggestions');
       recordBaselineUnlocked(file, diskRaw, 'sync_compare');
+      writeHeadUnlocked(file, { sha256: diskSha, source: 'sync_compare' });
       const finalParsed = parseDocument(diskRaw);
       const { conflicts: rawConflicts } = compareDocuments({ diskRaw, editorRaw: content });
       let suggestionsMutated = false;
@@ -502,11 +555,20 @@ export async function syncDocument(
     const merged = mergeDocuments({ baseRaw, diskRaw, editorRaw: content });
     const contentChanged = merged.content !== diskRaw;
 
+    let archivedMeta = null;
     if (contentChanged) {
-      archiveVersion(file, { raw: diskRaw, operation: 'sync' });
+      archivedMeta = archiveVersion(file, { raw: diskRaw, operation: 'sync' });
       atomicWrite(file, merged.content);
     }
-    recordBaselineUnlocked(file, merged.content, forceOverwrite ? 'sync_force' : 'sync');
+    const mergedSha = sha256(merged.content);
+    const syncSource = forceOverwrite ? 'sync_force' : 'sync';
+    recordBaselineUnlocked(file, merged.content, syncSource);
+    writeHeadUnlocked(file, {
+      sha256: mergedSha,
+      source: syncSource,
+      historyId: archivedMeta?.id ?? null,
+      force: contentChanged,
+    });
 
     const finalParsed = parseDocument(merged.content);
     let suggestionsMutated = false;
@@ -570,11 +632,20 @@ export async function restoreHistoryVersion(docPath, { id } = {}) {
   return withDocLock(docPath, async () => {
     const { file, raw: diskRaw } = readDiskDoc(docPath);
     const target = readVersion(file, id);
-    if (target.raw !== diskRaw) {
-      archiveVersion(file, { raw: diskRaw, operation: 'restore' });
+    let archivedMeta = null;
+    const contentChanged = target.raw !== diskRaw;
+    if (contentChanged) {
+      archivedMeta = archiveVersion(file, { raw: diskRaw, operation: 'restore' });
       atomicWrite(file, target.raw);
     }
+    const targetSha = sha256(target.raw);
     recordBaselineUnlocked(file, target.raw, 'restore');
+    writeHeadUnlocked(file, {
+      sha256: targetSha,
+      source: 'restore',
+      historyId: archivedMeta?.id ?? target.id,
+      force: contentChanged,
+    });
     const parsed = parseDocument(target.raw);
     const suggestionsStore = readStore(suggestionsPathFor(file), SUGGESTIONS_CONTRACT, file, 'suggestions');
     return {
@@ -593,20 +664,82 @@ export async function restoreHistoryVersion(docPath, { id } = {}) {
 
 // ───────────── Suggestions ─────────────
 
+function normalizeDismissIds(rawDismiss) {
+  if (rawDismiss === null || rawDismiss === undefined || rawDismiss === false) return [];
+  const list = Array.isArray(rawDismiss) ? rawDismiss : [rawDismiss];
+  const out = [];
+  for (const entry of list) {
+    if (typeof entry !== 'string') fail('suggest_request', 'dismiss ids must be non-empty strings');
+    for (const part of entry.split(',')) {
+      const id = part.trim();
+      if (id && !out.includes(id)) out.push(id);
+    }
+  }
+  return out;
+}
+
+function isInlineDismissDirective(rawItem) {
+  const item = rawItem?.suggestion && typeof rawItem.suggestion === 'object' ? rawItem.suggestion : rawItem;
+  if (!item || typeof item !== 'object') return false;
+  return (item.status === 'dismissed' || item.dismiss === true) && !item.anchor && item.from === undefined;
+}
+
+function dismissFlagsInStore(store, ids, nowIso) {
+  const dismissed = [];
+  for (const id of ids) {
+    const target = store.suggestions.find((s) => s.id === id);
+    if (!target) fail('suggest_missing', `Suggestion not found: ${id}`);
+    if (target.kind !== 'flag') fail('suggest_kind', 'Only flag suggestions can be dismissed');
+    target.status = 'dismissed';
+    target.updated_at = nowIso;
+    if (!dismissed.includes(id)) dismissed.push(id);
+  }
+  return dismissed;
+}
+
 export async function pushSuggestions(docPath, input) {
   let items;
-  if (Array.isArray(input)) items = input;
-  else if (Array.isArray(input?.suggestions)) items = input.suggestions;
-  else if (input?.suggestion) items = [input.suggestion];
-  else if (input && typeof input === 'object') items = [input];
-  else fail('suggest_shape', 'Invalid suggestions payload');
+  let topDismissIds = [];
+  if (Array.isArray(input)) {
+    items = input;
+  } else if (input && typeof input === 'object') {
+    topDismissIds = normalizeDismissIds(input.dismiss);
+    if (Array.isArray(input.suggestions)) items = input.suggestions;
+    else if (input.suggestion) items = [input.suggestion];
+    else if (topDismissIds.length > 0 && !('kind' in input) && !('status' in input)) items = [];
+    else items = [input];
+  } else {
+    fail('suggest_shape', 'Invalid suggestions payload');
+  }
 
   return withDocLock(docPath, () => {
     const { file, raw } = readDiskDoc(docPath);
     const parsed = parseDocument(raw);
     const store = readStore(suggestionsPathFor(file), SUGGESTIONS_CONTRACT, file, 'suggestions');
-    const added = items.map((item) => {
+    const nowIso = new Date().toISOString();
+    const inlineDismissIds = [];
+    const upsertItems = [];
+
+    for (const rawItem of items) {
+      if (isInlineDismissDirective(rawItem)) {
+        const item = rawItem?.suggestion && typeof rawItem.suggestion === 'object' ? rawItem.suggestion : rawItem;
+        if (item.kind !== undefined && item.kind !== 'flag') {
+          fail('suggest_kind', 'Only flag suggestions can be dismissed');
+        }
+        const id = typeof item.id === 'string' ? item.id.trim() : '';
+        if (!id) fail('suggest_request', 'Dismissing a flag requires a non-empty suggestion id');
+        if (!inlineDismissIds.includes(id)) inlineDismissIds.push(id);
+      } else {
+        upsertItems.push(rawItem);
+      }
+    }
+
+    const added = upsertItems.map((item) => {
       const rec = buildSuggestionRecord(raw, parsed, item);
+      if (item?.status === 'dismissed' || item?.suggestion?.status === 'dismissed') {
+        if (rec.kind !== 'flag') fail('suggest_kind', 'Only flag suggestions can be dismissed');
+        rec.status = 'dismissed';
+      }
       const explicitId = item?.suggestion?.id ?? item?.id;
       if (typeof explicitId === 'string' && explicitId.trim()) {
         const existingIdx = store.suggestions.findIndex((s) => s.id === rec.id);
@@ -619,10 +752,15 @@ export async function pushSuggestions(docPath, input) {
       store.suggestions.push(rec);
       return rec;
     });
+
+    const allDismissIds = [...new Set([...topDismissIds, ...inlineDismissIds])];
+    const dismissed = allDismissIds.length > 0 ? dismissFlagsInStore(store, allDismissIds, nowIso) : [];
+
     writeStore(suggestionsPathFor(file), store);
     return {
       ok: true,
       added,
+      ...(dismissed.length > 0 ? { dismissed } : {}),
       suggestions: resolveSuggestionsList(raw, parsed, store.suggestions),
     };
   });
@@ -639,7 +777,7 @@ export async function listSuggestions(docPath) {
 
 export async function decideSuggestion(docPath, { id, decision, apply = true } = {}) {
   if (!id || typeof id !== 'string') fail('suggest_request', 'Suggestion id is required');
-  if (!['accept', 'reject', 'check', 'reopen'].includes(decision)) {
+  if (!['accept', 'reject', 'check', 'reopen', 'dismiss'].includes(decision)) {
     fail('suggest_decision', `Invalid decision: ${JSON.stringify(decision)}`);
   }
 
@@ -667,9 +805,15 @@ export async function decideSuggestion(docPath, { id, decision, apply = true } =
         }
         nextRaw = diskRaw.slice(0, res.from) + target.replacement + diskRaw.slice(res.to);
         if (nextRaw !== diskRaw) {
-          archiveVersion(file, { raw: diskRaw, operation: 'suggest_accept' });
+          const archivedMeta = archiveVersion(file, { raw: diskRaw, operation: 'suggest_accept' });
           atomicWrite(file, nextRaw);
           recordBaselineUnlocked(file, nextRaw, 'suggest_accept');
+          writeHeadUnlocked(file, {
+            sha256: sha256(nextRaw),
+            source: 'suggest_accept',
+            historyId: archivedMeta?.id ?? null,
+            force: true,
+          });
         }
         appliedEdit = true;
       }
@@ -679,6 +823,9 @@ export async function decideSuggestion(docPath, { id, decision, apply = true } =
     } else if (decision === 'check') {
       if (target.kind !== 'flag') fail('suggest_kind', 'Only flag suggestions can be marked checked');
       target.status = 'checked';
+    } else if (decision === 'dismiss') {
+      if (target.kind !== 'flag') fail('suggest_kind', 'Only flag suggestions can be dismissed');
+      target.status = 'dismissed';
     } else if (decision === 'reopen') {
       const res = resolveAnchor(diskRaw, target.anchor, parsed);
       target.status = res.status === 'resolved' ? 'pending' : 'stale';
@@ -759,9 +906,15 @@ export async function acceptAllSuggestions(docPath, { ids = null, apply = true }
     }
 
     if (appliedIds.length > 0 && nextRaw !== diskRaw) {
-      archiveVersion(file, { raw: diskRaw, operation: 'suggest_accept_all' });
+      const archivedMeta = archiveVersion(file, { raw: diskRaw, operation: 'suggest_accept_all' });
       atomicWrite(file, nextRaw);
       recordBaselineUnlocked(file, nextRaw, 'suggest_accept_all');
+      writeHeadUnlocked(file, {
+        sha256: sha256(nextRaw),
+        source: 'suggest_accept_all',
+        historyId: archivedMeta?.id ?? null,
+        force: true,
+      });
     }
     writeStore(suggestionsPathFor(file), store);
 
@@ -1166,7 +1319,7 @@ export async function claimTask(docPath, { task_id } = {}) {
   });
 }
 
-export async function completeTask(docPath, { task_id, summary = null } = {}) {
+export async function completeTask(docPath, { task_id, summary = null, dismiss_flags = false, dismiss = null } = {}) {
   if (!task_id) fail('task_id', 'task_id is required');
   return withDocLock(docPath, () => {
     const file = canonicalDocPath(docPath);
@@ -1177,6 +1330,19 @@ export async function completeTask(docPath, { task_id, summary = null } = {}) {
     task.status = 'completed';
     task.completed_at = nowIso;
     if (typeof summary === 'string') task.summary = summary;
+
+    const explicitDismiss = normalizeDismissIds(dismiss);
+    const autoDismiss = (dismiss_flags && task.kind === 'flag_verify' && Array.isArray(task.items))
+      ? task.items.map((it) => (typeof it?.suggestion_id === 'string' ? it.suggestion_id.trim() : '')).filter(Boolean)
+      : [];
+    const idsToDismiss = [...new Set([...explicitDismiss, ...autoDismiss])];
+    let dismissed = [];
+    if (idsToDismiss.length > 0) {
+      const suggestionsStore = readStore(suggestionsPathFor(file), SUGGESTIONS_CONTRACT, file, 'suggestions');
+      dismissed = dismissFlagsInStore(suggestionsStore, idsToDismiss, nowIso);
+      writeStore(suggestionsPathFor(file), suggestionsStore);
+    }
+
     writeStore(tasksPathFor(file), store);
 
     if (task.kind === 'notes') {
@@ -1194,7 +1360,11 @@ export async function completeTask(docPath, { task_id, summary = null } = {}) {
       }
     }
 
-    return { ok: true, task };
+    return {
+      ok: true,
+      task,
+      ...(dismissed.length > 0 ? { dismissed, suggestions_mutated: true } : {}),
+    };
   });
 }
 

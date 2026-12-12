@@ -87,19 +87,37 @@ export async function copyRichHtml(editor, snapshotStore) {
   return ok;
 }
 
+export function collectLiveMermaidSvgsPerBlock(editor) {
+  const slots = [];
+  if (editor?.state?.doc?.descendants && typeof editor.view?.nodeDOM === 'function') {
+    editor.state.doc.descendants((node, pos) => {
+      if (node.type?.name !== 'codeBlock') return true;
+      const lang = String(node.attrs?.language ?? '').trim().toLowerCase();
+      if (lang === 'mermaid') {
+        const blockDom = editor.view.nodeDOM(pos);
+        slots.push(blockDom?.querySelector?.('.pm-mermaid-stage svg') ?? null);
+      }
+      return false;
+    });
+    return slots;
+  }
+  const containers = [...(editor?.view?.dom?.querySelectorAll?.('.pm-code-wrap.is-mermaid') ?? [])];
+  return containers.map((wrap) => wrap.querySelector('.pm-mermaid-stage svg') ?? null);
+}
+
 export function buildStandaloneHtmlString(title, editor) {
   const safeTitle = escapeHtml(title || 'Document');
   const bodyHtml = buildEditorContentHtml(editor, { inlineStyles: false });
 
-  // Also clone rendered Mermaid SVGs from live DOM if present
-  const liveSvgs = [...(editor.view?.dom?.querySelectorAll?.('.pm-mermaid-stage svg') ?? [])];
+  // Match rendered Mermaid SVGs strictly per Mermaid codeBlock container (never shift across errored blocks)
+  const mermaidSvgSlots = collectLiveMermaidSvgsPerBlock(editor);
   let finalBody = bodyHtml;
-  if (liveSvgs.length > 0) {
+  if (mermaidSvgSlots.some(Boolean)) {
     const tmp = document.createElement('div');
     tmp.innerHTML = bodyHtml;
     const codeMermaids = [...tmp.querySelectorAll('pre code.language-mermaid')];
     codeMermaids.forEach((codeEl, idx) => {
-      const svg = liveSvgs[idx];
+      const svg = mermaidSvgSlots[idx];
       if (!svg) return;
       const figure = document.createElement('div');
       figure.className = 'mermaid-export';

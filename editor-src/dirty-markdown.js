@@ -197,6 +197,10 @@ const mdParser = new MarkdownIt('commonmark', {
   linkify: false,
   typographer: false,
 }).enable(['table', 'strikethrough']);
+// Preserve link destinations verbatim (no %20 / CJK percent-mangling on relative paths);
+// formatMarkdownDestination wraps spaces/parens in <...> on writeback and validateLink still blocks unsafe schemes.
+mdParser.normalizeLink = (url) => String(url ?? '');
+mdParser.normalizeLinkText = (url) => String(url ?? '');
 
 export function parseMarkdownTokens(raw, env = {}) {
   return mdParser.parse(typeof raw === 'string' ? raw : String(raw ?? ''), env);
@@ -314,9 +318,10 @@ function parseInlineTokens(children) {
       const idx = markStack.map((m) => m.type).lastIndexOf('link');
       if (idx !== -1) markStack.splice(idx, 1);
     } else if (tok.type === 'image') {
-      const src = tok.attrGet('src') ?? '';
-      const alt = tok.content || tok.children?.map((c) => c.content).join('') || '';
-      pushTextNode(out, `![${alt}](${src})`, markStack);
+      const src = formatMarkdownDestination(tok.attrGet('src') ?? '');
+      const title = formatMarkdownTitle(tok.attrGet('title'));
+      const alt = (tok.content || tok.children?.map((c) => c.content).join('') || '').replace(/\]/g, '\\]');
+      pushTextNode(out, `![${alt}](${src}${title})`, markStack);
     } else if (tok.content) {
       pushTextNode(out, tok.content, markStack);
     }
@@ -603,7 +608,7 @@ export function isPmNode(node) {
   );
 }
 
-const IGNORED_LINK_MARK_ATTRS = new Set(['target', 'rel', 'class', 'title']);
+const IGNORED_LINK_MARK_ATTRS = new Set(['target', 'rel', 'class']);
 
 function cleanNodeAttrs(attrs) {
   if (!attrs || typeof attrs !== 'object') return null;
@@ -627,6 +632,7 @@ function cleanMarkAttrs(markType, attrs) {
   for (const k of keys) {
     if (markType === 'link' && IGNORED_LINK_MARK_ATTRS.has(k)) continue;
     const v = attrs[k];
+    if (markType === 'link' && k === 'title' && (v === '' || v === null || v === undefined)) continue;
     if (v !== undefined && v !== null) {
       if (!clean) clean = {};
       clean[k] = v;
@@ -871,13 +877,36 @@ function openWrapMark(mark) {
   return '';
 }
 
+export function formatMarkdownDestination(rawUrl) {
+  const url = String(rawUrl ?? '');
+  if (!url) return '';
+  if (/[\s()<>]/.test(url)) {
+    const escaped = url
+      .replace(/\\/g, '\\\\')
+      .replace(/</g, '%3C')
+      .replace(/>/g, '%3E')
+      .replace(/\r?\n/g, '%0A');
+    return `<${escaped}>`;
+  }
+  return url;
+}
+
+export function formatMarkdownTitle(rawTitle) {
+  if (!rawTitle) return '';
+  const escaped = String(rawTitle)
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r?\n/g, ' ');
+  return ` "${escaped}"`;
+}
+
 function closeWrapMark(mark) {
   if (mark.type === 'bold') return '**';
   if (mark.type === 'italic') return '*';
   if (mark.type === 'strike') return '~~';
   if (mark.type === 'link') {
-    const href = mark.attrs?.href ?? '';
-    const title = mark.attrs?.title ? ` "${mark.attrs.title}"` : '';
+    const href = formatMarkdownDestination(mark.attrs?.href ?? '');
+    const title = formatMarkdownTitle(mark.attrs?.title);
     return `](${href}${title})`;
   }
   return '';
@@ -1083,8 +1112,8 @@ export function serializeNodeToMarkdown(node) {
       return serializeTableNode(node);
     case 'docImage': {
       const alt = String(node.attrs?.alt ?? '').replace(/\]/g, '\\]');
-      const src = String(node.attrs?.src ?? '');
-      const title = node.attrs?.title ? ` "${node.attrs.title}"` : '';
+      const src = formatMarkdownDestination(node.attrs?.src ?? '');
+      const title = formatMarkdownTitle(node.attrs?.title);
       return `![${alt}](${src}${title})`;
     }
     case 'horizontalRule':

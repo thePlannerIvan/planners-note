@@ -11,7 +11,9 @@ import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import StarterKit from '@tiptap/starter-kit';
 import {
+  formatMarkdownDestination,
   formatMarkdownTable,
+  formatMarkdownTitle,
   htmlTableToMarkdownTable,
   nodeFingerprint,
   parseImageLine,
@@ -27,7 +29,7 @@ import {
   wordCountOf,
 } from './dirty-markdown.js';
 import { createClipboardHandlers } from './clipboard.js';
-import { copyRichHtml, exportStandaloneHtml, printPdf } from './export.js';
+import { buildStandaloneHtmlString, copyRichHtml, exportStandaloneHtml, printPdf } from './export.js';
 import { createLinkPopover } from './link-popover.js';
 import {
   buildBlockPosMap,
@@ -95,6 +97,7 @@ export {
   computeRichInlineDiff,
   getSuggestionResolutionSummary,
   clampPopoverPosition,
+  buildStandaloneHtmlString,
 };
 
 function bytesToBase64(bytes) {
@@ -675,7 +678,7 @@ export function createEditor({
         if (sourceMode) {
           const s = sourceTextarea.selectionStart;
           const e = sourceTextarea.selectionEnd;
-          const ins = `\n\n![](${receipt.path})\n\n`;
+          const ins = `\n\n![](${formatMarkdownDestination(receipt.path)})\n\n`;
           sourceTextarea.setRangeText(ins, s, e, 'end');
           localChangeCounter += 1;
           localRevision += 1;
@@ -853,7 +856,18 @@ export function createEditor({
       }),
       TaskList,
       TaskItem.configure({ nested: true }),
-      Link.configure({
+      Link.extend({
+        addAttributes() {
+          return {
+            ...this.parent?.(),
+            title: {
+              default: null,
+              parseHTML: (element) => element.getAttribute('title'),
+              renderHTML: (attributes) => (attributes.title ? { title: attributes.title } : {}),
+            },
+          };
+        },
+      }).configure({
         openOnClick: false,
         autolink: true,
         linkOnPaste: true,

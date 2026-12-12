@@ -45,6 +45,34 @@ export function sessionShortOf(sessionId) {
   return text ? text.slice(0, 8) : '';
 }
 
+export function resolveAmbientSession({ sessionId = null, runtime = null, env = process.env } = {}) {
+  const explicitSession = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null;
+  const explicitRuntime = typeof runtime === 'string' && runtime.trim() ? runtime.trim() : null;
+  const envSession = (env?.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;
+  if (explicitSession) {
+    return {
+      sessionId: explicitSession,
+      runtime: explicitRuntime || (envSession && explicitSession === envSession ? 'antigravity' : 'local'),
+      explicit: true,
+    };
+  }
+  if (explicitRuntime && explicitRuntime !== 'antigravity') {
+    return { sessionId: null, runtime: explicitRuntime, explicit: false };
+  }
+  if (envSession) {
+    return {
+      sessionId: envSession,
+      runtime: explicitRuntime || 'antigravity',
+      explicit: false,
+    };
+  }
+  return {
+    sessionId: null,
+    runtime: explicitRuntime || 'local',
+    explicit: false,
+  };
+}
+
 function tokenHashOf(bindToken) {
   return bindToken ? sha256(String(bindToken)) : null;
 }

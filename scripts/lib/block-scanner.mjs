@@ -9,7 +9,7 @@ export const FENCE_OPEN_RE = /^\s{0,3}(`{3,}|~{3,})(.*)$/;
 export const ATX_HEADING_RE = /^\s{0,3}(#{1,6})(?:[ \t]+(.*)|[ \t]*)$/;
 export const HR_RE = /^\s{0,3}(?:(\*[ \t]*){3,}|(-[ \t]*){3,}|(_[ \t]*){3,})\s*$/;
 export const TABLE_SEP_RE = /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/;
-export const IMAGE_LINE_RE = /^!\[([^\]]*)\]\(([^)\s]+)(?:\s+(?:"([^"]*)"|'([^']*)'))?\)\s*$/;
+export const IMAGE_LINE_RE = /^!\[((?:\\\]|[^\]])*)\]\((<[^>\r\n]+>|[^)\s]+)(?:\s+(?:"((?:\\"|[^"])*)"|'((?:\\'|[^'])*)'))?\)\s*$/;
 export const LIST_START_RE = /^\s{0,3}(?:[-+*]|\d{1,9}[.)])\s+/;
 export const CALLOUT_FIRST_LINE_RE = /^\s{0,3}>\s*\[!([A-Za-z0-9_-]+)\]([+-])?(?:[ \t]+(.*))?$/;
 
@@ -246,10 +246,15 @@ export function parseFrontmatterLines(lines) {
 export function parseImageLine(raw) {
   const m = String(raw ?? '').trim().match(IMAGE_LINE_RE);
   if (!m) return null;
+  const rawDest = m[2] ?? '';
+  const path = rawDest.startsWith('<') && rawDest.endsWith('>')
+    ? rawDest.slice(1, -1).replace(/\\([<>\\])/g, '$1')
+    : rawDest;
+  const rawTitle = m[3] ?? m[4] ?? '';
   return {
-    alt: m[1] ?? '',
-    path: (m[2] ?? '').replace(/^<|>$/g, ''),
-    title: m[3] ?? m[4] ?? '',
+    alt: (m[1] ?? '').replace(/\\\]/g, ']'),
+    path,
+    title: rawTitle.replace(/\\(["'\\])/g, '$1'),
   };
 }
 

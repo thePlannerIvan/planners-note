@@ -151,7 +151,14 @@ export const ROUTES = Object.freeze({
     mutating: true,
     requireLease: false,
     modelOnly: true,
-    handler: async ({ docPath, body }) => pushSuggestions(docPath, body),
+    handler: async ({ docPath, body, emit }) => {
+      const out = await pushSuggestions(docPath, body);
+      emit?.('suggestions_updated', {
+        added: out.added?.length ?? 0,
+        ...(out.dismissed?.length ? { dismissed: out.dismissed } : {}),
+      });
+      return out;
+    },
   }),
 
   suggest_decide: Object.freeze({
@@ -300,7 +307,17 @@ export const ROUTES = Object.freeze({
     mutating: true,
     requireLease: false,
     modelOnly: true,
-    handler: async ({ docPath, body }) => completeTask(docPath, body),
+    handler: async ({ docPath, body, emit }) => {
+      const out = await completeTask(docPath, body);
+      emit?.('tasks_updated', { task_id: out.task.id, status: out.task.status });
+      if (out.task?.kind === 'notes') {
+        emit?.('notes_updated', { task_id: out.task.id, action: 'complete' });
+      }
+      if (out.suggestions_mutated) {
+        emit?.('suggestions_updated', { dismissed: out.dismissed });
+      }
+      return out;
+    },
   }),
 
   history: Object.freeze({

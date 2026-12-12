@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { stateDirFor } from '../scripts/lib/doc-io.mjs';
 import { captureAnchor, resolveAnchor } from '../scripts/lib/sidecar-anchor.mjs';
@@ -404,6 +406,84 @@ test('note lifecycle: completeTask marks only matching task submitted notes as h
     const finalNotes = (await listNotes(docPath)).notes;
     assert.equal(finalNotes.find((n) => n.id === a1.note.id).task_id, sub3.task.id);
     assert.equal(finalNotes.find((n) => n.id === b1.note.id).task_id, sub3.task.id);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('verified flag explicit dismissal: suggest --dismiss, pushSuggestions dismiss payload, completeTask --dismiss-flags, and terminal persistence', async () => {
+  const cliPath = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'planners-note.mjs');
+  const initial = [
+    '# Fact Verification',
+    '',
+    'Claim A: Revenue grew 42% YoY in Q3.',
+    '',
+    'Claim B: Net retention stayed at 118%.',
+    '',
+    'Claim C: Active seats topped 50,000.',
+    '',
+    'Claim D: Gross margin reached 76%.',
+    '',
+  ].join('\n');
+  const { dir, docPath } = makeTempDoc(initial);
+  try {
+    await pushSuggestions(docPath, [
+      { id: 'f-a', kind: 'flag', source: 'editor', anchor: { exact: 'Revenue grew 42% YoY' }, reason: 'check Q3 filing', verifyHint: '10-Q' },
+      { id: 'f-b', kind: 'flag', source: 'editor', anchor: { exact: 'Net retention stayed at 118%' }, reason: 'check NRR', verifyHint: 'cohort sheet' },
+      { id: 'f-c', kind: 'flag', source: 'editor', anchor: { exact: 'Active seats topped 50,000' }, reason: 'check seats', verifyHint: 'telemetry' },
+      { id: 'f-d', kind: 'flag', source: 'editor', anchor: { exact: 'Gross margin reached 76%' }, reason: 'check margin', verifyHint: 'P&L' },
+      { id: 'r-only', kind: 'replace', source: 'editor', anchor: { exact: 'in Q3.' }, replacement: 'in Q3 2026.', reason: 'specify year' },
+    ]);
+
+    // User checks all 4 flags and dispatches a verification task
+    for (const fid of ['f-a', 'f-b', 'f-c', 'f-d']) {
+      await decideSuggestion(docPath, { id: fid, decision: 'check' });
+    }
+    const dispatched = await dispatchFlags(docPath, { ids: ['f-c', 'f-d'], sessionId: 'sess-flag-clear' });
+
+    // 1. Standalone CLI `planners-note suggest <doc.md> --dismiss f-a` (no stdin JSON needed!)
+    const cliDismiss = spawnSync(process.execPath, [cliPath, 'suggest', docPath, '--dismiss', 'f-a'], {
+      encoding: 'utf8',
+    });
+    assert.equal(cliDismiss.status, 0, cliDismiss.stderr || cliDismiss.stdout);
+    const cliReceipt = JSON.parse(cliDismiss.stdout);
+    assert.equal(cliReceipt.ok, true);
+    assert.deepEqual(cliReceipt.dismissed, ['f-a']);
+
+    // 2. pushSuggestions payload `{ dismiss: ['f-b'] }` AND non-flag rejection
+    await assert.rejects(
+      () => pushSuggestions(docPath, { dismiss: ['r-only'] }),
+      (err) => err?.code === 'suggest_kind',
+      'Dismissing a replace suggestion must fail with suggest_kind',
+    );
+    const apiDismiss = await pushSuggestions(docPath, {
+      dismiss: ['f-b'],
+      suggestions: [
+        { id: 'r-followup', kind: 'replace', source: 'agent', anchor: { exact: '76%' }, replacement: '74.5%', reason: 'P&L verified 74.5%' },
+      ],
+    });
+    assert.deepEqual(apiDismiss.dismissed, ['f-b']);
+    assert.equal(apiDismiss.added.length, 1);
+
+    // 3. CLI `planners-note tasks <doc.md> --complete <task_id> --dismiss f-c`
+    const cliTaskDismiss = spawnSync(
+      process.execPath,
+      [cliPath, 'tasks', docPath, '--complete', dispatched.task.id, '--dismiss', 'f-c', '--summary', 'f-c verified accurate, f-d replaced'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(cliTaskDismiss.status, 0, cliTaskDismiss.stderr || cliTaskDismiss.stdout);
+
+    // 4. decideSuggestion(..., { decision: 'dismiss' }) for f-d
+    const decidedDismiss = await decideSuggestion(docPath, { id: 'f-d', decision: 'dismiss' });
+    assert.equal(decidedDismiss.suggestion.status, 'dismissed');
+
+    // Verify all 4 flags are now in terminal `dismissed` state, and remain `dismissed` even after anchor text changes on disk
+    writeFileSync(docPath, initial.replace('Revenue grew 42% YoY', 'Revenue surged 42% year-over-year'), 'utf8');
+    const afterList = (await listSuggestions(docPath)).suggestions;
+    for (const fid of ['f-a', 'f-b', 'f-c', 'f-d']) {
+      const rec = afterList.find((s) => s.id === fid);
+      assert.equal(rec?.status, 'dismissed', `Expected ${fid} to remain terminal dismissed, got ${rec?.status}`);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

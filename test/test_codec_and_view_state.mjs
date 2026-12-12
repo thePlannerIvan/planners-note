@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { sha256 } from '../scripts/lib/doc-io.mjs';
 import { parseLinkRefDefs, sha256Hex } from '../scripts/lib/block-scanner.mjs';
-import { parseDocument } from '../scripts/lib/markdown.mjs';
+import { extractImageRefs, parseDocument } from '../scripts/lib/markdown.mjs';
 import {
   nodeFingerprint,
   parseMarkdownToPmDoc,
@@ -21,7 +21,7 @@ const editorReq = createRequire(new URL('../editor-src/package.json', import.met
 const importEditorEsm = (pkg) => import(pathToFileURL(editorReq.resolve(pkg).replace(/\.cjs$/, '.js')).href);
 const { Schema } = await importEditorEsm('@tiptap/pm/model');
 
-// Matches TipTap StarterKit + @tiptap/extension-link (note: Link sets class: null and drops title)
+// Matches TipTap StarterKit + custom Link.extend({ addAttributes: title }) in editor-src/index.js
 const TIPTAP_LINK_SCHEMA = new Schema({
   nodes: {
     doc: { content: 'block+' },
@@ -38,6 +38,7 @@ const TIPTAP_LINK_SCHEMA = new Schema({
     link: {
       attrs: {
         href: { default: null },
+        title: { default: null },
         target: { default: '_blank' },
         rel: { default: 'noopener noreferrer nofollow' },
         class: { default: null },
@@ -340,7 +341,7 @@ test('property (CE-6a/CE-6b/P04): editing any other block preserves untouched mu
 
 // --- Slice 3: Literal Markdown Metacharacter Escaping in Edited Blocks (CE-6d) ---
 
-test('CE-6d exact counterexample: literal Markdown metacharacters & block prefixes typed in WYSIWYG roundtrip identically without becoming syntax', () => {
+test('CE-6d exact counterexample: literal Markdown metacharacters & block prefixes typed in WYSIWYG roundtrip identically without becoming syntax', async () => {
   const cases = [
     'Use *foo* and [bar](baz) literally',
     'Mix **bold** _italic_ __strong__ ~~strike~~ `code` and \\backslash\\',
@@ -416,6 +417,67 @@ test('CE-6d exact counterexample: literal Markdown metacharacters & block prefix
   const icMd = serializeNodeToMarkdown(inlineCodePara);
   const icReparsed = parseMarkdownToPmDoc(`${icMd}\n`).doc;
   assert.deepEqual(icReparsed.content[0].content, inlineCodePara.content);
+
+  // Dirty-block serialization preserves link `title` and wraps link/image paths with spaces or parentheses in `<...>`
+  const { extractImageRefs } = await import('../scripts/lib/markdown.mjs');
+  const { nodeFingerprint } = await import('../editor-src/dirty-markdown.js');
+
+  const linkNoTitleA = { type: 'text', text: 'Ref', marks: [{ type: 'link', attrs: { href: 'docs/a.md', title: null } }] };
+  const linkNoTitleB = { type: 'text', text: 'Ref', marks: [{ type: 'link', attrs: { href: 'docs/a.md' } }] };
+  const linkWithTitle = { type: 'text', text: 'Ref', marks: [{ type: 'link', attrs: { href: 'docs/a.md', title: 'Spec Title' } }] };
+  assert.equal(nodeFingerprint({ type: 'paragraph', content: [linkNoTitleA] }), nodeFingerprint({ type: 'paragraph', content: [linkNoTitleB] }));
+  assert.notEqual(
+    nodeFingerprint({ type: 'paragraph', content: [linkNoTitleA] }),
+    nodeFingerprint({ type: 'paragraph', content: [linkWithTitle] }),
+    'nodeFingerprint must track link title changes as dirty edits',
+  );
+
+  const paraWithTitledSpaceLink = {
+    type: 'paragraph',
+    content: [
+      { type: 'text', text: 'Read ' },
+      {
+        type: 'text',
+        text: 'Q4 Deck',
+        marks: [{
+          type: 'link',
+          attrs: {
+            href: 'docs/Q4 Strategy (Final).pdf',
+            title: 'Board "Final" Copy',
+            target: '_blank',
+            rel: 'noopener noreferrer nofollow',
+          },
+        }],
+      },
+      { type: 'text', text: ' today.' },
+    ],
+  };
+  const linkMd = serializeNodeToMarkdown(paraWithTitledSpaceLink);
+  assert.ok(linkMd.includes('<docs/Q4 Strategy (Final).pdf>'), `Expected <...> destination for space/paren href, got: ${linkMd}`);
+  assert.ok(linkMd.includes('"Board \\"Final\\" Copy"'), `Expected escaped link title, got: ${linkMd}`);
+  const linkReparsed = parseMarkdownToPmDoc(`${linkMd}\n`).doc;
+  assert.deepEqual(linkReparsed.content[0].content, paraWithTitledSpaceLink.content);
+
+  const imgWithSpacesAndParens = {
+    type: 'docImage',
+    attrs: {
+      src: 'assets/revenue chart (2026).png',
+      alt: 'Revenue [2026]',
+      title: 'Annual "Net" Chart',
+    },
+  };
+  const imgMd = serializeNodeToMarkdown(imgWithSpacesAndParens);
+  assert.ok(imgMd.includes('<assets/revenue chart (2026).png>'), `Expected <...> destination for image src with spaces/parens, got: ${imgMd}`);
+  const imgReparsed = parseMarkdownToPmDoc(`${imgMd}\n`).doc;
+  assert.equal(imgReparsed.content[0].type, 'docImage');
+  assert.equal(imgReparsed.content[0].attrs.src, 'assets/revenue chart (2026).png');
+  assert.equal(imgReparsed.content[0].attrs.alt, 'Revenue [2026]');
+  assert.equal(imgReparsed.content[0].attrs.title, 'Annual "Net" Chart');
+
+  const extractedRefs = extractImageRefs(`# Title\n\n${imgMd}\n`);
+  assert.equal(extractedRefs.length, 1);
+  assert.equal(extractedRefs[0].path, 'assets/revenue chart (2026).png');
+  assert.equal(extractedRefs[0].alt, 'Revenue [2026]');
 });
 
 test('property (CE-6d): arbitrary literal Markdown metacharacter strings typed into edited paragraphs roundtrip identically', () => {
@@ -595,9 +657,18 @@ test('regression (Fix #2): reference-style links [text][ref] parse as real link 
   const pmDoc = TIPTAP_LINK_SCHEMA.nodeFromJSON(doc);
   assert.equal(serializePmDocDirty(pmDoc, snapshotStore), original);
 
-  // Editing the paragraph containing reference links must NOT mangle them into \[text\]\[ref\]
-  para.content.push({ type: 'text', text: ' Added note.' });
-  const afterEdit = serializePmDocDirty(doc, snapshotStore);
+  // Editing the paragraph via live PMNode (not just raw JSON) must preserve link title and NOT mangle into \[text\]\[ref\]
+  const pmPara = pmDoc.child(0);
+  const editedPmPara = TIPTAP_LINK_SCHEMA.node('paragraph', pmPara.attrs, [
+    ...Array.from({ length: pmPara.childCount }, (_, idx) => pmPara.child(idx)),
+    TIPTAP_LINK_SCHEMA.text(' Added note.'),
+  ]);
+  const editedPmDoc = TIPTAP_LINK_SCHEMA.node(
+    'doc',
+    null,
+    [editedPmPara, ...Array.from({ length: pmDoc.childCount - 1 }, (_, idx) => pmDoc.child(idx + 1))],
+  );
+  const afterEdit = serializePmDocDirty(editedPmDoc, snapshotStore);
   assert.equal(afterEdit.includes('\\['), false, `Reference link was mangled into escaped brackets:\n${afterEdit}`);
   assert.ok(
     afterEdit.includes('[the docs](https://example.com/docs "Documentation")'),

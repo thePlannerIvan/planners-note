@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { presencePathFor } from '../scripts/lib/lease.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const CLI = join(ROOT, 'scripts', 'planners-note.mjs');
@@ -140,6 +141,143 @@ test('surface generates contract files and skips rewriting unchanged index.html 
   }
 });
 
+test('surface declares sidecar watch list and advances host watchToken across suggest, claim, complete, save, and external doc sync', async () => {
+  const { createHash } = await import('node:crypto');
+  const { dirname, resolve } = await import('node:path');
+  const { dir, docPath } = makeTempDoc('# Live Sidebar\n\nParagraph one.\n');
+
+  const computeHostWatchToken = (surfacePath) => {
+    const surfaceDir = dirname(surfacePath);
+    const doc = JSON.parse(readFileSync(surfacePath, 'utf8'));
+    const watchList = Array.isArray(doc.watch) ? doc.watch : [];
+    if (watchList.length === 0) return '';
+    const parts = [];
+    for (const rel of watchList) {
+      const target = resolve(surfaceDir, rel);
+      try {
+        const st = statSync(target);
+        parts.push(`${rel}\u0000${st.mtimeMs}\u0000${st.size}`);
+      } catch {
+        parts.push(`${rel}\u0000absent`);
+      }
+    }
+    return createHash('sha256').update(parts.join('\u0001')).digest('hex').slice(0, 16);
+  };
+
+  let worker = null;
+  try {
+    const r1 = await runCli(['surface', docPath, '--json']);
+    assert.equal(r1.code, 0, r1.stderr);
+    const out1 = JSON.parse(r1.stdout);
+    const surfacePath = out1.surface_path;
+    const surfaceDir = dirname(surfacePath);
+
+    assert.ok(Array.isArray(out1.surface.watch), 'review-surface.json must declare a watch array');
+    for (const required of ['suggestions.json', 'tasks.json', 'notes.json', 'lease.json', 'head.json']) {
+      assert.ok(out1.surface.watch.includes(required), `surface.watch must include ${required}`);
+    }
+    assert.ok(
+      out1.surface.watch.every((rel) => !rel.startsWith('..') && resolve(surfaceDir, rel).startsWith(surfaceDir)),
+      `surface.watch entries must stay inside sidecar bucket: ${JSON.stringify(out1.surface.watch)}`,
+    );
+    assert.equal(existsSync(join(surfaceDir, 'head.json')), true, 'buildSurface must initialize sidecar head.json');
+
+    const seenTokens = [];
+    let changedSeq = 0;
+    const stepWatch = (label) => {
+      const tok = computeHostWatchToken(surfacePath);
+      assert.notEqual(tok, '', `watchToken must be non-empty (${label})`);
+      if (seenTokens.length > 0) {
+        assert.notEqual(tok, seenTokens[seenTokens.length - 1], `watchToken must advance on ${label}`);
+        changedSeq += 1;
+      }
+      seenTokens.push(tok);
+    };
+
+    stepWatch('initial surface');
+
+    // 1. Model pushes replace suggestion -> watchToken advances
+    const sugRes = await runCli(['suggest', docPath, '--json-stdin'], {
+      stdin: JSON.stringify({
+        suggestions: [{ kind: 'replace', anchor: { exact: 'Paragraph one.' }, replacement: 'Paragraph one revised.', reason: 'polish' }],
+      }),
+    });
+    assert.equal(sugRes.code, 0, sugRes.stderr);
+    stepWatch('suggest push');
+
+    // 2. Submit a note from sidebar, then model claims task -> watchToken advances on each
+    await runCli(['command', '--command-json', '--browser', '--root', dir], {
+      stdin: JSON.stringify({ route: 'note_add', body: { text: 'Add summary', scope: 'doc' } }),
+      env: { PLANNERS_SURFACE_FILE: surfacePath },
+    });
+    const subRes = await runCli(['command', '--command-json', '--browser', '--root', dir], {
+      stdin: JSON.stringify({ route: 'note_submit', body: {} }),
+      env: { PLANNERS_SURFACE_FILE: surfacePath },
+    });
+    const taskId = JSON.parse(subRes.stdout).task.id;
+    stepWatch('note submit');
+
+    const claimRes = await runCli(['tasks', surfacePath, '--take']);
+    assert.equal(claimRes.code, 0, claimRes.stderr);
+    stepWatch('task claim');
+
+    // 3. Model completes task -> watchToken advances
+    const doneRes = await runCli(['tasks', surfacePath, '--complete', taskId]);
+    assert.equal(doneRes.code, 0, doneRes.stderr);
+    stepWatch('task complete');
+
+    // 4. Sidebar saves document -> head.json refreshes and watchToken advances
+    const syncRes = await runCli(['command', '--command-json', '--browser', '--root', dir], {
+      stdin: JSON.stringify({ route: 'sync', body: { content: '# Live Sidebar\n\nParagraph one saved.\n' } }),
+      env: { PLANNERS_SURFACE_FILE: surfacePath },
+    });
+    assert.equal(syncRes.code, 0, syncRes.stderr);
+    stepWatch('document save');
+
+    // 5. Persistent --worker-stdio active in sidebar + external edit to doc.md -> head.json refreshes automatically
+    worker = spawn(process.execPath, [CLI, 'command', '--worker-stdio', '--browser', '--root', dir], {
+      cwd: ROOT,
+      env: { ...process.env, PLANNERS_SURFACE_FILE: surfacePath },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const waitFirstLine = new Promise((resLine, rejLine) => {
+      let buf = '';
+      const onData = (c) => {
+        buf += c.toString('utf8');
+        const nl = buf.indexOf('\n');
+        if (nl !== -1) {
+          worker.stdout.off('data', onData);
+          resLine(JSON.parse(buf.slice(0, nl)));
+        }
+      };
+      worker.stdout.on('data', onData);
+      worker.once('error', rejLine);
+    });
+    worker.stdin.write(`${JSON.stringify({ id: 'open-1', payload: { route: 'open' } })}\n`);
+    const opened = await waitFirstLine;
+    assert.equal(opened.receipt.ok, true);
+
+    const tokenBeforeExternal = computeHostWatchToken(surfacePath);
+    writeFileSync(docPath, '# Live Sidebar\n\nExternally edited on disk.\n', 'utf8');
+
+    const deadline = Date.now() + 2500;
+    while (Date.now() < deadline && computeHostWatchToken(surfacePath) === tokenBeforeExternal) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    stepWatch('external disk edit while worker_stdio active');
+    assert.equal(changedSeq, 6);
+
+    const head = JSON.parse(readFileSync(join(surfaceDir, 'head.json'), 'utf8'));
+    assert.equal(head.contract, 'planners-note-head/1');
+    worker.stdin.end();
+    await new Promise((r) => worker.once('close', r));
+    worker = null;
+  } finally {
+    if (worker && worker.exitCode === null) worker.kill('SIGTERM');
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('suggest and tasks CLI manage suggestions and unified tasks without mutating .md', async () => {
   const initial = '# CLI Doc\n\nTarget sentence for testing.\n';
   const { dir, docPath } = makeTempDoc(initial);
@@ -191,6 +329,161 @@ test('suggest and tasks CLI manage suggestions and unified tasks without mutatin
     assert.equal(done.task.status, 'completed');
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('open followed by wait shares ambient ANTIGRAVITY_CONVERSATION_ID lease without 409, and unbound open + wait never flips to 409', async () => {
+  // Part A: Ambient ANTIGRAVITY_CONVERSATION_ID (no --session, no --runtime)
+  const { dir: dirA, docPath: docA } = makeTempDoc('# Agy Lease\n\nBody A.\n');
+  let openChildA = null;
+  let waitChildA = null;
+  try {
+    const agyEnv = { ...process.env, ANTIGRAVITY_CONVERSATION_ID: 'conv-agy-sync-01' };
+    openChildA = spawn(process.execPath, [CLI, 'open', docA, '--port', '0', '--grace', '0'], {
+      cwd: ROOT,
+      env: agyEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const openInfoA = await new Promise((resInfo, rejInfo) => {
+      let buf = '';
+      openChildA.stdout.on('data', (c) => {
+        buf += c.toString('utf8');
+        const nl = buf.indexOf('\n');
+        if (nl !== -1) resInfo(JSON.parse(buf.slice(0, nl)));
+      });
+      openChildA.once('error', rejInfo);
+    });
+    assert.equal(openInfoA.ok, true);
+    assert.equal(openInfoA.session_id, 'conv-agy-sync-01', 'open CLI must auto-bind ambient ANTIGRAVITY_CONVERSATION_ID');
+    const hashIdx = openInfoA.url.indexOf('#session=');
+    assert.ok(hashIdx !== -1, `open URL must carry #session= bind token when ambient session exists, got ${openInfoA.url}`);
+    const bindToken = decodeURIComponent(openInfoA.url.slice(hashIdx + '#session='.length));
+
+    // Immediately attach `wait` in the same ambient env (no --session)
+    waitChildA = spawn(process.execPath, [CLI, 'wait', docA, '--timeout', '5000'], {
+      cwd: ROOT,
+      env: agyEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let waitStdoutA = '';
+    waitChildA.stdout.on('data', (c) => { waitStdoutA += c.toString('utf8'); });
+    const waitDoneA = new Promise((r) => waitChildA.once('close', (code) => r({ code, stdout: waitStdoutA })));
+    // Browser with #session=<bindToken> sees active + waiter_online (NEVER superseded!) and writes with 200
+    let leaseResA = null;
+    const deadlineA = Date.now() + 3500;
+    while (Date.now() < deadlineA) {
+      leaseResA = await (await fetch(`${openInfoA.base_url}/api/lease?bind_token=${encodeURIComponent(bindToken)}`)).json();
+      if (leaseResA?.lease?.waiter_online === true) break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.equal(leaseResA.lease.status, 'active');
+    assert.equal(leaseResA.lease.waiter_online, true);
+
+    const syncResA = await fetch(`${openInfoA.base_url}/api/sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: openInfoA.base_url },
+      body: JSON.stringify({ content: '# Agy Lease\n\nBody A edited.\n', bind_token: bindToken }),
+    });
+    assert.equal(syncResA.status, 200, 'Browser must not receive 409 after ambient wait attaches');
+
+    const addResA = await fetch(`${openInfoA.base_url}/api/note`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: openInfoA.base_url },
+      body: JSON.stringify({ text: 'Please expand', scope: 'doc', bind_token: bindToken }),
+    });
+    assert.equal(addResA.status, 200);
+    const subResA = await fetch(`${openInfoA.base_url}/api/note/submit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: openInfoA.base_url },
+      body: JSON.stringify({ bind_token: bindToken }),
+    });
+    assert.equal(subResA.status, 200);
+
+    const wokeA = await waitDoneA;
+    waitChildA = null;
+    assert.equal(wokeA.code, 0);
+    const wokeJsonA = JSON.parse(wokeA.stdout);
+    assert.equal(wokeJsonA.event, 'task');
+    assert.equal(wokeJsonA.session_id, 'conv-agy-sync-01');
+  } finally {
+    if (waitChildA && waitChildA.exitCode === null) waitChildA.kill('SIGTERM');
+    if (openChildA && openChildA.exitCode === null) openChildA.kill('SIGTERM');
+    rmSync(dirA, { recursive: true, force: true });
+  }
+
+  // Part B: Unbound free mode (no ANTIGRAVITY_CONVERSATION_ID, no --session) -> wait does NOT flip server to 409
+  const { dir: dirB, docPath: docB } = makeTempDoc('# Unbound Free\n\nBody B.\n');
+  let openChildB = null;
+  let waitChildB = null;
+  try {
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.ANTIGRAVITY_CONVERSATION_ID;
+    openChildB = spawn(process.execPath, [CLI, 'open', docB, '--port', '0', '--grace', '0'], {
+      cwd: ROOT,
+      env: cleanEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const openInfoB = await new Promise((resInfo, rejInfo) => {
+      let buf = '';
+      openChildB.stdout.on('data', (c) => {
+        buf += c.toString('utf8');
+        const nl = buf.indexOf('\n');
+        if (nl !== -1) resInfo(JSON.parse(buf.slice(0, nl)));
+      });
+      openChildB.once('error', rejInfo);
+    });
+    assert.equal(openInfoB.ok, true);
+    assert.equal(openInfoB.url, openInfoB.base_url, 'Unbound open URL has no #session= fragment');
+
+    // Start unbound `wait` with no --session
+    waitChildB = spawn(process.execPath, [CLI, 'wait', docB, '--timeout', '5000'], {
+      cwd: ROOT,
+      env: cleanEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let waitStdoutB = '';
+    waitChildB.stdout.on('data', (c) => { waitStdoutB += c.toString('utf8'); });
+    const waitDoneB = new Promise((r) => waitChildB.once('close', (code) => r({ code, stdout: waitStdoutB })));
+    const presenceFileB = presencePathFor(docB);
+    const deadlineB = Date.now() + 3500;
+    while (Date.now() < deadlineB && !existsSync(presenceFileB)) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+
+    const leaseResB = await (await fetch(`${openInfoB.base_url}/api/lease`)).json();
+    assert.equal(leaseResB.lease.bound, false, 'Unbound wait must not flip lease.bound to true');
+    assert.equal(leaseResB.lease.requires_token, false, 'Unbound wait must not flip requires_token to true');
+
+    // Unbound browser (no bind_token) MUST succeed with 200 on sync & note submit, NEVER 409!
+    const syncResB = await fetch(`${openInfoB.base_url}/api/sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: openInfoB.base_url },
+      body: JSON.stringify({ content: '# Unbound Free\n\nBody B edited.\n' }),
+    });
+    assert.equal(syncResB.status, 200, 'Unbound sync must not be rejected with 409 while unbound wait is active');
+
+    const addResB = await fetch(`${openInfoB.base_url}/api/note`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: openInfoB.base_url },
+      body: JSON.stringify({ text: 'Unbound note', scope: 'doc' }),
+    });
+    assert.equal(addResB.status, 200);
+    const subResB = await fetch(`${openInfoB.base_url}/api/note/submit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: openInfoB.base_url },
+      body: JSON.stringify({}),
+    });
+    assert.equal(subResB.status, 200);
+
+    const wokeB = await waitDoneB;
+    waitChildB = null;
+    assert.equal(wokeB.code, 0);
+    const wokeJsonB = JSON.parse(wokeB.stdout);
+    assert.equal(wokeJsonB.event, 'task');
+  } finally {
+    if (waitChildB && waitChildB.exitCode === null) waitChildB.kill('SIGTERM');
+    if (openChildB && openChildB.exitCode === null) openChildB.kill('SIGTERM');
+    rmSync(dirB, { recursive: true, force: true });
   }
 });
 

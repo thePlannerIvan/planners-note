@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { readAssetCached } from './assets.mjs';
 import { sha256, stateDirFor } from './doc-io.mjs';
 import { acquireLease, isPidAlive, leasePathFor, presencePathFor, readLease, readPublicLeaseSync } from './lease.mjs';
-import { openDocumentSnapshot } from './review-queue.mjs';
+import { openDocumentSnapshot, syncSidecarHead } from './review-queue.mjs';
 import { dispatchRoute, httpStatusForError, resolveHttpRoute } from './router.mjs';
 
 const HERE = fileURLToPath(new URL('../..', import.meta.url));
@@ -152,6 +152,7 @@ export async function startServer({
 
   const sseClients = new Set();
   let hadSseClient = false;
+  let activeHttpRequests = 0;
   let exitTimer = null;
   let closed = false;
   let lastDocSha = initialSnap.sha256;
@@ -219,8 +220,19 @@ export async function startServer({
       clearTimeout(exitTimer);
       exitTimer = null;
     }
-    if (!closed && hadSseClient && sseClients.size === 0 && Number.isFinite(idleExitGraceMs) && idleExitGraceMs > 0) {
+    if (
+      !closed
+      && hadSseClient
+      && sseClients.size === 0
+      && activeHttpRequests === 0
+      && Number.isFinite(idleExitGraceMs)
+      && idleExitGraceMs > 0
+    ) {
       exitTimer = setTimeout(() => {
+        if (sseClients.size > 0 || activeHttpRequests > 0) {
+          armIdleExitTimer();
+          return;
+        }
         close().catch(() => {});
       }, idleExitGraceMs);
     }
@@ -357,6 +369,7 @@ export async function startServer({
         const nextSha = sha256(raw);
         if (nextSha !== lastDocSha) {
           lastDocSha = nextSha;
+          syncSidecarHead(file, { source: 'external_watch' }).catch(() => {});
           broadcast('file_changed', { sha256: nextSha });
         }
       } catch {
@@ -391,7 +404,21 @@ export async function startServer({
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url || '/', `http://${host}`);
-    if (exitTimer) armIdleExitTimer();
+    let trackedHttp = true;
+    activeHttpRequests += 1;
+    if (exitTimer) {
+      clearTimeout(exitTimer);
+      exitTimer = null;
+    }
+    const releaseHttpRequest = () => {
+      if (!trackedHttp) return;
+      trackedHttp = false;
+      activeHttpRequests = Math.max(0, activeHttpRequests - 1);
+      armIdleExitTimer();
+    };
+    res.once('finish', releaseHttpRequest);
+    res.once('close', releaseHttpRequest);
+
     try {
       if (url.pathname === '/' || url.pathname === '/index.html') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
@@ -404,6 +431,8 @@ export async function startServer({
 
       if (url.pathname === '/api/events') {
         if (req.method !== 'GET') return sendJson(res, 405, { ok: false, code: 'method', error: 'Use GET for SSE' });
+        trackedHttp = false;
+        activeHttpRequests = Math.max(0, activeHttpRequests - 1);
         if (exitTimer) {
           clearTimeout(exitTimer);
           exitTimer = null;

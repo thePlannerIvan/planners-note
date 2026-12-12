@@ -39,7 +39,7 @@
 ```
 
 - **ProseMirror 所见即所得**：表格、代码块、Mermaid 图、折叠标题与粘贴自动存图开箱即用，告别源码满屏符号的阅读割裂感。
-- **点选式红绿修订 + 淡黄存疑标记**：AI 建议以红字删除线 / 绿字替换成对呈现（未点选一律保留原文），存疑事实以淡黄高亮标出并支持勾选后回流查证。
+- **点选式红绿修订 + 淡黄存疑标记**：AI 建议以红底原文（无删除线）/ 绿底建议成对呈现（未点选一律保留原文），存疑事实以淡黄高亮标出并支持勾选后回流查证与核实消标。
 - **划词浮条 / `Cmd+K` 内联批注**：选中任意句子通过划词浮条或 `Cmd+K` 记下修改意见（也支持整篇批注），按 `Cmd+Enter` 即可打包发回当前对话。
 
 ---
@@ -108,7 +108,7 @@ node scripts/planners-note.mjs surface path/to/doc.md --json
 # 事件驱动等待任务回流（本地模式）
 node scripts/planners-note.mjs wait path/to/doc.md
 
-# 推送红绿修订（replace）或存疑标记（flag），不改磁盘 .md
+# 推送红绿修订（replace）、存疑标记（flag）或清除已核实无误的存疑（--dismiss <flag-id>），不改磁盘 .md
 node scripts/planners-note.mjs suggest path/to/doc.md --file suggestions.json
 
 # 读取、领取或完结旁路任务
@@ -158,8 +158,8 @@ node editor-src/build.mjs
 
 - [Planners Review Core](https://github.com/thePlannerIvan/planners-review-core) —— 双宿主审阅接缝与静态 HTML 网页批注底座
 - [Editor](https://github.com/thePlannerIvan/editor) —— 中文文章三层校对与风格记忆 Skill
-- [Planners Proposal](https://github.com/thePlannerIvan/planners-proposal) —— 商业提案策略共创与 Storyline 工作台
-- [Planners Bypage](https://github.com/thePlannerIvan/planners-bypage) —— 逐页 PPT 文案、配图与核查工作台
+- [Planners Proposal](https://github.com/thePlannerIvan/planners-proposal) —— 商业提案主线（Storyline）共创 Skill
+- [Planners Bypage](https://github.com/thePlannerIvan/planners-bypage) —— PPT 逐页正文、内容示意图与事实核查门禁 Skill
 
 ## English Summary
 

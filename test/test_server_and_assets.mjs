@@ -173,6 +173,34 @@ test('asset upload validates magic bytes, reuses in-dir image, serves SVG with s
     // 5. Path traversal blocked
     const travRes = await fetch(`${srv.baseUrl}/asset?path=${encodeURIComponent('../secret.png')}`);
     assert.equal(travRes.status, 404);
+
+    // 6. Symlinked `<doc-dir>/assets` pointing outside `<doc-dir>` (existing or dangling) MUST be rejected on upload
+    const outsideDir = mkdtempSync(join(tmpdir(), 'planners-note-outside-assets-'));
+    try {
+      rmSync(join(dir, 'assets'), { recursive: true, force: true });
+      const { symlinkSync } = await import('node:fs');
+      symlinkSync(outsideDir, join(dir, 'assets'));
+
+      const symUp = await postJson(srv.baseUrl, '/api/assets/upload', {
+        filename: 'escape.png',
+        bytes_base64: VALID_PNG.toString('base64'),
+      });
+      assert.equal(symUp.status, 403, 'Upload through symlinked assets/ must be rejected with 403');
+      assert.equal(symUp.data.code, 'asset_forbidden');
+      assert.equal(readdirSync(outsideDir).length, 0, 'Must write zero files to outside symlink target');
+
+      rmSync(join(dir, 'assets'), { force: true });
+      symlinkSync(join(outsideDir, 'dangling-sub'), join(dir, 'assets'));
+      const danglingUp = await postJson(srv.baseUrl, '/api/assets/upload', {
+        filename: 'dangling.png',
+        bytes_base64: VALID_PNG.toString('base64'),
+      });
+      assert.equal(danglingUp.status, 403, 'Upload through dangling symlinked assets/ must be rejected with 403');
+      assert.equal(danglingUp.data.code, 'asset_forbidden');
+      assert.equal(readdirSync(outsideDir).length, 0);
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
   } finally {
     await srv.close();
     rmSync(dir, { recursive: true, force: true });
@@ -450,20 +478,44 @@ test('server disables Node requestTimeout, raises default idle grace >= 60s, and
     const reader = evRes.body.getReader();
     await reader.read();
     ac.abort();
-    await new Promise((r) => setTimeout(r, 90));
+    await new Promise((r) => setTimeout(r, 50));
 
-    // Active HTTP sync while SSE is briefly dropped MUST postpone exitTimer
-    const syncRes = await fetch(`${srv.baseUrl}/api/sync`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', origin: srv.baseUrl },
-      body: JSON.stringify({ content: '# Title\n\nBody updated.\n', bind_token: srv.bindToken }),
+    // Slow in-flight HTTP sync spanning 280ms (> 180ms grace window!) MUST suspend idle exit while in flight
+    const { request: httpRequest } = await import('node:http');
+    const fullPayload = JSON.stringify({ content: '# Title\n\nBody updated slowly.\n', bind_token: srv.bindToken });
+    const half = Math.floor(fullPayload.length / 2);
+    const slowSyncRes = await new Promise((resReq, rejReq) => {
+      const u = new URL('/api/sync', srv.baseUrl);
+      const req = httpRequest({
+        hostname: u.hostname,
+        port: u.port,
+        path: u.pathname,
+        method: 'POST',
+        headers: {
+          host: u.host,
+          origin: srv.baseUrl,
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(fullPayload),
+        },
+      }, (res) => {
+        let body = '';
+        res.on('data', (c) => { body += c.toString('utf8'); });
+        res.on('end', () => resReq({ status: res.statusCode, data: JSON.parse(body) }));
+      });
+      req.on('error', rejReq);
+      req.write(fullPayload.slice(0, half));
+      setTimeout(() => {
+        req.end(fullPayload.slice(half));
+      }, 280);
     });
-    assert.equal(syncRes.status, 200);
-    await new Promise((r) => setTimeout(r, 120));
-    assert.equal(closedAt, null, 'Active HTTP traffic must postpone idle exit timer');
+    assert.equal(slowSyncRes.status, 200);
+    assert.equal(slowSyncRes.data.ok, true);
+    assert.equal(closedAt, null, 'In-flight slow HTTP request must suspend idle exit timer');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(closedAt, null, 'Fresh grace window must restart only AFTER in-flight request completes');
 
     // Once truly idle past 180ms with no SSE and no HTTP requests, server cleanly closes
-    await new Promise((r) => setTimeout(r, 160));
+    await new Promise((r) => setTimeout(r, 180));
     assert.ok(closedAt !== null, 'Server should still exit once truly idle past grace window');
   } finally {
     await srv.close();

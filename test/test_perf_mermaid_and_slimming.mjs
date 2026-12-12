@@ -848,7 +848,7 @@ test('app-layout.js removes runtime-injected @container CSS and app.css defines 
   assert.ok(appCss.includes('@container workbench (max-width: 639.98px)'), 'app.css must contain static compact @container rule');
 });
 
-test('app.js defines compact h() builder and guards right-drawer suggestions, notes, and Review Dock with state signatures', () => {
+test('app.js defines compact h() builder and guards right-drawer suggestions, notes, and Review Micro-bar with state signatures', () => {
   const appSrc = readFileSync(join(ROOT, 'assets', 'app.js'), 'utf8');
   assert.ok(/\bfunction\s+h\s*\(/.test(appSrc), 'app.js must define declarative h() DOM builder helper');
   assert.ok(appSrc.includes('lastReviewDockSig'), 'app.js must preserve lastReviewDockSig guard');

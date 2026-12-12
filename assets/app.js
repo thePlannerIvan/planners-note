@@ -2,7 +2,7 @@
  * Planners-note Frontend Orchestrator:
  *   - Refined Bear Float Paper + Icon-First Zero-Decoration-Bar Chrome
  *   - Unified `⌘K` & selection comment queue + bidirectional prose highlight
- *   - Streamlined floating Review Dock (`↑/↓`, Accept All, Verify Flags) & right-drawer unmapped fallback
+ *   - Streamlined floating Review Micro-bar (`⌥↑/⌥↓`, Accept All, Verify Flags) & right-drawer unmapped fallback
  *   - Dual-host transport (Local HTTP+SSE / DSH Sidebar ReviewBridge)
  */
 'use strict';
@@ -211,7 +211,7 @@
   function resolveClientLease(lease) {
     if (!lease) return null;
     if (!(bindToken || sessionId)) {
-      const hasOwner = Boolean(lease.bound || lease.session_id);
+      const hasOwner = Boolean(lease.bound || lease.requires_token || lease.runtime === 'dsh');
       if (hasOwner && lease.status !== 'idle' && lease.status !== 'superseded') {
         return {
           ...lease,
@@ -315,6 +315,19 @@
     return editor.flushSync(opts);
   }
 
+  function applyIncomingSuggestions(nextList) {
+    if (!Array.isArray(nextList)) return;
+    const prevPendingCount = suggestionsState.filter((s) => s.status === 'pending').length;
+    suggestionsState = applyInFlightStatuses(nextList);
+    editor?.setSuggestions?.(suggestionsState);
+    renderSuggestionsUi();
+    const nextPendingCount = suggestionsState.filter((s) => s.status === 'pending').length;
+    if (nextPendingCount > prevPendingCount) {
+      showToast(`收到 ${nextPendingCount - prevPendingCount} 条新建议`);
+    }
+    globalThis.__plannersNoteHooks?.onSuggestionsUpdated?.(suggestionsState);
+  }
+
   async function adoptDisk() {
     if (!editor || !transport) return false;
     if (editor.isDirty() || editor.isComposing()) return false;
@@ -331,25 +344,21 @@
     }
     if (doc.sha256 === editor.getDocSha256()) {
       if (Array.isArray(doc.suggestions)) {
-        suggestionsState = doc.suggestions;
-        editor.setSuggestions(suggestionsState);
-        renderSuggestionsUi();
+        applyIncomingSuggestions(doc.suggestions);
       }
       return false;
     }
     editor.applyRemoteContent(doc.content, doc.sha256);
     docMeta.sha256 = doc.sha256;
     if (Array.isArray(doc.suggestions)) {
-      suggestionsState = doc.suggestions;
-      editor.setSuggestions(suggestionsState);
-      renderSuggestionsUi();
+      applyIncomingSuggestions(doc.suggestions);
     }
     if (doc.lease || doc.tasks) applyLeaseState(doc.lease, doc.tasks);
     status('已同步磁盘最新改动');
     return true;
   }
 
-  // ── Inline Suggestions Rationale Popover & Floating Review Dock ──
+  // ── Inline Suggestions Rationale Popover & Floating Review Micro-bar ──
 
   function hideSuggestionPopover() {
     const pop = $('#suggestionPopover');
@@ -425,8 +434,8 @@
       dock,
       ...(mappedTotal > 0 ? [
         h('span', { className: 'review-dock-count', text: `${curNum} / ${mappedTotal}` }),
-        makeIconBtn(ICON.prev, '上一条 (Alt+↑)', 'prev', '', null, () => { editor?.stepSuggestion?.(-1); }),
-        makeIconBtn(ICON.next, '下一条 (Alt+↓)', 'next', '', null, () => { editor?.stepSuggestion?.(1); }),
+        makeIconBtn(ICON.prev, '上一条 (⌥↑)', 'prev', '', null, () => { editor?.stepSuggestion?.(-1); }),
+        makeIconBtn(ICON.next, '下一条 (⌥↓)', 'next', '', null, () => { editor?.stepSuggestion?.(1); }),
         h('span', { className: 'review-dock-sep' }),
         makeIconBtn(ICON.checkAll, `全部采纳 (${mappedTotal})`, 'accept-all', 'is-primary', 'acceptAllBtn', () => { void acceptAllPendingReplaces(); }),
       ] : []),
@@ -2202,15 +2211,7 @@
         suggestions_updated: async () => {
           const res = await transport.suggestions().catch(() => null);
           if (res?.ok && Array.isArray(res.suggestions)) {
-            const prevPendingCount = suggestionsState.filter((s) => s.status === 'pending').length;
-            suggestionsState = applyInFlightStatuses(res.suggestions);
-            editor?.setSuggestions?.(suggestionsState);
-            renderSuggestionsUi();
-            const nextPendingCount = suggestionsState.filter((s) => s.status === 'pending').length;
-            if (nextPendingCount > prevPendingCount) {
-              showToast(`收到 ${nextPendingCount - prevPendingCount} 条新建议`);
-            }
-            globalThis.__plannersNoteHooks?.onSuggestionsUpdated?.(suggestionsState);
+            applyIncomingSuggestions(res.suggestions);
           }
         },
         tasks_updated: async () => {
@@ -2229,8 +2230,17 @@
           }
         },
         lease_updated: async (payload) => {
+          const incoming = payload?.lease;
+          if (
+            incoming
+            && (!sessionId || incoming.session_id === sessionId)
+            && (!latestLease?.acquired_at || incoming.acquired_at === latestLease.acquired_at)
+          ) {
+            applyLeaseState(incoming);
+            return;
+          }
           const res = await transport.lease(withAuth({})).catch(() => null);
-          const nextLease = (res?.ok && res.lease) ? res.lease : payload?.lease;
+          const nextLease = (res?.ok && res.lease) ? res.lease : incoming;
           if (nextLease) applyLeaseState(nextLease);
         },
       });

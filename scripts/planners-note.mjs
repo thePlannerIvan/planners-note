@@ -3,7 +3,7 @@
  * Single Deep-Module CLI for `Planners-note` (`planners-note/1`):
  *   open | surface | wait | suggest | tasks | command | --help
  */
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, watch } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { manifestPathFor, validateAssetManifest } from './lib/assets.mjs';
 import { hasMermaidFence } from './lib/block-scanner.mjs';
 import { atomicWrite, docBucketFor, readJsonSafe, sha256, stateDirFor } from './lib/doc-io.mjs';
-import { acquireLease } from './lib/lease.mjs';
+import { acquireLease, resolveAmbientSession } from './lib/lease.mjs';
 import { parseDocument } from './lib/markdown.mjs';
 import {
   claimTask,
@@ -19,6 +19,7 @@ import {
   listTasks,
   pushSuggestions,
   suggestionsPathFor,
+  syncSidecarHead,
   takeNextTask,
 } from './lib/review-queue.mjs';
 import { dispatchRoute, MODEL_ONLY_ROUTES, resolveRouteName } from './lib/router.mjs';
@@ -27,6 +28,13 @@ import { waitForTask } from './lib/wait.mjs';
 
 export const COMMAND_BACKEND = 'planners-note/1';
 export const SURFACE_BINDING_CONTRACT = 'planners-note-surface/1';
+export const SURFACE_WATCH_FILES = Object.freeze([
+  'suggestions.json',
+  'tasks.json',
+  'notes.json',
+  'lease.json',
+  'head.json',
+]);
 export { hasMermaidFence, MODEL_ONLY_ROUTES };
 
 const HERE = fileURLToPath(new URL('..', import.meta.url));
@@ -46,8 +54,8 @@ Usage:
   planners-note open <doc.md> [--port 0] [--host 127.0.0.1] [--session <id>] [--bind-token <tok>] [--runtime <local|antigravity>] [--open]
   planners-note surface <doc.md> [--json] [--mermaid]
   planners-note wait <doc.md> [--session <id>] [--token <tok>] [--timeout <ms>] [--fallback <ms>] [--runtime <name>]
-  planners-note suggest <doc.md> [--json-stdin | --file <json>]
-  planners-note tasks <doc.md|review-surface.json> [--status <pending|claimed|completed>] [--take [--session <id>]] [--claim <id>] [--complete <id>] [--summary <text>]
+  planners-note suggest <doc.md> [--json-stdin | --file <json>] [--dismiss <flag-id>]
+  planners-note tasks <doc.md|review-surface.json> [--status <pending|claimed|completed>] [--take [--session <id>]] [--claim <id>] [--complete <id> [--dismiss-flags] [--dismiss <flag-id>]] [--summary <text>]
   planners-note validate-assets <doc.md> [--manifest <path>] [--text]
   planners-note command (--command-json | --worker-stdio) [--browser] [--root <dir>]
   planners-note --help
@@ -71,19 +79,19 @@ Page close drains after a short grace window unless active SSE clients remain co
   surface: `Usage: planners-note surface <doc.md> [--json] [--mermaid]
 
 Create .planners-note/<bucket>/{review-surface.json, binding.json, index.html} for DSH sidebar hosting (review-surface/2.0.0).
-Mermaid engine (3.37 MB) is omitted by default for plain documents and inlined automatically when the document or pending suggestions contain a mermaid fence (or when --mermaid is passed).
+Mermaid engine is omitted by default for plain documents and inlined automatically when the document or pending suggestions contain a mermaid fence (or when --mermaid is passed).
 `,
   wait: `Usage: planners-note wait <doc.md> [--session <id>] [--token <tok>] [--timeout <ms>] [--fallback <ms>] [--runtime <name>]
 
 Block via fs.watch (+5s fallback) until a pending task (including auto-adopted offline session_id: null tasks) arrives (event: "task") or another session takes over (event: "superseded").
 Tracks Waiter Presence in presence.json independently of Session Lease ownership and writing/saving permissions.
 `,
-  suggest: `Usage: planners-note suggest <doc.md> [--json-stdin | --file <json>]
+  suggest: `Usage: planners-note suggest <doc.md> [--json-stdin | --file <json>] [--dismiss <flag-id>]
 
-Push inline replace or flag suggestions into sidecar suggestions.json while keeping <doc.md> on disk pure and untouched.
+Push inline replace or flag suggestions into sidecar suggestions.json, or explicitly dismiss verified flag items (--dismiss <flag-id>), while keeping <doc.md> on disk pure and untouched.
 When a pushed replace adds a mermaid fence to an existing non-Mermaid DSH surface, the surface is automatically rebuilt with Mermaid inlined and the JSON receipt includes "mermaid_upgraded": true (reload the side pane via review_open).
 
-Expected JSON shape (array of suggestions or { "suggestions": [...] }):
+Expected JSON shape (array of suggestions or { "suggestions": [...], "dismiss": ["flag-id"] }):
   {
     "suggestions": [
       {
@@ -105,10 +113,11 @@ Expected JSON shape (array of suggestions or { "suggestions": [...] }):
     ]
   }
 `,
-  tasks: `Usage: planners-note tasks <doc.md|review-surface.json> [--status <pending|claimed|completed>] [--take [--session <id>]] [--claim <id>] [--complete <id>] [--summary <text>]
+  tasks: `Usage: planners-note tasks <doc.md|review-surface.json> [--status <pending|claimed|completed>] [--take [--session <id>]] [--claim <id>] [--complete <id> [--dismiss-flags] [--dismiss <flag-id>]] [--summary <text>]
 
 Inspect, atomically claim (--take [--session <id>] or --claim <id>), or finish (--complete <id>) tasks in sidecar tasks.json (notes / flag_verify).
 --take automatically adopts offline unbound tasks (session_id: null) for the active session and locks linked notes (note_locked) until --complete transitions them to handled.
+--dismiss-flags / --dismiss <flag-id> transitions verified flag items to terminal dismissed status when completing a flag_verify task.
 `,
   'validate-assets': `Usage: planners-note validate-assets <doc.md> [--manifest <path>] [--text]
 
@@ -234,11 +243,13 @@ export async function buildSurface({ docPath, includeMermaid = null, acquireLeas
       mode: 'steer',
       text: 'Planners-note 派发了一条审阅任务（{unit}）：请读取任务并用 suggest 推送修订建议，勿直接覆写原文。',
     },
+    watch: [...SURFACE_WATCH_FILES],
     command_backend: COMMAND_BACKEND,
     capabilities: ['command'],
   };
   const surfacePath = join(sdir, 'review-surface.json');
   atomicWrite(surfacePath, `${JSON.stringify(surface, null, 2)}\n`, 0o600);
+  await syncSidecarHead(file, { source: 'surface' });
 
   if (shouldAcquireLease) {
     await acquireLease(file, {
@@ -479,20 +490,29 @@ function takeVal(flag, val) {
   return val;
 }
 
-function parseFlagList(args, valueFlags = []) {
+function parseFlagList(args, valueFlags = [], multiFlags = []) {
   const valueSet = new Set(valueFlags);
+  const multiSet = new Set(multiFlags);
   const opts = {};
   const positional = [];
+  const assignOpt = (key, val) => {
+    if (multiSet.has(key)) {
+      if (!Array.isArray(opts[key])) opts[key] = [];
+      opts[key].push(val);
+    } else {
+      opts[key] = val;
+    }
+  };
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === '--help' || arg === '-h') { opts.help = true; continue; }
     if (arg.startsWith('--')) {
       const eq = arg.indexOf('=');
       if (eq !== -1) {
-        opts[arg.slice(2, eq)] = arg.slice(eq + 1);
+        assignOpt(arg.slice(2, eq), arg.slice(eq + 1));
       } else {
         const key = arg.slice(2);
-        if (valueSet.has(key)) opts[key] = takeVal(arg, args[++i]);
+        if (valueSet.has(key) || multiSet.has(key)) assignOpt(key, takeVal(arg, args[++i]));
         else opts[key] = true;
       }
       continue;
@@ -506,15 +526,17 @@ async function cmdOpen(args) {
   const { opts, positional } = parseFlagList(args, ['port', 'host', 'session', 'bind-token', 'token', 'runtime', 'grace']);
   const docArg = positional[0];
   if (!docArg) fail('cli_args', 'Usage: planners-note open <doc.md> [--port 0] [--session <id>] [--open]');
-  const runtime = opts.runtime || 'local';
-  const sessionId = opts.session || (runtime === 'antigravity' ? (process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null : null);
+  const ambient = resolveAmbientSession({
+    sessionId: opts.session || null,
+    runtime: opts.runtime || null,
+  });
   const srv = await startServer({
     docPath: docArg,
     port: opts.port ? Number(opts.port) : 0,
     host: opts.host || '127.0.0.1',
-    sessionId,
+    sessionId: ambient.sessionId,
     bindToken: opts['bind-token'] || opts.token || null,
-    runtime,
+    runtime: ambient.runtime,
     idleExitGraceMs: opts.grace !== undefined ? Number(opts.grace) : DEFAULT_IDLE_EXIT_GRACE_MS,
     onClose: () => process.exit(0),
   });
@@ -528,7 +550,9 @@ async function cmdOpen(args) {
   })}\n`);
   if (opts.open) {
     const opener = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'start' : 'xdg-open';
-    spawn(opener, [srv.url], { stdio: 'ignore', detached: true }).unref();
+    const child = spawn(opener, [srv.url], { stdio: 'ignore', detached: true });
+    child.on('error', () => {});
+    child.unref();
   }
   process.on('SIGINT', () => srv.close().then(() => process.exit(0)));
   process.on('SIGTERM', () => srv.close().then(() => process.exit(0)));
@@ -566,37 +590,68 @@ async function cmdWait(args) {
 }
 
 async function cmdSuggest(args) {
-  const { opts, positional } = parseFlagList(args, ['file']);
+  const { opts, positional } = parseFlagList(args, ['file'], ['dismiss']);
   const docArg = positional[0];
-  if (!docArg) fail('cli_args', 'Usage: planners-note suggest <doc.md> [--json-stdin | --file <json>]');
-  let rawJson;
+  if (!docArg) fail('cli_args', 'Usage: planners-note suggest <doc.md> [--json-stdin | --file <json>] [--dismiss <flag-id>]');
+  const cliDismiss = Array.isArray(opts.dismiss) ? opts.dismiss : [];
+  let parsed = null;
   if (opts.file) {
-    rawJson = readFileSync(resolve(opts.file), 'utf8');
+    const rawJson = readFileSync(resolve(opts.file), 'utf8');
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch {
+      fail('suggest_shape', 'Input is not valid JSON');
+    }
+  } else if (opts['json-stdin'] || cliDismiss.length === 0) {
+    const rawJson = readFileSync(0, 'utf8');
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch {
+      fail('suggest_shape', 'Input is not valid JSON');
+    }
+  }
+
+  let payload;
+  if (parsed === null) {
+    payload = { dismiss: cliDismiss, suggestions: [] };
+  } else if (cliDismiss.length === 0) {
+    payload = parsed;
+  } else if (Array.isArray(parsed)) {
+    payload = { suggestions: parsed, dismiss: cliDismiss };
+  } else if (parsed && typeof parsed === 'object') {
+    const existingDismiss = Array.isArray(parsed.dismiss)
+      ? parsed.dismiss
+      : (typeof parsed.dismiss === 'string' ? [parsed.dismiss] : []);
+    payload = {
+      ...(Array.isArray(parsed.suggestions) || parsed.suggestion ? parsed : { suggestions: [parsed] }),
+      dismiss: [...existingDismiss, ...cliDismiss],
+    };
   } else {
-    rawJson = readFileSync(0, 'utf8');
+    fail('suggest_shape', 'Invalid suggestions payload');
   }
-  let parsed;
-  try {
-    parsed = JSON.parse(rawJson);
-  } catch {
-    fail('suggest_shape', 'Input is not valid JSON');
-  }
-  const out = await pushSuggestions(docArg, parsed);
+
+  const out = await pushSuggestions(docArg, payload);
   const upgraded = out?.ok ? await maybeUpgradeSurfaceForMermaid(docArg, out.added) : false;
   const receipt = upgraded ? { ...out, mermaid_upgraded: true } : out;
   process.stdout.write(`${JSON.stringify(receipt, null, 2)}\n`);
 }
 
 async function cmdTasks(args) {
-  const { opts, positional } = parseFlagList(args, ['status', 'claim', 'complete', 'summary', 'session']);
+  const { opts, positional } = parseFlagList(args, ['status', 'claim', 'complete', 'summary', 'session'], ['dismiss']);
   const target = positional[0];
   if (!target) fail('cli_args', 'Usage: planners-note tasks <doc.md|review-surface.json> [--take|--claim <id>|--complete <id>]');
   const docPath = resolveDocTarget(target);
   let out;
   if (opts.take) out = await takeNextTask(docPath, { sessionId: opts.session || null });
   else if (opts.claim) out = await claimTask(docPath, { task_id: opts.claim });
-  else if (opts.complete) out = await completeTask(docPath, { task_id: opts.complete, summary: opts.summary ?? null });
-  else out = await listTasks(docPath, { status: opts.status ?? null });
+  else if (opts.complete) {
+    out = await completeTask(docPath, {
+      task_id: opts.complete,
+      summary: opts.summary ?? null,
+      dismiss_flags: Boolean(opts['dismiss-flags']),
+      dismiss: Array.isArray(opts.dismiss) ? opts.dismiss : null,
+    });
+  } else out = await listTasks(docPath, { status: opts.status ?? null });
   process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
 }
 
@@ -635,56 +690,118 @@ async function cmdCommand(args) {
   const rootArg = opts.root || null;
 
   if (opts['worker-stdio']) {
-    const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-    for await (const rawLine of rl) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      let msg;
+    const watchedDocs = new Map();
+    const ensureWorkerDocWatch = (surface) => {
+      let docPath;
       try {
-        msg = JSON.parse(line);
+        docPath = docBindingOf(surface).docPath;
       } catch {
-        process.stdout.write(`${JSON.stringify({ receipt: { ok: false, code: 'command_shape', error: 'Invalid NDJSON line' } })}\n`);
-        continue;
+        return;
       }
-      const reqId = msg && typeof msg === 'object' && 'id' in msg ? msg.id : undefined;
-      let receipt;
+      if (watchedDocs.has(docPath)) return;
+      const docDir = dirname(docPath);
+      const docName = basename(docPath);
+      const state = { watcher: null, timer: null, lastSha: null };
       try {
-        if (msg && 'surface' in msg && msg.surface !== undefined && (typeof msg.surface !== 'object' || msg.surface === null || Array.isArray(msg.surface))) {
-          fail('command_shape', 'msg.surface must be a JSON object');
-        }
-        const surfaceOverride = (msg && typeof msg.surface === 'object' && msg.surface) ? msg.surface : {};
-        const hasFullOverride = surfaceOverride.base !== undefined && surfaceOverride.projectRoot !== undefined;
-        if (hasFullOverride && (!surfaceOverride.base || typeof surfaceOverride.base !== 'string')) {
-          fail('doc_binding_missing', 'surface.base must be a non-empty string');
-        }
-        const surface = hasFullOverride
-          ? validateContainedSurface({
-            rootLimit: rootArg || '',
-            projectRoot: surfaceOverride.projectRoot,
-            base: surfaceOverride.base,
-            dir: surfaceOverride.dir ?? '',
-            file: surfaceOverride.file ?? '',
-            host: surfaceOverride.host ?? 'dsh',
-            extra: surfaceOverride,
-          })
-          : loadSurfaceFromEnv(rootArg, {
-            ...surfaceOverride,
-            surface_file: msg?.surface_file,
-            surface_base: msg?.surface_base,
-            env: msg?.env,
-          });
-        const payload = msg?.payload && typeof msg.payload === 'object' ? msg.payload : msg;
-        receipt = await runCommand(surface, payload, { browser });
-      } catch (err) {
-        receipt = {
-          ok: false,
-          code: err?.code ?? 'planners_note_command',
-          error: err?.message ?? String(err),
-          ...(err?.details ? { details: err.details } : {}),
-        };
+        state.lastSha = sha256(readFileSync(docPath, 'utf8'));
+      } catch {
+        /* ignore */
       }
-      const out = reqId !== undefined ? { id: reqId, receipt } : { receipt };
-      process.stdout.write(`${JSON.stringify(out)}\n`);
+      try {
+        const watcher = watch(docDir, (_ev, filename) => {
+          if (filename && filename !== docName) return;
+          if (state.timer) clearTimeout(state.timer);
+          state.timer = setTimeout(() => {
+            if (!existsSync(docPath)) return;
+            try {
+              const nextSha = sha256(readFileSync(docPath, 'utf8'));
+              if (nextSha !== state.lastSha) {
+                state.lastSha = nextSha;
+                syncSidecarHead(docPath, { source: 'external_watch' }).catch(() => {});
+              }
+            } catch {
+              /* ignore transient rename window */
+            }
+          }, 15);
+          state.timer.unref?.();
+        });
+        watcher.on('error', () => {});
+        watcher.unref?.();
+        state.watcher = watcher;
+        watchedDocs.set(docPath, state);
+      } catch {
+        /* ignore watch unsupported errors */
+      }
+    };
+
+    const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+    try {
+      for await (const rawLine of rl) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          process.stdout.write(`${JSON.stringify({ receipt: { ok: false, code: 'command_shape', error: 'Invalid NDJSON line' } })}\n`);
+          continue;
+        }
+        const reqId = msg && typeof msg === 'object' && 'id' in msg ? msg.id : undefined;
+        let receipt;
+        try {
+          if (msg && 'surface' in msg && msg.surface !== undefined && (typeof msg.surface !== 'object' || msg.surface === null || Array.isArray(msg.surface))) {
+            fail('command_shape', 'msg.surface must be a JSON object');
+          }
+          const surfaceOverride = (msg && typeof msg.surface === 'object' && msg.surface) ? msg.surface : {};
+          const hasFullOverride = surfaceOverride.base !== undefined && surfaceOverride.projectRoot !== undefined;
+          if (hasFullOverride && (!surfaceOverride.base || typeof surfaceOverride.base !== 'string')) {
+            fail('doc_binding_missing', 'surface.base must be a non-empty string');
+          }
+          const surface = hasFullOverride
+            ? validateContainedSurface({
+              rootLimit: rootArg || '',
+              projectRoot: surfaceOverride.projectRoot,
+              base: surfaceOverride.base,
+              dir: surfaceOverride.dir ?? '',
+              file: surfaceOverride.file ?? '',
+              host: surfaceOverride.host ?? 'dsh',
+              extra: surfaceOverride,
+            })
+            : loadSurfaceFromEnv(rootArg, {
+              ...surfaceOverride,
+              surface_file: msg?.surface_file,
+              surface_base: msg?.surface_base,
+              env: msg?.env,
+            });
+          const payload = msg?.payload && typeof msg.payload === 'object' ? msg.payload : msg;
+          receipt = await runCommand(surface, payload, { browser });
+          if (receipt?.ok) {
+            ensureWorkerDocWatch(surface);
+            try {
+              const { docPath } = docBindingOf(surface);
+              const entry = watchedDocs.get(docPath);
+              if (entry && typeof receipt.sha256 === 'string') entry.lastSha = receipt.sha256;
+            } catch {
+              /* ignore */
+            }
+          }
+        } catch (err) {
+          receipt = {
+            ok: false,
+            code: err?.code ?? 'planners_note_command',
+            error: err?.message ?? String(err),
+            ...(err?.details ? { details: err.details } : {}),
+          };
+        }
+        const out = reqId !== undefined ? { id: reqId, receipt } : { receipt };
+        process.stdout.write(`${JSON.stringify(out)}\n`);
+      }
+    } finally {
+      for (const entry of watchedDocs.values()) {
+        if (entry.timer) clearTimeout(entry.timer);
+        try { entry.watcher?.close(); } catch { /* ignore */ }
+      }
+      watchedDocs.clear();
     }
     return;
   }

@@ -20,7 +20,8 @@
 | 路径 | 契约标识 | 职责 |
 |---|---|---|
 | `binding.json` | `planners-note-surface/1` | `{ contract, doc, mermaid_inlined }`，将 `review-surface.json` 绑定到 `../../<doc>` 并标记审阅面是否已内联 Mermaid 引擎 |
-| `review-surface.json` | `review-surface/2.0.0` | DSH 侧栏`审阅面（Review Surface）`声明（`command_backend: "planners-note/1"`） |
+| `review-surface.json` | `review-surface/2.0.0` | DSH 侧栏`审阅面（Review Surface）`声明（`command_backend: "planners-note/1"`，声明 `watch: ["suggestions.json", "tasks.json", "notes.json", "lease.json", "head.json"]` 驱动侧栏实时同步） |
+| `head.json` | `planners-note-head/1` | 旁路历史头节点（记录当前文档 SHA-256、递增序号与最近历史版本标识，随落盘保存、版本恢复及外部源文件变更联动刷新） |
 | `index.html` | — | 自包含所见即所得`编辑前端（Editor Frontend）`（按内容哈希跳过重复写入；通过 `<meta name="planners-note-mermaid" content="inlined\|omitted">` 声明 Mermaid 打包态） |
 | `baseline.json` | `planners-note-baseline/1` | 最多 128 份同步基线 SHA 索引（共享 `blobs/` 对象池），供三路合并使用 |
 | `blobs/` | — | 写一次去重的内容寻址对象池（`blobs/<sha256>.md`），供 `baseline.json` 与 `history/` 共享 |
@@ -41,12 +42,12 @@
 
 ## 4. 建议、按需 Mermaid、批注锁定与图片资产契约
 
-- **`suggestion` 对象与原子落盘**：`id`、`kind`（`replace | flag`）、`source`（`agent | editor | protocol | external`）、`anchor`（`{ headingPath, exact, prefix, suffix, blockHash }`）、`replacement`（`replace` 为字符串，纯删除为空串）、`reason`、`severity`（`high | medium | low | null`）、`verifyHint`、`status`（`pending | accepted | rejected | checked | stale`）。`sync` 支持向后兼容的可选 `suggestion_ops: [{ id, status }]` 在同一次文档写锁内原子完成 `.md` 写盘与建议状态更新（先校验租约与 `baseline_missing`）。前端在所见即所得文档树内映射不到某条建议时，在右栏显式提供后端按 Markdown 偏移直接应用（`suggest_decide` `apply: true`）或忽略兜底。
-- **按需 Mermaid 升级回执**：`surface` 默认仅在文档正文或待处理建议含 Mermaid 围栏（或显式传 `--mermaid`）时内联 3.37 MB 图表引擎；当 `suggest` 向已存在的非 Mermaid DSH 审阅面推入含 Mermaid 围栏的 `replace` 建议时，自动以 `includeMermaid: true` 重建审阅面并在回执附带 `mermaid_upgraded: true`，指示模型立即调用 `review_open` 重载侧栏。
+- **`suggestion` 对象与原子落盘**：`id`、`kind`（`replace | flag`）、`source`（`agent | editor | protocol | external`）、`anchor`（`{ headingPath, exact, prefix, suffix, blockHash }`）、`replacement`（`replace` 为字符串，纯删除为空串）、`reason`、`severity`（`high | medium | low | null`）、`verifyHint`、`status`（`pending | accepted | rejected | checked | dismissed | stale`）。已核实无误的 `flag` 支持经 `suggest --dismiss <flag-id>`、`tasks --complete <id> --dismiss-flags` 或 `suggest_decide` `decision: "dismiss"` 流转为 `dismissed` 终态并立即熄灭正文高亮。`sync` 支持向后兼容的可选 `suggestion_ops: [{ id, status }]` 在同一次文档写锁内原子完成 `.md` 写盘与建议状态更新（先校验租约与 `baseline_missing`）。前端在所见即所得文档树内映射不到某条建议时，在右栏显式提供后端按 Markdown 偏移直接应用（`suggest_decide` `apply: true`）或忽略兜底。
+- **按需 Mermaid 升级回执**：`surface` 默认仅在文档正文或待处理建议含 Mermaid 围栏（或显式传 `--mermaid`）时内联图表引擎；当 `suggest` 向已存在的非 Mermaid DSH 审阅面推入含 Mermaid 围栏的 `replace` 建议时，自动以 `includeMermaid: true` 重建审阅面并在回执附带 `mermaid_upgraded: true`，指示模型立即调用 `review_open` 重载侧栏。
 - **`note` 分级生命周期联动**：`note_update` 支持原地修改 `draft`（以及关联任务尚处于 `pending` 的 `submitted`）批注正文与时间戳，保持原 ID 与列表顺序；`submitted` 批注在写锁内按关联 `tasks.json` 状态分级保护——`pending` 时允许改写、撤回（`note_reopen`）或删除（`note_delete`）并同步更新/剔除任务条目（空任务自动置为 `cancelled`），进入 `claimed` 后统一拒绝并返回 `note_locked`（HTTP 409）；`tasks --complete` 完结 `kind: "notes"` 任务时，同步将关联 `task_id` 的 `submitted` 批注流转为 `handled` 并触发 `notes_updated`，此后可自由撤回重编或删除。
 - **上传与 `doc-assets/1`**：前端贴图/拖图通过 `asset_upload` 或 `/api/assets/upload` 校验文件真实字节签名（magic bytes）后写入 `<doc-dir>/assets/<YYYYMMDD-HHmmss>-<4hex>.<ext>`（`source_path` 经规范路径与符号链接真实路径双重解析严格限域在 `<doc-dir>` 内，仅复用同目录合法图，越界一律 `403` / `asset_forbidden` 拒绝）；下游使用 `validate-assets` 核验 `doc-assets/1` 与正文图片、磁盘字节三边一致。
 
-## 5. 机器同步路由索引（由 `test/test_contract_sync.mjs` 守卫）
+## 5. 机器同步路由索引（由 `test/test_contract_sync.mjs` 门禁校验）
 
 > 本节保留受 `test/test_contract_sync.mjs` 强制校验的协议符号表，实现细节以共享分发器 `scripts/lib/router.mjs` 及协议适配层 `scripts/planners-note.mjs`、`scripts/lib/server.mjs` 为准。
 

@@ -164,6 +164,7 @@
             handlers.suggestions_updated?.(payload);
             handlers.tasks_updated?.(payload);
             handlers.notes_updated?.(payload);
+            handlers.lease_updated?.(payload);
           });
         }
         return () => {};

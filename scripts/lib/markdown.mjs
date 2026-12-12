@@ -22,7 +22,8 @@ export function parseDocument(rawInput) {
  * Replace inline code spans (single, double, or N-backtick) with spaces,
  * preserving character indices so inline regex scans never match inside code spans.
  */
-export function maskInlineCodeSpans(text) {
+export function maskInlineCodeSpans(text, maskChar = ' ') {
+  const fill = typeof maskChar === 'string' && maskChar.length === 1 ? maskChar : ' ';
   let out = '';
   let i = 0;
   while (i < text.length) {
@@ -52,7 +53,7 @@ export function maskInlineCodeSpans(text) {
       }
       if (closeIdx !== -1) {
         const spanLen = closeIdx + tickLen - i;
-        out += ' '.repeat(spanLen);
+        out += fill.repeat(spanLen);
         i = closeIdx + tickLen;
         continue;
       }
@@ -66,7 +67,7 @@ export function maskInlineCodeSpans(text) {
   return out;
 }
 
-const IMAGE_REF_RE = /!\[([^\]]*)\]\(([^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\)/g;
+const IMAGE_REF_RE = /!\[((?:\\\]|[^\]])*)\]\((<[^>\r\n]+>|[^)\s]+)(?:\s+(?:"(?:\\"|[^"])*"|'(?:\\'|[^'])*'))?\)/g;
 
 /** Extract Markdown image references while ignoring code blocks and inline code spans. */
 export function extractImageRefs(raw) {
@@ -78,9 +79,12 @@ export function extractImageRefs(raw) {
     IMAGE_REF_RE.lastIndex = 0;
     let match;
     while ((match = IMAGE_REF_RE.exec(masked)) !== null) {
-      const path = match[2].replace(/^<|>$/g, '');
+      const rawDest = match[2] ?? '';
+      const path = rawDest.startsWith('<') && rawDest.endsWith('>')
+        ? rawDest.slice(1, -1).replace(/\\([<>\\])/g, '$1')
+        : rawDest;
       refs.push({
-        alt: match[1],
+        alt: (match[1] ?? '').replace(/\\\]/g, ']'),
         path,
         headingPath: block.headingPath,
         blockHash: block.blockHash,

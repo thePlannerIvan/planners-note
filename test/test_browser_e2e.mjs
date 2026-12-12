@@ -24,11 +24,21 @@ import { waitForTask } from '../scripts/lib/wait.mjs';
 
 function loadPlaywright() {
   const req = createRequire(import.meta.url);
+  if (process.env.PLAYWRIGHT_MODULE_PATH) {
+    return req(process.env.PLAYWRIGHT_MODULE_PATH);
+  }
   try {
     return req('playwright');
   } catch {
-    const globalRoot = execFileSync('npm', ['root', '-g'], { encoding: 'utf8' }).trim();
-    return req(join(globalRoot, 'playwright'));
+    try {
+      const cleanEnv = { ...process.env };
+      delete cleanEnv.npm_config_prefix;
+      delete cleanEnv.NPM_CONFIG_PREFIX;
+      const globalRoot = execFileSync('npm', ['root', '-g'], { encoding: 'utf8', env: cleanEnv }).trim();
+      return req(join(globalRoot, 'playwright'));
+    } catch {
+      return null;
+    }
   }
 }
 
@@ -43,7 +53,12 @@ function makeTempDoc(content) {
 }
 
 test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
-  const { chromium } = loadPlaywright();
+  const pw = loadPlaywright();
+  if (!pw?.chromium) {
+    t.skip('Playwright is not installed locally or globally');
+    return;
+  }
+  const { chromium } = pw;
   const browser = await chromium.launch({ headless: true });
 
   t.after(async () => {
@@ -487,7 +502,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
     }
   });
 
-  await t.test('Unified Cmd+K comment queue, bidirectional highlight, keyboard Review Dock, Cmd+Z undo & flag verify', async () => {
+  await t.test('Unified Cmd+K comment queue, bidirectional highlight, keyboard Review Micro-bar, Cmd+Z undo & flag verify', async () => {
     const initial = [
       '# Review Article',
       '',
@@ -540,7 +555,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.click('.pm-note-target');
       await page.waitForSelector('.note-row.is-highlighted');
 
-      // 2. Push inline replace & flag suggestions -> Review Dock appears live via SSE!
+      // 2. Push inline replace & flag suggestions -> Review Micro-bar appears live via SSE!
       await pushSuggestions(docPath, [
         { id: 's-typo', kind: 'replace', source: 'editor', anchor: { exact: 'teh' }, replacement: 'the', reason: '拼写错误', severity: 'high' },
         { id: 's-del', kind: 'replace', source: 'editor', anchor: { exact: 'redundant' }, replacement: '', reason: '删去多余修饰', severity: 'medium' },
@@ -588,7 +603,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.click('.cm-pmd-replace[data-suggestion-id="s-typo"] .cm-pmd-ins');
       await page.waitForFunction(() => window.__plannersNoteApp.editor.getContent().includes('Fix the typo'));
 
-      // Review Dock Accept All applies s-del cleanly (collapsing extra space -> "Hello world,")
+      // Review Micro-bar Accept All applies s-del cleanly (collapsing extra space -> "Hello world,")
       await page.click('#reviewDock #acceptAllBtn');
       await page.waitForFunction(() => window.__plannersNoteApp.editor.getContent().includes('Hello world,'));
       await page.waitForFunction(() => !window.__plannersNoteApp.editor.isDirty());
@@ -1529,7 +1544,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
     }
   });
 
-  await t.test('Streamlined Review Dock, honest mapped counting & right-drawer unmapped fallback (ignore + apply:true)', async () => {
+  await t.test('Streamlined Review Micro-bar, honest mapped counting & right-drawer unmapped fallback (ignore + apply:true)', async () => {
     const initial = [
       '# 审阅微条与兜底测试',
       '',
@@ -1596,7 +1611,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.waitForSelector('.cm-pmd-replace[data-suggestion-id="s_mapped_2"]');
       await page.waitForSelector('#reviewDock:not([hidden])');
 
-      // 1. Streamlined Review Dock DOM gate & honest mapped count (`1 / 2`, NOT `1 / 4`!)
+      // 1. Streamlined Review Micro-bar DOM gate & honest mapped count (`1 / 2`, NOT `1 / 4`!)
       const dockAudit = await page.evaluate(() => {
         const dock = document.querySelector('#reviewDock');
         return {
@@ -1616,8 +1631,8 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       assert.equal(dockAudit.nextCount, 1);
       assert.equal(dockAudit.acceptAllCount, 1);
       assert.equal(dockAudit.acceptAllTitle, '全部采纳 (2)');
-      assert.equal(dockAudit.singleAcceptCount, 0, 'Review Dock MUST NOT render single-item accept button');
-      assert.equal(dockAudit.singleRejectCount, 0, 'Review Dock MUST NOT render single-item reject button');
+      assert.equal(dockAudit.singleAcceptCount, 0, 'Review Micro-bar MUST NOT render single-item accept button');
+      assert.equal(dockAudit.singleRejectCount, 0, 'Review Micro-bar MUST NOT render single-item reject button');
 
       // Next / Prev step strictly across the 2 mapped replaces
       await page.click('#reviewDock [data-review-action="next"]');
@@ -1625,7 +1640,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.click('#reviewDock [data-review-action="prev"]');
       await page.waitForFunction(() => document.querySelector('#reviewDock .review-dock-count')?.textContent?.trim() === '1 / 2');
 
-      // Accept All applies ONLY the 2 mapped replaces -> Review Dock hides completely (ZERO zombie `1 / 2` for unmapped!)
+      // Accept All applies ONLY the 2 mapped replaces -> Review Micro-bar hides completely (ZERO zombie `1 / 2` for unmapped!)
       await page.click('#reviewDock #acceptAllBtn');
       await page.waitForFunction(() => (
         document.querySelector('#reviewDock')?.hidden === true
@@ -1634,7 +1649,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       ));
       await page.waitForFunction(() => !window.__plannersNoteApp.editor.isDirty());
 
-      // 2. Reload with ONLY the 2 unmapped suggestions pending -> zero zombie Review Dock, right drawer auto-opens with explicit fallback
+      // 2. Reload with ONLY the 2 unmapped suggestions pending -> zero zombie Review Micro-bar, right drawer auto-opens with explicit fallback
       await page.reload({ waitUntil: 'domcontentloaded' });
       await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
       await page.waitForSelector('#suggestionsDrawer:not([hidden]) .unmapped-row[data-suggestion-id="s_unmapped_apply"]');
@@ -1669,7 +1684,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
           rejectBtnAria: rejectBtn?.getAttribute('aria-label') ?? '',
         };
       });
-      assert.equal(drawerAudit.dockHidden, true, 'Review Dock MUST stay hidden when only unmapped suggestions exist');
+      assert.equal(drawerAudit.dockHidden, true, 'Review Micro-bar MUST stay hidden when only unmapped suggestions exist');
       assert.equal(drawerAudit.notesAutoOpened, true, 'Right drawer MUST auto-open when unmapped suggestions exist');
       assert.equal(drawerAudit.dotHidden, false, '#notesDot MUST be enabled when unmapped suggestions exist');
       assert.equal(drawerAudit.headText, '未能在正文定位 (2)');
@@ -1784,7 +1799,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
     }
   });
 
-  await t.test('Review Dock next/prev & Alt+Arrow smooth scroll with topbar clearance', async () => {
+  await t.test('Review Micro-bar next/prev & Alt+Arrow smooth scroll with topbar clearance', async () => {
     const filler = Array.from({ length: 42 }, (_, i) => `第 ${i + 1} 段过渡正文，用于撑开足够滚动高度以验证审阅微条平滑跳转与顶栏避让。`);
     const initial = [
       '# 平滑滚动与顶栏避让测试',
@@ -1834,7 +1849,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
         };
       });
 
-      // 1. Click Review Dock Next -> jumps down to s_scroll_bot with behavior:'smooth' and topbar clearance
+      // 1. Click Review Micro-bar Next -> jumps down to s_scroll_bot with behavior:'smooth' and topbar clearance
       await page.click('#reviewDock [data-review-action="next"]');
       await page.waitForFunction(() => document.querySelector('#reviewDock .review-dock-count')?.textContent?.trim() === '2 / 2');
       const afterNext = await page.evaluate(() => {
@@ -1847,11 +1862,11 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
           rectTop: el?.getBoundingClientRect().top ?? -1,
         };
       });
-      assert.ok(afterNext.calls.some((c) => c.behavior === 'smooth'), `Review Dock next must call window.scrollTo with behavior:"smooth", got ${JSON.stringify(afterNext.calls)}`);
+      assert.ok(afterNext.calls.some((c) => c.behavior === 'smooth'), `Review Micro-bar next must call window.scrollTo with behavior:"smooth", got ${JSON.stringify(afterNext.calls)}`);
       assert.ok(afterNext.scrollY > 300, `Expected page to scroll down to bottom suggestion, scrollY=${afterNext.scrollY}`);
       assert.ok(afterNext.rectTop >= afterNext.barH + 16, `Bottom suggestion must clear topbar (${afterNext.barH}px + margin), got rectTop=${afterNext.rectTop}`);
 
-      // 2. Click Review Dock Prev -> jumps UP to s_scroll_top with behavior:'smooth' and topbar clearance (NOT hidden under sticky 48px topbar!)
+      // 2. Click Review Micro-bar Prev -> jumps UP to s_scroll_top with behavior:'smooth' and topbar clearance (NOT hidden under sticky 48px topbar!)
       await page.evaluate(() => { window.__scrollCalls = []; });
       await page.click('#reviewDock [data-review-action="prev"]');
       await page.waitForFunction(() => document.querySelector('#reviewDock .review-dock-count')?.textContent?.trim() === '1 / 2');
@@ -1864,7 +1879,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
           rectTop: el?.getBoundingClientRect().top ?? -1,
         };
       });
-      assert.ok(afterPrev.calls.some((c) => c.behavior === 'smooth'), `Review Dock prev must call window.scrollTo with behavior:"smooth", got ${JSON.stringify(afterPrev.calls)}`);
+      assert.ok(afterPrev.calls.some((c) => c.behavior === 'smooth'), `Review Micro-bar prev must call window.scrollTo with behavior:"smooth", got ${JSON.stringify(afterPrev.calls)}`);
       assert.ok(afterPrev.rectTop >= afterPrev.barH + 16, `Top suggestion must clear topbar (${afterPrev.barH}px + margin), got rectTop=${afterPrev.rectTop}`);
 
       // 3. Alt+ArrowDown keyboard jump also scrolls smoothly with topbar clearance
@@ -2647,7 +2662,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
     }
   });
 
-  await t.test('CE-10: 6s idle browser + live wait produces zero lease/presence mtime drift, zero SSE/lease fetches, zero Review Dock teardown, and preserves offline saving until superseded', async () => {
+  await t.test('CE-10: 6s idle browser + live wait produces zero lease/presence mtime drift, zero SSE/lease fetches, zero Review Micro-bar teardown, and preserves offline saving until superseded', async () => {
     const { dir, docPath } = makeTempDoc('# Idle Guard\n\nAlpha target text for suggestion.\n');
     const srv = await startServer({ docPath, port: 0, sessionId: 'sess-e2e-idle', idleExitGraceMs: 0 });
     await pushSuggestions(docPath, [{
@@ -2751,12 +2766,12 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.waitForFunction(() => !window.__plannersNoteApp.editor.isDirty());
       assert.ok(readFileSync(docPath, 'utf8').includes('SavedOffline'), 'User must still save cleanly when waiter is offline');
 
-      // Explicit takeover by another session -> transitions to superseded and disables Review Dock actions
+      // Explicit takeover by another session -> transitions to superseded and disables Review Micro-bar actions
       await acquireLease(docPath, { sessionId: 'sess-e2e-takeover', runtime: 'local' });
       await page.waitForSelector('#sessionState.is-superseded');
       await page.waitForSelector('#leaseBanner:not([hidden])');
       const acceptAllDisabled = await page.evaluate(() => Boolean(document.querySelector('#reviewDock #acceptAllBtn')?.disabled));
-      assert.equal(acceptAllDisabled, true, 'Superseded takeover must disable Review Dock actions');
+      assert.equal(acceptAllDisabled, true, 'Superseded takeover must disable Review Micro-bar actions');
 
       page.off('request', onReq);
     } finally {
@@ -3301,6 +3316,120 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
     } finally {
       await context.close();
       await srv.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('Dirty-block link title + space/paren path writeback and mixed broken/valid Mermaid standalone HTML export alignment', async () => {
+    const initial = [
+      '# 导出与链接保真',
+      '',
+      '查阅 [官网](https://demyth.info "阿祖主页") 与 [战略稿](<docs/Q4 Plan (Final).pdf> "Q4 终稿") 的详情。',
+      '',
+      '```mermaid',
+      'graph TD',
+      '  BrokenNode -->',
+      '```',
+      '',
+      '中间分隔段落。',
+      '',
+      '```mermaid',
+      'graph LR',
+      '  ValidStart --> ValidFinish',
+      '```',
+      '',
+    ].join('\n');
+    const { dir, docPath } = makeTempDoc(initial);
+    const srv = await startServer({ docPath, port: 0, idleExitGraceMs: 0 });
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    try {
+      await page.goto(srv.baseUrl, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
+
+      // Wait for first Mermaid block to enter error state and second Mermaid block to render SVG
+      await page.waitForSelector('.pm-code-wrap.is-mermaid .pm-mermaid-stage.is-error', { timeout: 10000 });
+      await page.waitForSelector('.pm-code-wrap.is-mermaid .pm-mermaid-stage svg', { timeout: 10000 });
+
+      // 1. Trigger standalone HTML export via #exportHtmlBtn download and verify Diagram #2 SVG does NOT shift into Diagram #1
+      await page.click('#docMenuToggle');
+      const [download] = await Promise.all([
+        page.waitForEvent('download'),
+        page.click('#exportHtmlBtn'),
+      ]);
+      const dlPath = await download.path();
+      const exportedHtml = readFileSync(dlPath, 'utf8');
+      const brokenIdx = exportedHtml.indexOf('BrokenNode');
+      const middleIdx = exportedHtml.indexOf('中间分隔段落');
+      const mermaidExportIdx = exportedHtml.indexOf('class="mermaid-export"');
+      assert.ok(brokenIdx !== -1, 'Broken Mermaid code block must remain in exported HTML');
+      assert.ok(middleIdx !== -1, 'Middle paragraph must be present in exported HTML');
+      assert.ok(mermaidExportIdx !== -1, 'Valid Mermaid SVG export container must be present');
+      assert.ok(
+        brokenIdx < middleIdx && middleIdx < mermaidExportIdx,
+        `Valid Mermaid #2 SVG must appear AFTER middle paragraph (not shifted into broken Mermaid #1): broken=${brokenIdx}, middle=${middleIdx}, svg=${mermaidExportIdx}`,
+      );
+
+      // 2. Edit the paragraph containing titled + space/paren links and verify dirty-block save preserves titles & <...>
+      await page.locator('.ProseMirror p').first().click();
+      await page.keyboard.type('补充说明');
+      await page.waitForFunction(() => !window.__plannersNoteApp.editor.isDirty(), undefined, { timeout: 4000 });
+      const savedMd = readFileSync(docPath, 'utf8');
+      assert.ok(savedMd.includes('"阿祖主页"'), `Edited paragraph dropped link title "阿祖主页":\n${savedMd}`);
+      assert.ok(savedMd.includes('<docs/Q4 Plan (Final).pdf> "Q4 终稿"'), `Edited paragraph corrupted space/paren link or title:\n${savedMd}`);
+    } finally {
+      await context.close();
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('Verified flag explicit dismissal immediately extinguishes yellow highlight, badge, right-drawer checklist, and Review Micro-bar via SSE', async () => {
+    const cliPath = new URL('../scripts/planners-note.mjs', import.meta.url).pathname;
+    const { dir, docPath } = makeTempDoc('# 存疑查证消标\n\n据公开财报，该季度毛利率达到 68.4%，创历史新高。\n');
+    await pushSuggestions(docPath, [
+      {
+        id: 'flag-verified-ok',
+        kind: 'flag',
+        source: 'editor',
+        anchor: { exact: '毛利率达到 68.4%' },
+        reason: '请核实 Q3 财报原文毛利率口径',
+        verifyHint: '2026 Q3 财报利润表',
+      },
+    ]);
+    const srv = await startServer({ docPath, port: 0, idleExitGraceMs: 0 });
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    try {
+      await page.goto(srv.baseUrl, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
+      await page.waitForSelector('.cm-pmd-flag[data-suggestion-id="flag-verified-ok"]');
+      await page.waitForSelector('#flagChecklist .flag-check-row');
+
+      // Check the flag -> #verifyFlagsBtn appears on Review Micro-bar
+      await page.click('.cm-pmd-flag-badge[data-suggestion-id="flag-verified-ok"]');
+      await page.waitForSelector('#reviewDock:not([hidden]) #verifyFlagsBtn');
+      await page.click('#reviewDock #verifyFlagsBtn');
+      await page.waitForFunction(async () => {
+        const res = await fetch('/api/tasks').then((r) => r.json());
+        return res.tasks.some((tk) => tk.kind === 'flag_verify' && tk.status === 'pending');
+      });
+
+      // Agent verifies fact is accurate and runs `planners-note suggest <docPath> --dismiss flag-verified-ok`
+      execFileSync(process.execPath, [cliPath, 'suggest', docPath, '--dismiss', 'flag-verified-ok'], {
+        encoding: 'utf8',
+      });
+
+      // Live SSE update immediately extinguishes inline yellow highlight, badge, right-drawer checklist, and Review Micro-bar
+      await page.waitForFunction(() => (
+        !document.querySelector('.cm-pmd-flag[data-suggestion-id="flag-verified-ok"]')
+        && !document.querySelector('.cm-pmd-flag-badge[data-suggestion-id="flag-verified-ok"]')
+        && !document.querySelector('#flagChecklist')
+        && Boolean(document.querySelector('#reviewDock')?.hidden)
+      ), undefined, { timeout: 4000 });
+    } finally {
+      await context.close();
+      await srv.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

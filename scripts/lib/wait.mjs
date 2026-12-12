@@ -13,6 +13,7 @@ import {
   leasePathFor,
   readLease,
   releaseWaiter,
+  resolveAmbientSession,
 } from './lease.mjs';
 import {
   consumePendingWaiterTask,
@@ -38,21 +39,42 @@ export async function waitForTask({
   const file = realpathSync(resolved);
   if (!statSync(file).isFile()) throw Object.assign(Error(`Not a file: ${file}`), { code: 'wait_doc' });
 
-  const envSession = (process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;
-  const resolvedSession = (sessionId && String(sessionId).trim()) || envSession;
-  const resolvedRuntime = runtime || (envSession ? 'antigravity' : 'local');
+  const ambient = resolveAmbientSession({ sessionId, runtime });
+  const explicitToken = typeof bindToken === 'string' && bindToken.trim() ? bindToken.trim() : null;
   const safeFallbackMs = Number.isFinite(fallbackMs) && fallbackMs >= 100 ? fallbackMs : DEFAULT_FALLBACK_POLL_MS;
 
-  const acquired = await acquireLease(file, {
-    sessionId: resolvedSession,
-    bindToken,
-    runtime: resolvedRuntime,
-    preserveRuntime: !runtime,
-    ownerPid: process.pid,
-    waiter: true,
-  });
-  const activeSessionId = acquired.lease.session_id;
-  const activeBindToken = acquired.lease.bind_token;
+  let activeSessionId = null;
+  let activeBindToken = null;
+  let unboundMode = false;
+
+  if (ambient.sessionId || explicitToken) {
+    const acquired = await acquireLease(file, {
+      sessionId: ambient.sessionId,
+      bindToken: explicitToken,
+      runtime: ambient.runtime,
+      preserveRuntime: !runtime,
+      ownerPid: process.pid,
+      waiter: true,
+    });
+    activeSessionId = acquired.lease.session_id;
+    activeBindToken = acquired.lease.bind_token;
+  } else {
+    const existing = await readLease(file);
+    if (existing?.bound && existing.status === 'active' && existing.session_id && existing.bind_token) {
+      const acquired = await acquireLease(file, {
+        sessionId: existing.session_id,
+        bindToken: existing.bind_token,
+        runtime: ambient.runtime,
+        preserveRuntime: !runtime,
+        ownerPid: process.pid,
+        waiter: true,
+      });
+      activeSessionId = acquired.lease.session_id;
+      activeBindToken = acquired.lease.bind_token;
+    } else {
+      unboundMode = true;
+    }
+  }
 
   const sdir = stateDirFor(file);
   mkdirSync(sdir, { recursive: true });
@@ -81,7 +103,7 @@ export async function waitForTask({
       process.off('SIGTERM', onSig);
       if (signal) signal.removeEventListener('abort', onAbort);
 
-      if (release) {
+      if (release && !unboundMode) {
         try {
           await releaseWaiter(file, {
             sessionId: activeSessionId,
@@ -109,22 +131,39 @@ export async function waitForTask({
 
           // Lock-free fast pre-check on lease ownership (POSIX atomic rename safe)
           const fastLease = readJsonSafe(leaseFile, null);
-          const stillActiveOwner = Boolean(
-            fastLease
-            && fastLease.session_id === activeSessionId
-            && fastLease.bind_token === activeBindToken
-            && fastLease.status !== 'superseded',
-          );
-          if (!stillActiveOwner) {
-            const view = await readLease(file, { sessionId: activeSessionId, bindToken: activeBindToken });
-            if (view.status === 'superseded') {
+          if (unboundMode) {
+            const takenOver = Boolean(
+              fastLease
+              && fastLease.status !== 'superseded'
+              && ((fastLease.require_token !== false && Boolean(fastLease.bind_token)) || fastLease.runtime === 'dsh'),
+            );
+            if (takenOver) {
               await finish({
                 ok: true,
                 event: 'superseded',
-                session_id: activeSessionId,
-                taken_by: view.taken_by ?? null,
+                session_id: null,
+                taken_by: fastLease.session_id ?? null,
               }, { release: false });
               return;
+            }
+          } else {
+            const stillActiveOwner = Boolean(
+              fastLease
+              && fastLease.session_id === activeSessionId
+              && fastLease.bind_token === activeBindToken
+              && fastLease.status !== 'superseded',
+            );
+            if (!stillActiveOwner) {
+              const view = await readLease(file, { sessionId: activeSessionId, bindToken: activeBindToken });
+              if (view.status === 'superseded') {
+                await finish({
+                  ok: true,
+                  event: 'superseded',
+                  session_id: activeSessionId,
+                  taken_by: view.taken_by ?? null,
+                }, { release: false });
+                return;
+              }
             }
           }
 

@@ -112,9 +112,11 @@ export function createLinkPopover({ getEditor }) {
       editor.chain().focus().extendMarkRange('link').run();
     }
     const { from, to, empty } = editor.state.selection;
-    const currentHref = editor.getAttributes('link')?.href ?? '';
+    const currentAttrs = editor.getAttributes('link') ?? {};
+    const currentHref = currentAttrs.href ?? '';
+    const currentTitle = currentAttrs.title ?? null;
     const originalText = empty ? '' : editor.state.doc.textBetween(from, to, ' ', ' ');
-    savedRange = { from, to, empty, hadLink: Boolean(currentHref), originalText, originalHref: currentHref };
+    savedRange = { from, to, empty, hadLink: Boolean(currentHref), originalText, originalHref: currentHref, originalTitle: currentTitle };
 
     textInput.hidden = false;
     textInput.value = originalText;
@@ -159,7 +161,12 @@ export function createLinkPopover({ getEditor }) {
     const href = normalizeLinkHref(rawUrl, savedRange?.originalHref ?? '');
     if (!isSafeLinkHref(href)) return close();
 
-    const linkAttrs = { href, target: '_blank', rel: 'noopener noreferrer nofollow' };
+    const linkAttrs = {
+      href,
+      target: '_blank',
+      rel: 'noopener noreferrer nofollow',
+      ...(savedRange?.originalTitle ? { title: savedRange.originalTitle } : {}),
+    };
     const nextText = textInput.value.trim();
     const origTrimmed = (savedRange?.originalText ?? '').trim();
 
