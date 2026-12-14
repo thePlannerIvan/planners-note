@@ -7,23 +7,29 @@ import { join } from 'node:path';
 import { acquireLease } from '../scripts/lib/lease.mjs';
 import { listVersions } from '../scripts/lib/history.mjs';
 import {
-  addNote,
   baselinePathFor,
+  openDocumentSnapshot,
+  syncDocument,
+} from '../scripts/lib/doc-sync.mjs';
+import {
+  listSuggestions,
+  pushSuggestions,
+  suggestionsPathFor,
+} from '../scripts/lib/suggestions-store.mjs';
+import {
+  addNote,
+  cancelTask,
   claimTask,
   completeTask,
   deleteNote,
   listNotes,
-  listSuggestions,
   listTasks,
-  openDocumentSnapshot,
-  pushSuggestions,
+  releaseTask,
   reopenNote,
   submitNotes,
-  suggestionsPathFor,
-  syncDocument,
   takeNextTask,
   updateNote,
-} from '../scripts/lib/review-queue.mjs';
+} from '../scripts/lib/collab-queue.mjs';
 import { startServer } from '../scripts/lib/server.mjs';
 import { buildSurface, runCommand } from '../scripts/planners-note.mjs';
 import { ALPHABETS, assertPropertyAsync, gen, runStateMachineAsync } from './lib/prop.mjs';
@@ -55,9 +61,9 @@ test('CE-15: syncDocument atomically writes .md + updates suggestions.json via s
   try {
     const snap = await openDocumentSnapshot(docPath);
     await pushSuggestions(docPath, [
-      { id: 's_rep_1', kind: 'replace', source: 'editor', anchor: { exact: 'teh' }, replacement: 'the', reason: 'typo' },
-      { id: 's_rep_2', kind: 'replace', source: 'agent', anchor: { exact: 'Alpha' }, replacement: 'Primary', reason: 'tone' },
-      { id: 's_flg_1', kind: 'flag', source: 'editor', anchor: { exact: '99%' }, reason: 'verify', verifyHint: 'check report' },
+      { id: 's_rep_1', kind: 'replace', source: 'editor', exact: 'teh', replacement: 'the', reason: 'typo' },
+      { id: 's_rep_2', kind: 'replace', source: 'agent', exact: 'Alpha', replacement: 'Primary', reason: 'tone' },
+      { id: 's_flg_1', kind: 'flag', source: 'editor', exact: '99%', reason: 'verify', detail: 'check report' },
     ]);
 
     // 1. Atomic accept s_rep_1 + write new .md in ONE syncDocument call
@@ -118,8 +124,8 @@ test('CE-15 + CE-5 + P15: syncDocument preserves baseline_missing fail-closed an
   try {
     const snap = await openDocumentSnapshot(docPath);
     await pushSuggestions(docPath, [
-      { id: 's_rep', kind: 'replace', source: 'editor', anchor: { exact: 'teh' }, replacement: 'the', reason: 'typo' },
-      { id: 's_flg', kind: 'flag', source: 'editor', anchor: { exact: '99%' }, reason: 'check' },
+      { id: 's_rep', kind: 'replace', source: 'editor', exact: 'teh', replacement: 'the', reason: 'typo' },
+      { id: 's_flg', kind: 'flag', source: 'editor', exact: '99%', reason: 'check' },
     ]);
 
     // 1. Invalid suggestion_ops (wrong kind: accepting a flag) MUST fail before mutating .md or s_rep
@@ -196,8 +202,8 @@ test('CE-15 HTTP SSE & Command parity: /api/sync with suggestion_ops broadcasts 
     const auth = { session_id: srv.sessionId, bind_token: srv.bindToken };
     const docSnap = await (await fetch(`${srv.baseUrl}/api/doc`)).json();
     await pushSuggestions(docPath, [
-      { id: 's_sse_1', kind: 'replace', source: 'agent', anchor: { exact: 'teh' }, replacement: 'the', reason: 'typo' },
-      { id: 's_sse_2', kind: 'replace', source: 'agent', anchor: { exact: 'Word' }, replacement: 'Term', reason: 'style' },
+      { id: 's_sse_1', kind: 'replace', source: 'agent', exact: 'teh', replacement: 'the', reason: 'typo' },
+      { id: 's_sse_2', kind: 'replace', source: 'agent', exact: 'Word', replacement: 'Term', reason: 'style' },
     ]);
 
     // Subscribe to SSE
@@ -410,7 +416,7 @@ test('CE-9 / Q4: tiered submitted note protection — pending syncs/auto-cancels
     const reopLast = await reopenNote(docPath, { id: n1.note.id });
     assert.equal(reopLast.ok, true);
     assert.equal(reopLast.task_cancelled, true);
-    const t1Cancelled = (await listTasks(docPath)).tasks.find((t) => t.id === task1Id);
+    const t1Cancelled = (await listTasks(docPath, { includeAll: true })).tasks.find((t) => t.id === task1Id);
     assert.equal(t1Cancelled.status, 'cancelled');
     assert.equal(t1Cancelled.items.length, 0);
     assert.equal((await listTasks(docPath, { status: 'pending' })).tasks.length, 0);
@@ -503,6 +509,152 @@ test('CE-9 / Q4: tiered submitted note protection — pending syncs/auto-cancels
   }
 });
 
+test('Ticket #03 crash-recovery safety valves: task_release unlocks claimed notes & allows re-pickup; task_cancel reverts pending/claimed notes to draft without loss', async () => {
+  const initial = '# Recovery Valve\n\nPara 1.\n\nPara 2.\n';
+  const { dir, docPath } = makeTempDoc(initial);
+  const built = await buildSurface({ docPath });
+  const srv = await startServer({ docPath, port: 0, sessionId: 'sess-rec-1', idleExitGraceMs: 0 });
+  const surface = {
+    file: built.surface_path,
+    base: join(dir, '.planners-note', built.surface.id.split('/')[1]),
+    dir,
+    projectRoot: dir,
+    host: 'dsh',
+    data: built.surface,
+  };
+
+  try {
+    const auth = { session_id: srv.sessionId, bind_token: srv.bindToken };
+
+    // Subscribe to SSE to verify task_release & task_cancel emit tasks_updated + notes_updated
+    const controller = new AbortController();
+    const sseRes = await fetch(`${srv.baseUrl}/api/events`, { signal: controller.signal });
+    const events = [];
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const pump = (async () => {
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() ?? '';
+          for (const frame of frames) {
+            const evMatch = frame.match(/^event:\s*(.+)$/m);
+            const dataMatch = frame.match(/^data:\s*(.+)$/m);
+            if (evMatch && dataMatch) {
+              events.push({ event: evMatch[1].trim(), data: JSON.parse(dataMatch[1]) });
+            }
+          }
+        }
+      } catch { /* aborted */ }
+    })();
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 1. Submit & claim a notes task -> linked note is locked (409 note_locked)
+    const n1 = await addNote(docPath, { text: 'Original feedback A', anchor: { exact: 'Para 1.' } });
+    const n2 = await addNote(docPath, { text: 'Original feedback B', anchor: { exact: 'Para 2.' } });
+    const sub1 = await submitNotes(docPath, { sessionId: srv.sessionId });
+    const claimed1 = await takeNextTask(docPath, { sessionId: srv.sessionId });
+    assert.equal(claimed1.task.status, 'claimed');
+    assert.ok(claimed1.task.claimed_at);
+
+    const lockedBefore = await postJson(srv.baseUrl, '/api/note/update', { ...auth, id: n1.note.id, text: 'Locked edit' });
+    assert.equal(lockedBefore.status, 409);
+    assert.equal(lockedBefore.data.code, 'note_locked');
+
+    // 2. HTTP POST /api/task/release -> transitions claimed -> pending, clears claimed_at, unlocks linked notes, emits SSE
+    events.length = 0;
+    const relHttp = await postJson(srv.baseUrl, '/api/task/release', { ...auth, task_id: sub1.task.id });
+    assert.equal(relHttp.status, 200);
+    assert.equal(relHttp.data.ok, true);
+    assert.equal(relHttp.data.task.status, 'pending');
+    assert.equal(relHttp.data.task.claimed_at, null);
+    assert.equal(relHttp.data.task.session_id, null);
+    const dRel = Date.now() + 800;
+    while (Date.now() < dRel && !(events.some((e) => e.event === 'tasks_updated') && events.some((e) => e.event === 'notes_updated'))) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(events.some((e) => e.event === 'tasks_updated'));
+    assert.ok(events.some((e) => e.event === 'notes_updated'));
+
+    // Releasing a pending task fails with 409 task_state
+    const relAgain = await postJson(srv.baseUrl, '/api/task/release', { ...auth, task_id: sub1.task.id });
+    assert.equal(relAgain.status, 409);
+    assert.equal(relAgain.data.code, 'task_state');
+
+    // Linked note is now unlocked -> human can edit in-place AND another session can re-claim!
+    const unlockedEdit = await postJson(srv.baseUrl, '/api/note/update', { ...auth, id: n1.note.id, text: 'Edited after release' });
+    assert.equal(unlockedEdit.status, 200);
+    assert.equal(unlockedEdit.data.note.text, 'Edited after release');
+
+    const rePicked = await takeNextTask(docPath, { sessionId: 'sess-rec-new-agent' });
+    assert.equal(rePicked.task?.id, sub1.task.id);
+    assert.equal(rePicked.task?.status, 'claimed');
+    assert.equal(rePicked.task?.session_id, 'sess-rec-new-agent');
+
+    // 3. Command route `task_cancel` (browser: true) on a CLAIMED task cancels it, sets cancelled_at,
+    //    and reverts BOTH linked submitted notes back to draft with task_id: null (zero feedback lost!)
+    events.length = 0;
+    const cancelClaimed = await runCommand(surface, {
+      route: 'task_cancel',
+      body: { ...auth, task_id: sub1.task.id },
+    }, { browser: true });
+    assert.equal(cancelClaimed.ok, true);
+    assert.equal(cancelClaimed.task.status, 'cancelled');
+    assert.ok(cancelClaimed.task.cancelled_at);
+    assert.deepEqual(cancelClaimed.reverted_note_ids.sort(), [n1.note.id, n2.note.id].sort());
+
+    const notesAfterCancel = (await listNotes(docPath)).notes;
+    assert.equal(notesAfterCancel.length, 2);
+    for (const note of notesAfterCancel) {
+      assert.equal(note.status, 'draft');
+      assert.equal(note.task_id, null);
+    }
+    assert.equal(notesAfterCancel.find((n) => n.id === n1.note.id).text, 'Edited after release');
+    assert.equal(notesAfterCancel.find((n) => n.id === n2.note.id).text, 'Original feedback B');
+    // Cancelled task excluded from active-only default listTasks
+    assert.deepEqual((await listTasks(docPath)).tasks, []);
+
+    // 4. HTTP POST /api/task/cancel on a PENDING task also cancels & reverts linked notes + emits SSE
+    const sub2 = await submitNotes(docPath, { sessionId: srv.sessionId });
+    events.length = 0;
+    const cancelPending = await postJson(srv.baseUrl, '/api/task/cancel', { ...auth, task_id: sub2.task.id });
+    assert.equal(cancelPending.status, 200);
+    assert.equal(cancelPending.data.ok, true);
+    assert.equal(cancelPending.data.task.status, 'cancelled');
+    assert.ok(cancelPending.data.task.cancelled_at);
+    const dCan = Date.now() + 800;
+    while (Date.now() < dCan && !(events.some((e) => e.event === 'tasks_updated') && events.some((e) => e.event === 'notes_updated'))) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(events.some((e) => e.event === 'tasks_updated'));
+    assert.ok(events.some((e) => e.event === 'notes_updated'));
+    assert.ok((await listNotes(docPath)).notes.every((n) => n.status === 'draft' && n.task_id === null));
+
+    // 5. Validation errors: missing id (400 task_id), nonexistent (400 task_missing), cancelling already cancelled/completed (409 task_state)
+    const badId = await postJson(srv.baseUrl, '/api/task/cancel', { ...auth });
+    assert.equal(badId.status, 400);
+    assert.equal(badId.data.code, 'task_id');
+
+    const badMissing = await postJson(srv.baseUrl, '/api/task/release', { ...auth, task_id: 't_missing' });
+    assert.equal(badMissing.status, 400);
+    assert.equal(badMissing.data.code, 'task_missing');
+
+    const cancelAgain = await postJson(srv.baseUrl, '/api/task/cancel', { ...auth, task_id: sub2.task.id });
+    assert.equal(cancelAgain.status, 409);
+    assert.equal(cancelAgain.data.code, 'task_state');
+
+    controller.abort();
+    await pump.catch(() => {});
+  } finally {
+    await srv.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('property (P14 / CE-9 / CE-15): stateful model-based test of notes, tasks, and atomic sync suggestion_ops transitions', async () => {
   const cmdGen = gen.oneOf(
     gen.word({ minLength: 3, maxLength: 10, alphabet: ALPHABETS.lower }).map((w) => ({ type: 'addNote', text: `note-${w}` })),
@@ -514,6 +666,8 @@ test('property (P14 / CE-9 / CE-15): stateful model-based test of notes, tasks, 
     gen.int(0, 4).map((idx) => ({ type: 'deleteNote', idx })),
     gen.constant({ type: 'submitNotes' }),
     gen.constant({ type: 'takeTask' }),
+    gen.int(0, 3).map((idx) => ({ type: 'releaseTask', idx })),
+    gen.int(0, 3).map((idx) => ({ type: 'cancelTask', idx })),
     gen.int(0, 3).map((idx) => ({ type: 'completeTask', idx })),
     gen.record({
       idx: gen.int(0, 1),
@@ -531,8 +685,8 @@ test('property (P14 / CE-9 / CE-15): stateful model-based test of notes, tasks, 
         const { dir, docPath } = makeTempDoc(initial);
         const snap = await openDocumentSnapshot(docPath);
         await pushSuggestions(docPath, [
-          { id: 'sm_s0', kind: 'replace', source: 'agent', anchor: { exact: 'token0' }, replacement: 'fixed0', reason: 'r0' },
-          { id: 'sm_s1', kind: 'replace', source: 'agent', anchor: { exact: 'token1' }, replacement: 'fixed1', reason: 'r1' },
+          { id: 'sm_s0', kind: 'replace', source: 'agent', exact: 'token0', replacement: 'fixed0', reason: 'r0' },
+          { id: 'sm_s1', kind: 'replace', source: 'agent', exact: 'token1', replacement: 'fixed1', reason: 'r1' },
         ]);
         return {
           dir,
@@ -643,6 +797,37 @@ test('property (P14 / CE-9 / CE-15): stateful model-based test of notes, tasks, 
           return;
         }
 
+        if (cmd.type === 'releaseTask') {
+          const claimedTasks = state.tasks.filter((t) => t.status === 'claimed');
+          if (claimedTasks.length === 0) return;
+          const targetTask = claimedTasks[cmd.idx % claimedTasks.length];
+          const res = await releaseTask(state.docPath, { task_id: targetTask.id });
+          assert.equal(res.ok, true);
+          assert.equal(res.task.status, 'pending');
+          assert.equal(res.task.claimed_at, null);
+          targetTask.status = 'pending';
+          return;
+        }
+
+        if (cmd.type === 'cancelTask') {
+          const active = state.tasks.filter((t) => t.status === 'claimed' || t.status === 'pending');
+          if (active.length === 0) return;
+          const targetTask = active[cmd.idx % active.length];
+          const res = await cancelTask(state.docPath, { task_id: targetTask.id });
+          assert.equal(res.ok, true);
+          assert.equal(res.task.status, 'cancelled');
+          assert.ok(res.task.cancelled_at);
+          targetTask.status = 'cancelled';
+          targetTask.cancelledByValve = true;
+          for (const n of state.notes) {
+            if (n.task_id === targetTask.id && n.status === 'submitted') {
+              n.status = 'draft';
+              n.task_id = null;
+            }
+          }
+          return;
+        }
+
         if (cmd.type === 'completeTask') {
           const active = state.tasks.filter((t) => t.status === 'claimed' || t.status === 'pending');
           if (active.length === 0) return;
@@ -687,7 +872,7 @@ test('property (P14 / CE-9 / CE-15): stateful model-based test of notes, tasks, 
           'Disk notes.json must match reference model in IDs, order, text, status, and task_id',
         );
 
-        const actualTasks = (await listTasks(state.docPath)).tasks;
+        const actualTasks = (await listTasks(state.docPath, { includeAll: true })).tasks;
         assert.equal(actualTasks.length, state.tasks.length);
         for (const expectedTask of state.tasks) {
           const actual = actualTasks.find((t) => t.id === expectedTask.id);
@@ -702,7 +887,7 @@ test('property (P14 / CE-9 / CE-15): stateful model-based test of notes, tasks, 
               assert.equal(item.text, note.text, 'Pending task item text must stay synced with updated note text');
             }
           }
-          if (expectedTask.status === 'cancelled') {
+          if (expectedTask.status === 'cancelled' && !expectedTask.cancelledByValve) {
             assert.equal(actual.items.length, 0);
           }
         }
@@ -722,7 +907,7 @@ test('property (P14 / CE-9 / CE-15): stateful model-based test of notes, tasks, 
   );
 });
 
-test('AppTransport exposes note_update route and noteUpdate() across both local HTTP and DSH sidebar modes', async () => {
+test('AppTransport exposes note_update, task_release, and task_cancel routes/methods across both local HTTP and DSH sidebar modes', async () => {
   const { runInNewContext } = await import('node:vm');
   const { fileURLToPath } = await import('node:url');
   const transportPath = fileURLToPath(new URL('../assets/app-transport.js', import.meta.url));
@@ -741,12 +926,24 @@ test('AppTransport exposes note_update route and noteUpdate() across both local 
   localSandbox.globalThis = localSandbox;
   runInNewContext(transportSrc, localSandbox);
   assert.equal(localSandbox.AppTransport.ROUTES.note_update, '/api/note/update');
+  assert.equal(localSandbox.AppTransport.ROUTES.task_release, '/api/task/release');
+  assert.equal(localSandbox.AppTransport.ROUTES.task_cancel, '/api/task/cancel');
   const localT = await localSandbox.AppTransport.connect();
   assert.equal(typeof localT.noteUpdate, 'function');
+  assert.equal(typeof localT.releaseTask, 'function');
+  assert.equal(typeof localT.cancelTask, 'function');
   const localRes = await localT.noteUpdate({ id: 'n1', text: 'updated' });
   assert.equal(localRes.ok, true);
   assert.equal(localCalls[0].url, '/api/note/update');
   assert.deepEqual(JSON.parse(localCalls[0].init.body), { id: 'n1', text: 'updated' });
+
+  await localT.releaseTask({ task_id: 't1' });
+  assert.equal(localCalls[1].url, '/api/task/release');
+  assert.deepEqual(JSON.parse(localCalls[1].init.body), { task_id: 't1' });
+
+  await localT.cancelTask({ task_id: 't2' });
+  assert.equal(localCalls[2].url, '/api/task/cancel');
+  assert.deepEqual(JSON.parse(localCalls[2].init.body), { task_id: 't2' });
 
   // Sidebar transport
   const sidebarCalls = [];
@@ -771,7 +968,15 @@ test('AppTransport exposes note_update route and noteUpdate() across both local 
   runInNewContext(transportSrc, sidebarSandbox);
   const sidebarT = await sidebarSandbox.AppTransport.connect();
   assert.equal(typeof sidebarT.noteUpdate, 'function');
+  assert.equal(typeof sidebarT.releaseTask, 'function');
+  assert.equal(typeof sidebarT.cancelTask, 'function');
   const sidebarRes = await sidebarT.noteUpdate({ id: 'n1', text: 'sidebar-updated' });
   assert.equal(sidebarRes.ok, true);
   assert.deepEqual(JSON.parse(JSON.stringify(sidebarCalls[0])), { route: 'note_update', body: { id: 'n1', text: 'sidebar-updated' } });
+
+  await sidebarT.releaseTask({ task_id: 't1' });
+  assert.deepEqual(JSON.parse(JSON.stringify(sidebarCalls[1])), { route: 'task_release', body: { task_id: 't1' } });
+
+  await sidebarT.cancelTask({ task_id: 't2' });
+  assert.deepEqual(JSON.parse(JSON.stringify(sidebarCalls[2])), { route: 'task_cancel', body: { task_id: 't2' } });
 });

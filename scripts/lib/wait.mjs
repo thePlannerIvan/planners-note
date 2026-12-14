@@ -1,13 +1,16 @@
 /**
  * Event-driven background waiter (`fs.watch` on sidecar state dir + 5s lock-free fallback).
  * - Writes Waiter Presence (`presence.json`) ONCE on start and clears ONCE on exit.
- * - ZERO periodic heartbeat disk writes (`lease.json` is never touched while waiting).
- * - Exits cleanly on task arrival (including adopted offline unbound tasks),
- *   session takeover (`superseded`), timeout, or SIGINT/SIGTERM.
+ * - ZERO periodic disk writes (`lease.json` is never touched while waiting).
+ * - On startup before blocking on `fs.watch`, immediately surfaces any unfinished `claimed`
+ *   task owned by the caller's bound `session_id` (`resumed: true`).
+ * - On task arrival (including adopted offline unbound tasks), atomically claims
+ *   `pending -> claimed` inside the document write lock (`resumed: false`).
+ * - Exits cleanly on task claim/resume, session takeover (`superseded`), timeout, or SIGINT/SIGTERM.
  */
-import { existsSync, mkdirSync, realpathSync, statSync, watch } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { readJsonSafe, stateDirFor } from './doc-io.mjs';
+import { readJsonSafe, stateDirFor, watchDir } from './doc-io.mjs';
 import {
   acquireLease,
   leasePathFor,
@@ -16,10 +19,11 @@ import {
   resolveAmbientSession,
 } from './lease.mjs';
 import {
-  consumePendingWaiterTask,
+  claimNextWaiterTask,
+  isResumableClaimedTaskForSession,
   isTaskEligibleForSession,
-  tasksPathFor,
-} from './review-queue.mjs';
+  queuePathFor,
+} from './collab-queue.mjs';
 
 export const DEFAULT_FALLBACK_POLL_MS = 5000;
 
@@ -29,7 +33,6 @@ export async function waitForTask({
   bindToken = null,
   timeoutMs = null,
   fallbackMs = DEFAULT_FALLBACK_POLL_MS,
-  ttlMs: _legacyTtlMs = null,
   runtime = null,
   signal = null,
 } = {}) {
@@ -79,7 +82,118 @@ export async function waitForTask({
   const sdir = stateDirFor(file);
   mkdirSync(sdir, { recursive: true });
   const leaseFile = leasePathFor(file);
-  const tasksFile = tasksPathFor(file);
+  const queueFile = queuePathFor(file);
+
+  const releasePresence = async () => {
+    if (unboundMode) return;
+    try {
+      await releaseWaiter(file, {
+        sessionId: activeSessionId,
+        bindToken: activeBindToken,
+        ownerPid: process.pid,
+      });
+    } catch {
+      /* ignore cleanup failure */
+    }
+  };
+
+  const checkSuperseded = async () => {
+    const fastLease = readJsonSafe(leaseFile, null);
+    if (unboundMode) {
+      const takenOver = Boolean(
+        fastLease
+        && fastLease.status !== 'superseded'
+        && ((fastLease.require_token !== false && Boolean(fastLease.bind_token)) || fastLease.runtime === 'dsh'),
+      );
+      if (takenOver) {
+        return {
+          ok: true,
+          event: 'superseded',
+          session_id: null,
+          taken_by: fastLease.session_id ?? null,
+        };
+      }
+      return null;
+    }
+    const stillActiveOwner = Boolean(
+      fastLease
+      && fastLease.session_id === activeSessionId
+      && fastLease.bind_token === activeBindToken
+      && fastLease.status !== 'superseded',
+    );
+    if (!stillActiveOwner) {
+      const view = await readLease(file, { sessionId: activeSessionId, bindToken: activeBindToken });
+      if (view.status === 'superseded') {
+        return {
+          ok: true,
+          event: 'superseded',
+          session_id: activeSessionId,
+          taken_by: view.taken_by ?? null,
+        };
+      }
+    }
+    return null;
+  };
+
+  const tryClaimCandidate = async ({ allowResume }) => {
+    let hasCandidateTask = false;
+    if (existsSync(queueFile)) {
+      const rawQueue = readJsonSafe(queueFile, null);
+      if (!rawQueue) {
+        hasCandidateTask = true;
+      } else if (Array.isArray(rawQueue.tasks)) {
+        hasCandidateTask = rawQueue.tasks.some(
+          (t) => (allowResume && isResumableClaimedTaskForSession(t, activeSessionId))
+            || isTaskEligibleForSession(t, activeSessionId),
+        );
+      }
+    }
+    if (!hasCandidateTask) return null;
+    const claimed = await claimNextWaiterTask(file, {
+      sessionId: activeSessionId,
+      bindToken: activeBindToken,
+      allowResume,
+      enforceLease: true,
+    });
+    if (claimed?.superseded) {
+      return {
+        superseded: true,
+        payload: {
+          ok: true,
+          event: 'superseded',
+          session_id: activeSessionId,
+          taken_by: claimed.taken_by ?? null,
+        },
+      };
+    }
+    return claimed?.task ? claimed : null;
+  };
+
+  if (signal?.aborted) {
+    await releasePresence();
+    return { ok: true, event: 'aborted', session_id: activeSessionId };
+  }
+
+  // Startup check BEFORE blocking on fs.watch:
+  // Immediately surface any unfinished same-session `claimed` task (`resumed: true`) or pre-existing eligible `pending` task (`resumed: false`).
+  try {
+    const sup = await checkSuperseded();
+    if (sup) return sup;
+    const initial = await tryClaimCandidate({ allowResume: true });
+    if (initial?.superseded) return initial.payload;
+    if (initial) {
+      await releasePresence();
+      return {
+        ok: true,
+        event: 'task',
+        resumed: Boolean(initial.resumed),
+        session_id: activeSessionId,
+        task: initial.task,
+      };
+    }
+  } catch {
+    /* transient read error retried once watcher starts */
+  }
 
   return new Promise((done) => {
     let finished = false;
@@ -103,16 +217,8 @@ export async function waitForTask({
       process.off('SIGTERM', onSig);
       if (signal) signal.removeEventListener('abort', onAbort);
 
-      if (release && !unboundMode) {
-        try {
-          await releaseWaiter(file, {
-            sessionId: activeSessionId,
-            bindToken: activeBindToken,
-            ownerPid: process.pid,
-          });
-        } catch {
-          /* ignore cleanup failure */
-        }
+      if (release) {
+        await releasePresence();
       }
       done(payload);
     };
@@ -129,69 +235,26 @@ export async function waitForTask({
           recheckQueued = false;
           if (finished) return;
 
-          // Lock-free fast pre-check on lease ownership (POSIX atomic rename safe)
-          const fastLease = readJsonSafe(leaseFile, null);
-          if (unboundMode) {
-            const takenOver = Boolean(
-              fastLease
-              && fastLease.status !== 'superseded'
-              && ((fastLease.require_token !== false && Boolean(fastLease.bind_token)) || fastLease.runtime === 'dsh'),
-            );
-            if (takenOver) {
-              await finish({
-                ok: true,
-                event: 'superseded',
-                session_id: null,
-                taken_by: fastLease.session_id ?? null,
-              }, { release: false });
-              return;
-            }
-          } else {
-            const stillActiveOwner = Boolean(
-              fastLease
-              && fastLease.session_id === activeSessionId
-              && fastLease.bind_token === activeBindToken
-              && fastLease.status !== 'superseded',
-            );
-            if (!stillActiveOwner) {
-              const view = await readLease(file, { sessionId: activeSessionId, bindToken: activeBindToken });
-              if (view.status === 'superseded') {
-                await finish({
-                  ok: true,
-                  event: 'superseded',
-                  session_id: activeSessionId,
-                  taken_by: view.taken_by ?? null,
-                }, { release: false });
-                return;
-              }
-            }
+          const sup = await checkSuperseded();
+          if (sup) {
+            await finish(sup, { release: false });
+            return;
           }
 
-          // Lock-free fast pre-check on pending eligible tasks before taking write lock
-          let hasCandidateTask = false;
-          if (existsSync(tasksFile)) {
-            const rawTasks = readJsonSafe(tasksFile, null);
-            if (!rawTasks) {
-              hasCandidateTask = true;
-            } else if (Array.isArray(rawTasks.tasks)) {
-              hasCandidateTask = rawTasks.tasks.some(
-                (t) => !t.acked_by_waiter && isTaskEligibleForSession(t, activeSessionId),
-              );
-            }
+          const claimed = await tryClaimCandidate({ allowResume: false });
+          if (claimed?.superseded) {
+            await finish(claimed.payload, { release: false });
+            return;
           }
-          if (hasCandidateTask) {
-            const task = await consumePendingWaiterTask(file, {
-              sessionId: activeSessionId,
-            });
-            if (task) {
-              await finish({
-                ok: true,
-                event: 'task',
-                session_id: activeSessionId,
-                task,
-              }, { release: true });
-              return;
-            }
+          if (claimed) {
+            await finish({
+              ok: true,
+              event: 'task',
+              resumed: false,
+              session_id: activeSessionId,
+              task: claimed.task,
+            }, { release: true });
+            return;
           }
         } while (recheckQueued && !finished);
       } catch {
@@ -224,8 +287,8 @@ export async function waitForTask({
       signal.addEventListener('abort', onAbort, { once: true });
     }
 
-    const WATCHED_WAIT_FILES = ['tasks.json', 'lease.json', 'lease-history.json'];
-    watcher = watch(sdir, (_ev, filename) => {
+    const WATCHED_WAIT_FILES = ['queue.json', 'lease.json', 'lease-history.json'];
+    watcher = watchDir(sdir, (_ev, filename) => {
       if (finished) return;
       if (!filename || WATCHED_WAIT_FILES.some((name) => filename === name || filename.startsWith(`${name}.`))) {
         scheduleCheck();

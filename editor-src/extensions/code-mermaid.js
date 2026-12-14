@@ -155,56 +155,219 @@ function createCodeHighlightPlugin(nodeName = 'codeBlock') {
   });
 }
 
-// ── On-Demand Mermaid Engine Loader (Singleton Promise) ──
+// ── On-Demand Mermaid Engine Loader (Singleton Promise: Local HTTP or Command-Channel Blob) ──
 
 let mermaidLoadPromise = null;
+let activeMermaidBundleFetcher = null;
 
-export function isOfflineMermaidOmitted() {
-  if (typeof document !== 'undefined') {
-    const meta = document.querySelector?.('meta[name="planners-note-mermaid"]');
-    if (meta?.getAttribute('content') === 'omitted') return true;
-  }
-  if (typeof globalThis.ReviewBridge !== 'undefined') return true;
-  if (typeof location !== 'undefined' && location.protocol && !/^https?:$/i.test(location.protocol)) {
-    return true;
-  }
-  return false;
+export function setMermaidBundleFetcher(fetcher) {
+  activeMermaidBundleFetcher = typeof fetcher === 'function' ? fetcher : null;
 }
 
-export function loadMermaidEngine() {
+export function getMermaidBundleFetcher() {
+  return activeMermaidBundleFetcher;
+}
+
+function base64ToUint8Array(b64) {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function gunzipUint8Array(compressed) {
+  const ds = new DecompressionStream('gzip');
+  const writer = ds.writable.getWriter();
+  const writePromise = (async () => {
+    try {
+      await writer.write(compressed);
+      await writer.close();
+    } catch (err) {
+      try { await writer.abort(err); } catch { /* ignore */ }
+      throw err;
+    }
+  })();
+  const readPromise = (async () => {
+    const reader = ds.readable.getReader();
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      total += value.byteLength;
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
+  })();
+  const [, bytes] = await Promise.all([writePromise, readPromise]);
+  return bytes;
+}
+
+async function fetchUtf8ChunkParts(fetcher, firstReceipt = null) {
+  const first = firstReceipt ?? await fetcher({ encoding: 'utf8-chunk', chunk_index: 0 });
+  if (!first?.ok || first.encoding !== 'utf8-chunk' || typeof first.data !== 'string') {
+    return null;
+  }
+  const totalChunks = Number(first.total_chunks);
+  if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 64) {
+    return null;
+  }
+  const parts = [first.data];
+  const expectedSha = typeof first.sha256 === 'string' ? first.sha256 : '';
+  const chunkSize = Number.isInteger(first.chunk_size) && first.chunk_size > 0 ? first.chunk_size : undefined;
+  const startNext = Number.isInteger(first.chunk_index) ? first.chunk_index + 1 : 1;
+  for (let idx = startNext; idx < totalChunks; idx += 1) {
+    const req = chunkSize
+      ? { encoding: 'utf8-chunk', chunk_index: idx, chunk_size: chunkSize }
+      : { encoding: 'utf8-chunk', chunk_index: idx };
+    const next = await fetcher(req);
+    if (!next?.ok || next.encoding !== 'utf8-chunk' || typeof next.data !== 'string') {
+      return null;
+    }
+    if (expectedSha && next.sha256 && next.sha256 !== expectedSha) {
+      return null;
+    }
+    parts.push(next.data);
+  }
+  return parts;
+}
+
+async function fetchMermaidBlobParts(fetcher) {
+  const canDecompressGzip = typeof globalThis.DecompressionStream === 'function'
+    && typeof globalThis.atob === 'function';
+
+  if (canDecompressGzip) {
+    const first = await fetcher({ encoding: 'gzip-base64' });
+    if (!first?.ok) return null;
+    if (first.encoding === 'gzip-base64' && typeof first.data === 'string') {
+      try {
+        const compressed = base64ToUint8Array(first.data);
+        const inflated = await gunzipUint8Array(compressed);
+        return [inflated];
+      } catch {
+        // Fall back cleanly to bounded UTF-8 chunks if runtime DecompressionStream rejects gzip
+        return fetchUtf8ChunkParts(fetcher);
+      }
+    }
+    if (first.encoding === 'utf8-chunk') {
+      return fetchUtf8ChunkParts(fetcher, first);
+    }
+    return null;
+  }
+
+  return fetchUtf8ChunkParts(fetcher);
+}
+
+function executeMermaidBlobScript(blobParts) {
+  return new Promise((resolve) => {
+    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function' || typeof Blob === 'undefined') {
+      resolve(null);
+      return;
+    }
+    let blobUrl = null;
+    try {
+      const blob = new Blob(blobParts, { type: 'text/javascript' });
+      blobUrl = URL.createObjectURL(blob);
+    } catch {
+      resolve(null);
+      return;
+    }
+    const revokeNow = () => {
+      if (!blobUrl) return;
+      const toRevoke = blobUrl;
+      blobUrl = null;
+      try { URL.revokeObjectURL(toRevoke); } catch { /* ignore */ }
+    };
+    const script = document.createElement('script');
+    script.src = blobUrl;
+    script.async = true;
+    script.dataset.plannersMermaidLoader = 'blob';
+    script.onload = () => {
+      revokeNow();
+      const mmd = globalThis.PlannersMermaid;
+      if (mmd && typeof mmd.render === 'function') {
+        resolve(mmd);
+      } else {
+        script.remove();
+        resolve(null);
+      }
+    };
+    script.onerror = () => {
+      revokeNow();
+      script.remove();
+      resolve(null);
+    };
+    try {
+      document.head.append(script);
+    } catch {
+      revokeNow();
+      resolve(null);
+    }
+  });
+}
+
+function loadMermaidViaLocalScript() {
+  if (typeof location !== 'undefined' && location.protocol && !/^https?:$/i.test(location.protocol)) {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    const existing = document.querySelector?.('script[data-planners-mermaid-loader="http"]');
+    if (existing) {
+      existing.addEventListener('load', () => resolve(globalThis.PlannersMermaid ?? null), { once: true });
+      existing.addEventListener('error', () => resolve(null), { once: true });
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = '/mermaid.bundle.js';
+    script.async = true;
+    script.dataset.plannersMermaidLoader = 'http';
+    script.onload = () => {
+      const mmd = globalThis.PlannersMermaid;
+      resolve(mmd && typeof mmd.render === 'function' ? mmd : null);
+    };
+    script.onerror = () => {
+      script.remove();
+      resolve(null);
+    };
+    document.head.append(script);
+  });
+}
+
+export function loadMermaidEngine({ fetchMermaidBundle = null } = {}) {
   if (globalThis.PlannersMermaid && typeof globalThis.PlannersMermaid.render === 'function') {
     return Promise.resolve(globalThis.PlannersMermaid);
   }
-  if (isOfflineMermaidOmitted() || typeof document === 'undefined' || !document.head) {
+  if (typeof document === 'undefined' || !document.head) {
     return Promise.resolve(null);
   }
+  const fetcher = typeof fetchMermaidBundle === 'function' ? fetchMermaidBundle : activeMermaidBundleFetcher;
   if (!mermaidLoadPromise) {
-    mermaidLoadPromise = new Promise((resolve) => {
-      const existing = document.querySelector('script[data-planners-mermaid-loader]');
-      if (existing) {
-        existing.addEventListener('load', () => resolve(globalThis.PlannersMermaid ?? null), { once: true });
-        existing.addEventListener('error', () => { mermaidLoadPromise = null; resolve(null); }, { once: true });
-        return;
-      }
-      const script = document.createElement('script');
-      script.src = '/mermaid.bundle.js';
-      script.async = true;
-      script.dataset.plannersMermaidLoader = '1';
-      script.onload = () => {
-        const mmd = globalThis.PlannersMermaid;
-        if (mmd && typeof mmd.render === 'function') {
-          resolve(mmd);
-        } else {
-          mermaidLoadPromise = null;
-          resolve(null);
+    const run = (async () => {
+      try {
+        if (fetcher) {
+          const parts = await fetchMermaidBlobParts(fetcher);
+          if (!parts) return null;
+          return await executeMermaidBlobScript(parts);
         }
-      };
-      script.onerror = () => {
-        script.remove();
-        mermaidLoadPromise = null;
-        resolve(null);
-      };
-      document.head.append(script);
+        return await loadMermaidViaLocalScript();
+      } catch {
+        return null;
+      }
+    })();
+    mermaidLoadPromise = run.then((mmd) => {
+      mermaidLoadPromise = null;
+      if (!mmd || typeof mmd.render !== 'function') {
+        return null;
+      }
+      return mmd;
     });
   }
   return mermaidLoadPromise;
@@ -217,16 +380,16 @@ export function isDarkThemeActive() {
   return Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches);
 }
 
-export function createMermaidReloadFallback(ownerDoc = document, { compact = false } = {}) {
+export function createMermaidRetryFallback(ownerDoc = document, { compact = false, onRetry = null } = {}) {
   const box = ownerDoc.createElement('div');
   box.className = compact ? 'pm-mermaid-fallback is-compact' : 'pm-mermaid-fallback';
   const msg = ownerDoc.createElement('span');
   msg.className = 'pm-mermaid-fallback-text';
-  msg.textContent = compact ? '当前审阅面未内置图表引擎' : '当前离线审阅面未内置图表引擎，源码可直接编辑';
+  msg.textContent = compact ? '图表引擎加载失败' : '图表引擎加载失败，源码可直接编辑';
   const btn = ownerDoc.createElement('button');
   btn.type = 'button';
-  btn.className = 'pm-mermaid-reload-btn';
-  btn.textContent = '重载页面以渲染图表';
+  btn.className = 'pm-mermaid-retry-btn';
+  btn.textContent = '重试加载';
   btn.addEventListener('mousedown', (e) => {
     e.preventDefault();
     e.stopPropagation();
@@ -234,7 +397,7 @@ export function createMermaidReloadFallback(ownerDoc = document, { compact = fal
   btn.addEventListener('click', (e) => {
     e.preventDefault();
     e.stopPropagation();
-    globalThis.location?.reload?.();
+    if (typeof onRetry === 'function') onRetry();
   });
   box.append(msg, btn);
   return box;
@@ -351,9 +514,10 @@ export function createCodeMermaidExtension() {
           const mySeq = renderSeq;
           let mmd = globalThis.PlannersMermaid;
           if (!mmd || typeof mmd.render !== 'function') {
-            if (!isOfflineMermaidOmitted()) {
-              mermaidStage.innerHTML = '<div class="pm-mermaid-loading">正在加载图表引擎…</div>';
-            }
+            mermaidUnavailable = false;
+            syncLangUI();
+            mermaidStage.classList.remove('is-error');
+            mermaidStage.innerHTML = '<div class="pm-mermaid-loading">正在加载图表引擎…</div>';
             mmd = await loadMermaidEngine();
             if (mySeq !== renderSeq || !wrap.isConnected) return;
           }
@@ -361,7 +525,9 @@ export function createCodeMermaidExtension() {
             mermaidUnavailable = true;
             syncLangUI();
             mermaidStage.classList.remove('is-error');
-            mermaidStage.replaceChildren(createMermaidReloadFallback(document));
+            mermaidStage.replaceChildren(createMermaidRetryFallback(document, {
+              onRetry: () => { void renderMermaidDiagram(); },
+            }));
             return;
           }
           mermaidUnavailable = false;
@@ -475,7 +641,7 @@ export function createCodeMermaidExtension() {
             return event.target === langSelect
               || copyBtn.contains(event.target)
               || mermaidToggleBtn.contains(event.target)
-              || Boolean(event.target?.closest?.('.pm-mermaid-reload-btn'));
+              || Boolean(event.target?.closest?.('.pm-mermaid-retry-btn'));
           },
           ignoreMutation(mutation) {
             return !code.contains(mutation.target);

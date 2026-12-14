@@ -62,7 +62,7 @@ import {
   suggestionsPluginKey,
 } from './extensions/ai-suggestions.js';
 import { createCalloutExtension, createCollapsibleQuotePlugin } from './extensions/callout.js';
-import { createCodeMermaidExtension } from './extensions/code-mermaid.js';
+import { createCodeMermaidExtension, getMermaidBundleFetcher, setMermaidBundleFetcher } from './extensions/code-mermaid.js';
 import { BlockUidExtension, createNaturalKeyboardExtension } from './extensions/core-nodes.js';
 import { createDocImageExtension } from './extensions/doc-image.js';
 import { FrontmatterNode } from './extensions/frontmatter.js';
@@ -845,6 +845,9 @@ export function createEditor({
 
   let prevOutlineSignature = '';
 
+  const mermaidFetcher = typeof transport?.mermaidBundle === 'function' ? transport.mermaidBundle : null;
+  setMermaidBundleFetcher(mermaidFetcher);
+
   const editor = new Editor({
     element: wysiwygMount,
     content: initialParsed.doc,
@@ -1245,6 +1248,9 @@ export function createEditor({
       linkPopover.destroy();
       tableToolbar.destroy();
       searchCtrl.destroy();
+      if (mermaidFetcher && getMermaidBundleFetcher() === mermaidFetcher) {
+        setMermaidBundleFetcher(null);
+      }
       editor.destroy();
       host.remove();
     },

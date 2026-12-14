@@ -220,21 +220,21 @@ test('regression (Fix #5b): listVersions is lock-free, returns defensive clones 
   }
 });
 
-test('regression (Fix #6): archiveVersion auto-migrates legacy inline JSON, standalone .md, and index.json snapshots into CAS blobs + slim metadata', () => {
-  const { dir, docPath } = makeTempDoc('legacy-migrate.md');
+test('history operates solely on canonical CAS slim metadata without migrating or reading 3-gen legacy formats', () => {
+  const { dir, docPath } = makeTempDoc('legacy-purged.md');
   try {
     const hdir = historyDirFor(docPath);
     mkdirSync(hdir, { recursive: true });
 
-    // 1. Legacy inline <id>.json (large raw payload embedded inline, no CAS blob)
-    const inlineRaw = `# Legacy Inline\n\n${'Inline legacy text. '.repeat(200)}\n`;
+    // 1. Retired legacy inline <id>.json (embedded raw, no CAS blob)
+    const inlineRaw = '# Legacy Inline\n\nStored inline.\n';
     const inlineSha = sha256(inlineRaw);
     const inlineId = `2026-01-01T00-00-00-000Z-0000-${inlineSha.slice(0, 8)}-aa11bb`;
     writeFileSync(
       join(hdir, `${inlineId}.json`),
       JSON.stringify({
         contract: HISTORY_CONTRACT,
-        doc: 'legacy-migrate.md',
+        doc: 'legacy-purged.md',
         sha256: inlineSha,
         bytes: Buffer.byteLength(inlineRaw),
         operation: 'legacy_sync',
@@ -244,87 +244,51 @@ test('regression (Fix #6): archiveVersion auto-migrates legacy inline JSON, stan
       'utf8',
     );
 
-    // 2. Legacy standalone <id>.md (no JSON, no CAS blob)
+    // 2. Retired legacy standalone <id>.md
     const mdRaw = '# Legacy Standalone\n\nPlain markdown history file.\n';
     const mdSha = sha256(mdRaw);
     const mdId = `2026-01-02T00-00-00-000Z-0000-${mdSha.slice(0, 8)}-cc22dd`;
     writeFileSync(join(hdir, `${mdId}.md`), mdRaw, 'utf8');
 
-    // 3. Legacy history/index.json pointing to standard & non-standard legacy IDs
+    // 3. Retired legacy history/index.json + non-standard custom ID
     const idxRaw = '# Legacy Indexed\n\nReferenced by index.json.\n';
     const idxSha = sha256(idxRaw);
     const idxId = `2026-01-03T00-00-00-000Z-0000-${idxSha.slice(0, 8)}-ee33ff`;
     writeFileSync(join(hdir, `${idxId}.md`), idxRaw, 'utf8');
-
-    const customRaw = '# Legacy Custom ID\n\nCustom ID snapshot.\n';
-    const customSha = sha256(customRaw);
     const customId = 'legacy-snap-001';
-    writeFileSync(join(hdir, `${customId}.md`), customRaw, 'utf8');
-
+    writeFileSync(join(hdir, `${customId}.md`), '# Custom\n', 'utf8');
     writeFileSync(
       join(hdir, 'index.json'),
       JSON.stringify({
         contract: HISTORY_CONTRACT,
         versions: [
-          {
-            id: idxId,
-            sha256: idxSha,
-            bytes: Buffer.byteLength(idxRaw),
-            operation: 'legacy_index',
-            archived_at: '2026-01-03T00:00:00.000Z',
-            file: `${idxId}.md`,
-          },
-          {
-            id: customId,
-            sha256: customSha,
-            bytes: Buffer.byteLength(customRaw),
-            operation: 'legacy_custom',
-            archived_at: '2026-01-04T00:00:00.000Z',
-            file: `${customId}.md`,
-          },
+          { id: idxId, sha256: idxSha, bytes: Buffer.byteLength(idxRaw), file: `${idxId}.md` },
+          { id: customId, sha256: sha256('# Custom\n'), bytes: 9, file: `${customId}.md` },
         ],
       }),
       'utf8',
     );
 
-    // Before next write: no CAS blobs exist yet
-    assert.equal(hasBlob(docPath, inlineSha), false);
-    assert.equal(hasBlob(docPath, mdSha), false);
-    assert.equal(hasBlob(docPath, idxSha), false);
-    assert.equal(hasBlob(docPath, customSha), false);
-
-    // Trigger next archiveVersion -> auto-migrates all legacy snapshots into CAS + slim JSON!
+    // Archiving a new canonical CAS snapshot must NOT migrate any legacy artifacts into CAS
     const nextMeta = archiveVersion(docPath, { raw: '# Fresh CAS\n\nNew write.\n', operation: 'sync' });
-
-    // All legacy blobs now live in CAS
-    assert.equal(hasBlob(docPath, inlineSha), true, 'inline JSON raw must be migrated to CAS blob');
-    assert.equal(hasBlob(docPath, mdSha), true, 'standalone .md must be migrated to CAS blob');
-    assert.equal(hasBlob(docPath, idxSha), true, 'index.json entry must be migrated to CAS blob');
-    assert.equal(hasBlob(docPath, customSha), true, 'custom index.json entry must be migrated to CAS blob');
     assert.equal(hasBlob(docPath, nextMeta.sha256), true);
+    assert.equal(hasBlob(docPath, inlineSha), false, 'must NOT migrate legacy inline JSON into CAS');
+    assert.equal(hasBlob(docPath, mdSha), false, 'must NOT migrate legacy standalone .md into CAS');
+    assert.equal(hasBlob(docPath, idxSha), false, 'must NOT migrate legacy index.json entries into CAS');
 
-    // Redundant legacy inline payload & legacy .md / index.json files are cleaned up
-    const migratedInline = JSON.parse(readFileSync(join(hdir, `${inlineId}.json`), 'utf8'));
-    assert.equal('raw' in migratedInline, false, 'Migrated inline JSON must strip raw field');
-    assert.equal(migratedInline.sha256, inlineSha);
-    assert.equal(migratedInline.archived_at, '2026-01-01T00:00:00.000Z');
-    assert.equal(migratedInline.operation, 'legacy_sync');
-
-    const remainingFiles = readdirSync(hdir);
-    assert.equal(remainingFiles.includes('index.json'), false, 'Fully migrated legacy index.json should be cleaned up');
-    assert.equal(remainingFiles.some((f) => f.endsWith('.md')), false, 'Migrated legacy .md files should be cleaned up');
-
-    // All 5 versions remain readable via listVersions & readVersion (by id and 6-char hash prefix)
+    // Only canonical CAS version is listed; invalid inline JSON is flagged as corrupt error; .md/index.json ignored
     const listed = listVersions(docPath);
-    assert.equal(listed.errors.length, 0, `Unexpected errors: ${JSON.stringify(listed.errors)}`);
-    assert.equal(listed.versions.length, 5);
-    assert.equal(readVersion(docPath, inlineId).raw, inlineRaw);
-    assert.equal(readVersion(docPath, inlineSha.slice(0, 6)).raw, inlineRaw);
-    assert.equal(readVersion(docPath, mdId).raw, mdRaw);
-    assert.equal(readVersion(docPath, mdSha.slice(0, 6)).raw, mdRaw);
-    assert.equal(readVersion(docPath, idxId).raw, idxRaw);
-    assert.equal(readVersion(docPath, customId).raw, customRaw);
-    assert.equal(readVersion(docPath, customSha.slice(0, 6)).raw, customRaw);
+    assert.deepEqual(listed.versions.map((v) => v.id), [nextMeta.id]);
+    assert.equal(listed.errors.length, 1);
+    assert.equal(listed.errors[0].id, inlineId);
+
+    // Canonical version reads cleanly; all legacy formats are rejected
+    assert.equal(readVersion(docPath, nextMeta.id).raw, '# Fresh CAS\n\nNew write.\n');
+    assert.equal(readVersion(docPath, nextMeta.sha256.slice(0, 6)).raw, '# Fresh CAS\n\nNew write.\n');
+    assert.throws(() => readVersion(docPath, inlineId), { code: 'history_corrupt' });
+    assert.throws(() => readVersion(docPath, mdId), { code: 'history_missing' });
+    assert.throws(() => readVersion(docPath, idxId), { code: 'history_missing' });
+    assert.throws(() => readVersion(docPath, customId), { code: 'history_id' });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

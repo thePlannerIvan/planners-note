@@ -7,8 +7,8 @@
  *   (NO 5s fake TTL, NO idle expiration).
  * - Waiter Presence (`presence.json`): live `wait` listener online status.
  *   Written ONLY on real online/offline transitions with OS PID liveness fallback
- *   so crashed waiters honestly report offline without periodic heartbeat disk writes.
- * - All mutating transitions execute inside `withDocLock` so concurrent heartbeats
+ *   so crashed waiters honestly report offline without periodic disk writes.
+ * - All mutating transitions execute inside `withDocLock` so concurrent acquisitions
  *   or releases can never clobber a session takeover.
  */
 import { randomBytes } from 'node:crypto';
@@ -131,7 +131,6 @@ function computeView(lease, presence = null, { isPidAlive: checkPid = isPidAlive
       waiter_online: false,
       waiter: buildOfflineWaiter(presence),
       offline_reason: 'waiter_offline',
-      lease_expires_at: null,
       owner_pid: null,
       acquired_at: null,
       updated_at: null,
@@ -155,7 +154,6 @@ function computeView(lease, presence = null, { isPidAlive: checkPid = isPidAlive
       waiter_online: false,
       waiter: buildOfflineWaiter(presence),
       offline_reason: 'waiter_offline',
-      lease_expires_at: null,
     };
   }
 
@@ -198,7 +196,6 @@ function computeView(lease, presence = null, { isPidAlive: checkPid = isPidAlive
     offline_reason: waiterOnline
       ? null
       : (effectiveStatus === 'superseded' ? 'session_superseded' : 'waiter_offline'),
-    lease_expires_at: null,
   };
 }
 
@@ -268,7 +265,7 @@ function verifyLeaseUnlocked(docPath, {
   return { ok: true, bound: true, lease: computeView(current, presence, { isPidAlive: checkPid }) };
 }
 
-function readLeaseUnlocked(docPath, {
+export function readLeaseUnlocked(docPath, {
   sessionId = null,
   bindToken = null,
   isPidAlive: checkPid = isPidAlive,
@@ -290,7 +287,6 @@ function readLeaseUnlocked(docPath, {
         waiter_online: false,
         waiter: buildOfflineWaiter(null),
         offline_reason: 'session_superseded',
-        lease_expires_at: null,
         updated_at: old.superseded_at,
       };
     }
@@ -307,7 +303,6 @@ function readLeaseUnlocked(docPath, {
         waiter_online: false,
         waiter: buildOfflineWaiter(null),
         offline_reason: 'session_superseded',
-        lease_expires_at: null,
         updated_at: current.updated_at,
       };
     }
@@ -373,9 +368,7 @@ export async function acquireLease(docPath, {
       && Boolean(prev.require_token) === Boolean(requireToken)
       && prev.bind_token === nextBindToken
       && prev.runtime === effectiveRuntime
-      && prev.status === 'active'
-      && !('lease_expires_at' in prev)
-      && !('waiter_active' in prev),
+      && prev.status === 'active',
     );
 
     const lease = ownershipUnchanged
@@ -446,77 +439,6 @@ export async function acquireLease(docPath, {
 
 export async function verifyLease(docPath, options = {}) {
   return withDocLock(docPath, () => verifyLeaseUnlocked(docPath, options));
-}
-
-/**
- * Backward-compatible heartbeat / presence renewal:
- * - Verifies active bound lease ownership (still rejects `session_superseded` / `lease_invalid`).
- * - NEVER writes `lease.json` (Session Lease has no TTL).
- * - For client/read-only heartbeats (`!waiter`): ZERO disk writes.
- * - For waiter presence (`waiter: true`): writes `presence.json` ONLY when transitioning
- *   from offline -> online or switching waiter PID; ZERO disk writes when unchanged.
- */
-export async function renewLease(docPath, {
-  sessionId = null,
-  bindToken = null,
-  ownerPid = null,
-  waiter = false,
-  now = () => Date.now(),
-  isPidAlive: checkPid = isPidAlive,
-} = {}) {
-  return withDocLock(docPath, () => {
-    const verified = verifyLeaseUnlocked(docPath, {
-      sessionId,
-      bindToken,
-      allowUnbound: false,
-      isPidAlive: checkPid,
-    });
-    const { current, presence } = readCurrentPair(docPath);
-
-    if (!waiter) {
-      return {
-        ok: true,
-        changed: false,
-        lease: verified.lease,
-        previous_status: verified.lease.status,
-      };
-    }
-
-    const targetPid = ownerPid ?? presence?.waiter_pid ?? process.pid;
-    const expectedHash = tokenHashOf(current.bind_token);
-    const alreadySamePresence = Boolean(
-      presence?.online === true
-      && presence.session_id === current.session_id
-      && presence.bind_token_hash === expectedHash
-      && presence.waiter_pid === targetPid,
-    );
-    if (alreadySamePresence) {
-      return {
-        ok: true,
-        changed: false,
-        lease: verified.lease,
-        previous_status: verified.lease.status,
-      };
-    }
-
-    const nowIso = new Date(now()).toISOString();
-    const nextPresence = {
-      contract: PRESENCE_CONTRACT,
-      online: true,
-      session_id: current.session_id,
-      bind_token_hash: expectedHash,
-      waiter_pid: targetPid,
-      started_at: nowIso,
-      updated_at: nowIso,
-    };
-    writeJsonAtomic(presencePathFor(docPath), nextPresence);
-    return {
-      ok: true,
-      changed: true,
-      lease: computeView(current, nextPresence, { isPidAlive: checkPid }),
-      previous_status: verified.lease.status,
-    };
-  });
 }
 
 export async function releaseWaiter(docPath, {

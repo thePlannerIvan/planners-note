@@ -180,35 +180,6 @@ export function isFenceClose(lineText, fenceChar, fenceLen) {
   return trimmed.length >= fenceLen;
 }
 
-const INDENTED_MERMAID_FENCE_RE = /^[ \t]*(`{3,}|~{3,})[ \t]*mermaid(?:\s|$)/i;
-
-/**
- * Detect whether raw Markdown text (full document or suggestion fragment) contains a fenced `mermaid` block.
- * Tracks open/close fences so nested ```` ```mermaid ```` examples inside non-mermaid code fences do not false-positive.
- */
-export function hasMermaidFence(raw) {
-  if (typeof raw !== 'string' || !/mermaid/i.test(raw)) return false;
-  const lines = raw.split(/\r?\n/);
-  let open = null;
-  for (const line of lines) {
-    if (open) {
-      if (isFenceClose(line, open.char, open.len)) open = null;
-      continue;
-    }
-    const fence = isFenceOpen(line);
-    if (fence) {
-      const lang = (fence.info || '').trim().split(/\s+/)[0]?.toLowerCase() || '';
-      if (lang === 'mermaid') return true;
-      open = fence;
-      continue;
-    }
-    if (INDENTED_MERMAID_FENCE_RE.test(line)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function cleanHeadingText(rawText) {
   if (!rawText) return '';
   return rawText.replace(/[ \t]+#+[ \t]*$/, '').trim();

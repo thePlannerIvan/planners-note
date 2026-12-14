@@ -5,22 +5,26 @@ import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import * as leaseMod from '../scripts/lib/lease.mjs';
 import {
   acquireLease,
   leasePathFor,
   publicLeaseView,
   readLease,
   releaseWaiter,
-  renewLease,
   verifyLease,
 } from '../scripts/lib/lease.mjs';
+import * as collabQueueMod from '../scripts/lib/collab-queue.mjs';
 import {
   addNote,
-  consumePendingWaiterTask,
+  claimNextWaiterTask,
+  completeTask,
   listTasks,
+  queuePathFor,
   submitNotes,
   takeNextTask,
-} from '../scripts/lib/review-queue.mjs';
+  updateNote,
+} from '../scripts/lib/collab-queue.mjs';
 import { waitForTask } from '../scripts/lib/wait.mjs';
 import { assertPropertyAsync, gen, runStateMachineAsync } from './lib/prop.mjs';
 
@@ -31,7 +35,8 @@ function makeTempDoc() {
   return { dir, docPath };
 }
 
-test('lease lifecycle: acquire, verify, renew, public view strips bind_token, DSH takeover supersedes', async () => {
+test('lease lifecycle: acquire, verify, public view strips bind_token, DSH takeover supersedes (and renewLease is retired)', async () => {
+  assert.equal('renewLease' in leaseMod, false, 'renewLease must be deleted from lease.mjs');
   const { dir, docPath } = makeTempDoc();
   try {
     const a1 = await acquireLease(docPath, { sessionId: 'sess-alpha', runtime: 'antigravity', waiter: true });
@@ -48,6 +53,7 @@ test('lease lifecycle: acquire, verify, renew, public view strips bind_token, DS
     // DSH takeover with requireToken: false supersedes sess-alpha
     const a2 = await acquireLease(docPath, { sessionId: 'planners-note/dsh-1', runtime: 'dsh', requireToken: false });
     assert.equal(a2.superseded.session_id, 'sess-alpha');
+    assert.equal('lease_expires_at' in a2.lease, false, 'unbound lease view must omit retired lease_expires_at');
 
     await assert.rejects(
       () => verifyLease(docPath, { sessionId: 'sess-alpha', bindToken: a1.lease.bind_token, allowUnbound: true }),
@@ -56,6 +62,7 @@ test('lease lifecycle: acquire, verify, renew, public view strips bind_token, DS
     const oldView = await readLease(docPath, { sessionId: 'sess-alpha', bindToken: a1.lease.bind_token });
     assert.equal(oldView.status, 'superseded');
     assert.equal(oldView.taken_by, 'planners-note/dsh-1');
+    assert.equal('lease_expires_at' in oldView, false, 'superseded lease view must omit retired lease_expires_at');
 
     // Old waiter release does not clobber new session
     const rel = await releaseWaiter(docPath, { sessionId: 'sess-alpha', bindToken: a1.lease.bind_token });
@@ -67,28 +74,28 @@ test('lease lifecycle: acquire, verify, renew, public view strips bind_token, DS
   }
 });
 
-test('heartbeat vs takeover race inside write lock never lets old heartbeat overwrite new takeover', async () => {
+test('releaseWaiter vs takeover race inside write lock never lets old waiter clobber new takeover', async () => {
   const { dir, docPath } = makeTempDoc();
   try {
     const s1 = await acquireLease(docPath, { sessionId: 'sess-old', runtime: 'antigravity', waiter: true });
     const oldToken = s1.lease.bind_token;
 
-    // Fire concurrent renewals from old session alongside takeover from new session
+    // Fire concurrent waiter releases from old session alongside takeover from new session
     const results = await Promise.allSettled([
-      renewLease(docPath, { sessionId: 'sess-old', bindToken: oldToken, waiter: true }),
-      acquireLease(docPath, { sessionId: 'sess-new', runtime: 'local', waiter: false }),
-      renewLease(docPath, { sessionId: 'sess-old', bindToken: oldToken, waiter: true }),
-      renewLease(docPath, { sessionId: 'sess-old', bindToken: oldToken, role: 'client' }),
+      releaseWaiter(docPath, { sessionId: 'sess-old', bindToken: oldToken }),
+      acquireLease(docPath, { sessionId: 'sess-new', runtime: 'local', waiter: true }),
+      releaseWaiter(docPath, { sessionId: 'sess-old', bindToken: oldToken }),
     ]);
 
     // Takeover must succeed
     assert.equal(results[1].status, 'fulfilled');
     const newToken = results[1].value.lease.bind_token;
 
-    // Final owner on disk MUST be sess-new
+    // Final owner on disk MUST be sess-new with active waiter presence intact
     const current = await readLease(docPath);
     assert.equal(current.session_id, 'sess-new');
     assert.equal(current.status, 'active');
+    assert.equal(current.waiter_online, true);
 
     // Old session MUST be rejected
     await assert.rejects(
@@ -107,25 +114,27 @@ test('CE-10: Session Lease has no 5s fake TTL — stays active across arbitrary 
     let clock = 1_700_000_000_000;
     const now = () => clock;
 
-    // Even when legacy ttlMs: 100 is passed, lease MUST NOT expire after idle time
+    const unbound = await readLease(docPath, { now });
+    assert.equal(unbound.status, 'unbound');
+    assert.equal('lease_expires_at' in unbound, false, 'empty lease view must omit retired lease_expires_at');
+
     const acq = await acquireLease(docPath, {
       sessionId: 'sess-indefinite',
       runtime: 'antigravity',
-      ttlMs: 100,
       waiter: false,
       now,
     });
     const token = acq.lease.bind_token;
     assert.equal(acq.lease.status, 'active');
     assert.equal(acq.lease.waiter_online, false);
-    assert.equal(acq.lease.lease_expires_at, null);
+    assert.equal('lease_expires_at' in acq.lease, false, 'active lease view must omit retired lease_expires_at');
 
-    // Advance virtual clock by 10 hours (far beyond old 5s TTL)
+    // Advance virtual clock by 10 hours
     clock += 10 * 60 * 60 * 1000;
 
     const view = await readLease(docPath, { sessionId: 'sess-indefinite', bindToken: token, now });
     assert.equal(view.status, 'active', 'Lease must NEVER expire due to idle time');
-    assert.equal(view.lease_expires_at, null);
+    assert.equal('lease_expires_at' in view, false, 'readLease view must omit retired lease_expires_at');
     assert.equal(view.waiter_online, false);
     assert.equal(view.offline_reason, 'waiter_offline');
 
@@ -161,7 +170,7 @@ test('CE-10: Session Lease has no 5s fake TTL — stays active across arbitrary 
   }
 });
 
-test('CE-10: Waiter Presence splits from lease.json — zero lease.json writes on renew/release and dead-PID crash fallback', async () => {
+test('CE-10: Waiter Presence splits from lease.json — zero lease.json writes on presence transitions and dead-PID crash fallback', async () => {
   const { dir, docPath } = makeTempDoc();
   try {
     const acq = await acquireLease(docPath, {
@@ -177,14 +186,6 @@ test('CE-10: Waiter Presence splits from lease.json — zero lease.json writes o
 
     await new Promise((r) => setTimeout(r, 25));
 
-    // Client heartbeat performs ZERO disk writes to lease.json
-    const hb1 = await renewLease(docPath, { sessionId: 'sess-split', bindToken: token, role: 'client' });
-    assert.equal(hb1.ok, true);
-    assert.equal(hb1.lease.status, 'active');
-    assert.equal(hb1.lease.waiter_online, false);
-    assert.equal(statSync(leaseFile).mtimeMs, statBefore.mtimeMs, 'client heartbeat must not rewrite lease.json');
-    assert.equal(readFileSync(leaseFile, 'utf8'), rawBefore);
-
     // Waiter comes online via same-session acquireLease -> lease.json untouched, waiter_online becomes true
     const acqWait = await acquireLease(docPath, {
       sessionId: 'sess-split',
@@ -197,24 +198,25 @@ test('CE-10: Waiter Presence splits from lease.json — zero lease.json writes o
     assert.equal(acqWait.lease.waiter?.online, true);
     assert.equal(acqWait.lease.waiter?.pid, process.pid);
     assert.equal(statSync(leaseFile).mtimeMs, statBefore.mtimeMs, 'same-session waiter online must not rewrite lease.json');
+    assert.equal(readFileSync(leaseFile, 'utf8'), rawBefore);
 
-    // Repeated waiter renewLease with unchanged online state performs ZERO disk writes
+    // Repeated same-session acquireLease with unchanged online state performs ZERO disk writes
     const presenceFile = join(dir, '.planners-note', leaseFile.split('.planners-note/')[1].split('/')[0], 'presence.json');
     assert.equal(existsSync(presenceFile), true, 'Waiter presence must be tracked separately in presence.json');
     const presStatBefore = statSync(presenceFile);
     await new Promise((r) => setTimeout(r, 25));
 
-    const hbWait = await renewLease(docPath, {
+    const acqRepeat = await acquireLease(docPath, {
       sessionId: 'sess-split',
       bindToken: token,
+      runtime: 'local',
       ownerPid: process.pid,
       waiter: true,
-      role: 'waiter',
     });
-    assert.equal(hbWait.ok, true);
-    assert.equal(hbWait.lease.waiter_online, true);
-    assert.equal(statSync(leaseFile).mtimeMs, statBefore.mtimeMs, 'unchanged waiter heartbeat must not rewrite lease.json');
-    assert.equal(statSync(presenceFile).mtimeMs, presStatBefore.mtimeMs, 'unchanged waiter heartbeat must not rewrite presence.json');
+    assert.equal(acqRepeat.ok, true);
+    assert.equal(acqRepeat.lease.waiter_online, true);
+    assert.equal(statSync(leaseFile).mtimeMs, statBefore.mtimeMs, 'unchanged same-session acquire must not rewrite lease.json');
+    assert.equal(statSync(presenceFile).mtimeMs, presStatBefore.mtimeMs, 'unchanged same-session acquire must not rewrite presence.json');
 
     // Releasing waiter updates presence.json ONCE and NEVER touches lease.json
     const rel = await releaseWaiter(docPath, { sessionId: 'sess-split', bindToken: token, ownerPid: process.pid });
@@ -237,9 +239,10 @@ test('CE-10: Waiter Presence splits from lease.json — zero lease.json writes o
       child.on('error', reject);
       child.on('close', () => resolve(pid));
     });
-    await renewLease(docPath, {
+    await acquireLease(docPath, {
       sessionId: 'sess-split',
       bindToken: token,
+      runtime: 'local',
       ownerPid: deadPid,
       waiter: true,
     });
@@ -252,37 +255,64 @@ test('CE-10: Waiter Presence splits from lease.json — zero lease.json writes o
   }
 });
 
-test('CE-12: offline unbound tasks (session_id: null) are adopted by active session on wait and takeNextTask while foreign-session tasks stay isolated', async () => {
+test('CE-12 + Ticket #03: wait atomically claims pending->claimed (locking linked notes), resumes same-session claimed tasks, and isolates foreign sessions', async () => {
+  assert.equal('consumePendingWaiterTask' in collabQueueMod, false, 'consumePendingWaiterTask must be replaced by claimNextWaiterTask');
   const { dir, docPath } = makeTempDoc();
   try {
     // 1. Offline task created BEFORE any session starts wait (CE-12 exact counterexample)
-    await addNote(docPath, { text: 'Offline note submitted while agent away', scope: 'doc' });
+    const n1 = await addNote(docPath, { text: 'Offline note submitted while agent away', scope: 'doc' });
     const offlineSub = await submitNotes(docPath, { sessionId: null });
     assert.equal(offlineSub.task.session_id, null);
+    assert.equal('acked_by_waiter' in offlineSub.task, false, 'acked_by_waiter must be completely deleted from task records');
 
-    // Wait slightly so wait.startedAt is strictly AFTER offline task created_at
     await new Promise((r) => setTimeout(r, 30));
 
-    // Active session starts wait -> MUST immediately wake & adopt the offline unbound task
+    // Active session starts wait -> MUST immediately wake, adopt, and atomically claim (pending -> claimed)
     const woke = await waitForTask({
       docPath,
       sessionId: 'sess-online-1',
       timeoutMs: 1500,
     });
+    assert.equal(woke.ok, true);
     assert.equal(woke.event, 'task', `Expected wait to wake on offline unbound task, got ${JSON.stringify(woke)}`);
+    assert.equal(woke.resumed, false, 'Fresh wake-and-claim must report resumed: false');
+    assert.equal(woke.session_id, 'sess-online-1');
     assert.equal(woke.task.id, offlineSub.task.id);
+    assert.equal(woke.task.status, 'claimed', 'Local wait must atomically transition pending -> claimed');
+    assert.ok(woke.task.claimed_at, 'Atomically claimed task must set claimed_at');
     assert.equal(woke.task.session_id, 'sess-online-1', 'Waiter must adopt unbound task to active session');
+    assert.equal('acked_by_waiter' in woke.task, false, 'acked_by_waiter must be deleted from task records');
 
-    // Persisted in tasks.json with adopted session_id
+    // Persisted in queue.json as claimed; linked submitted note is IMMEDIATELY locked (zero pending-to-claimed edit race!)
     const persisted = (await listTasks(docPath)).tasks.find((t) => t.id === offlineSub.task.id);
     assert.equal(persisted.session_id, 'sess-online-1');
-    assert.equal(persisted.acked_by_waiter, true);
+    assert.equal(persisted.status, 'claimed');
+    assert.equal('acked_by_waiter' in persisted, false);
+    const lockedAttempt = await updateNote(docPath, { id: n1.note.id, text: 'Attempt race edit after wait wake' });
+    assert.equal(lockedAttempt.ok, false);
+    assert.equal(lockedAttempt.code, 'note_locked');
 
-    // takeNextTask claims the adopted task
-    const claimed1 = await takeNextTask(docPath, { sessionId: 'sess-online-1' });
-    assert.equal(claimed1.task?.id, offlineSub.task.id);
-    assert.equal(claimed1.task?.status, 'claimed');
-    assert.equal(claimed1.task?.session_id, 'sess-online-1');
+    // No redundant second pickup via takeNextTask
+    assert.equal((await takeNextTask(docPath, { sessionId: 'sess-online-1' })).task, null);
+
+    // 1b. Same-session crash/abort resumption: restarted same-session wait surfaces unfinished claimed task immediately with resumed: true (and zero queue.json rewrite)!
+    const queueFile = queuePathFor(docPath);
+    const queueRawBeforeResume = readFileSync(queueFile, 'utf8');
+    const resumed = await waitForTask({
+      docPath,
+      sessionId: 'sess-online-1',
+      timeoutMs: 1500,
+    });
+    assert.equal(resumed.ok, true);
+    assert.equal(resumed.event, 'task');
+    assert.equal(resumed.resumed, true, 'Same-session restart with unfinished claimed task must return resumed: true');
+    assert.equal(resumed.session_id, 'sess-online-1');
+    assert.equal(resumed.task.id, offlineSub.task.id);
+    assert.equal(resumed.task.status, 'claimed');
+    assert.equal(readFileSync(queueFile, 'utf8'), queueRawBeforeResume, 'Same-session resume must not spuriously rewrite queue.json');
+
+    // Complete task1 before testing next tasks
+    await completeTask(docPath, { task_id: offlineSub.task.id, summary: 'done 1' });
 
     // 2. Offline unbound task claimed directly via takeNextTask (without wait) is also adopted
     await addNote(docPath, { text: 'Second offline note', scope: 'doc' });
@@ -293,18 +323,16 @@ test('CE-12: offline unbound tasks (session_id: null) are adopted by active sess
     assert.equal(claimed2.task?.id, offlineSub2.task.id);
     assert.equal(claimed2.task?.status, 'claimed');
     assert.equal(claimed2.task?.session_id, 'sess-online-1', 'takeNextTask must adopt unbound task');
+    await completeTask(docPath, { task_id: offlineSub2.task.id, summary: 'done 2' });
 
-    // 3. Anti-crosstalk: task explicitly bound to a DIFFERENT session MUST NOT be stolen by wait or takeNextTask
+    // 3. Anti-crosstalk: task explicitly bound to a DIFFERENT session (pending OR claimed) MUST NOT be stolen or resumed
     await addNote(docPath, { text: 'Task for foreign session', scope: 'doc' });
     const foreignSub = await submitNotes(docPath, { sessionId: 'sess-foreign' });
     assert.equal(foreignSub.task.session_id, 'sess-foreign');
 
-    // Direct consumePendingWaiterTask and waitForTask for sess-online-1 MUST skip foreign task
-    const skipped = await consumePendingWaiterTask(docPath, {
-      sessionId: 'sess-online-1',
-      startedAt: new Date(Date.now() - 10_000).toISOString(),
-    });
-    assert.equal(skipped, null, 'Must never steal a task explicitly bound to another session even if created after startedAt');
+    const skipped = await claimNextWaiterTask(docPath, { sessionId: 'sess-online-1' });
+    assert.equal(skipped.task, null, 'Must never steal a task explicitly bound to another session');
+    assert.equal(skipped.resumed, false);
 
     const takeSkipped = await takeNextTask(docPath, { sessionId: 'sess-online-1' });
     assert.equal(takeSkipped.task, null, 'takeNextTask must not steal foreign-session task');
@@ -317,10 +345,38 @@ test('CE-12: offline unbound tasks (session_id: null) are adopted by active sess
     });
     assert.equal(waitTimeout.event, 'timeout', 'wait must not wake on a foreign-session task');
 
-    // Foreign session itself CAN still claim its own task
+    // Foreign session itself CAN still claim its own task and resume it if restarted
     const foreignClaim = await takeNextTask(docPath, { sessionId: 'sess-foreign' });
     assert.equal(foreignClaim.task?.id, foreignSub.task.id);
     assert.equal(foreignClaim.task?.session_id, 'sess-foreign');
+
+    // Other session MUST NOT resume foreign session's claimed task either
+    const waitForeignClaimedTimeout = await waitForTask({
+      docPath,
+      sessionId: 'sess-online-1',
+      timeoutMs: 120,
+      fallbackMs: 100,
+    });
+    assert.equal(waitForeignClaimedTimeout.event, 'timeout', 'Must never resume another session claimed task');
+
+    // Foreign session DOES immediately resume its own claimed task
+    const foreignResumed = await waitForTask({
+      docPath,
+      sessionId: 'sess-foreign',
+      timeoutMs: 1500,
+    });
+    assert.equal(foreignResumed.event, 'task');
+    assert.equal(foreignResumed.resumed, true);
+    assert.equal(foreignResumed.task.id, foreignSub.task.id);
+
+    // Unbound waiter (no bound session_id) must NOT resume a bound session's claimed task
+    await acquireLease(docPath, { sessionId: 'local-unbound', runtime: 'local', requireToken: false });
+    const unboundTimeout = await waitForTask({
+      docPath,
+      timeoutMs: 120,
+      fallbackMs: 100,
+    });
+    assert.equal(unboundTimeout.event, 'timeout', 'Unbound wait must not resume a bound session claimed task');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -336,11 +392,6 @@ test('property (P19 / CE-10 / CE-12): lease, presence, dead-PID fallback & offli
         waiter: gen.bool(0.5),
         requireToken: gen.bool(0.8),
         explicitNewToken: gen.bool(0.2),
-      }),
-      renew: gen.record({
-        sessionIdx: gen.int(0, 2),
-        waiter: gen.bool(0.5),
-        role: gen.constantFrom('client', 'waiter'),
       }),
       release: gen.record({
         sessionIdx: gen.int(0, 2),
@@ -384,7 +435,7 @@ test('property (P19 / CE-10 / CE-12): lease, presence, dead-PID fallback & offli
             presence: null, // { online, sessionId, bindToken, pid }
             superseded: new Set(), // tokens or sessionIds superseded
             credentials: new Map(), // sessionId -> latest { bindToken }
-            tasks: [], // { id, sessionId, status, acked, createdAt }
+            tasks: [], // { id, sessionId, status }
           };
         },
         async apply(cmd, st) {
@@ -425,7 +476,6 @@ test('property (P19 / CE-10 / CE-12): lease, presence, dead-PID fallback & offli
               ownerPid: pid,
               waiter: cmd.waiter,
               requireToken: cmd.requireToken,
-              ttlMs: 100, // legacy param MUST be ignored
               now,
               isPidAlive,
             });
@@ -458,62 +508,6 @@ test('property (P19 / CE-10 / CE-12): lease, presence, dead-PID fallback & offli
               if (st.presence?.online) {
                 st.presence = { online: false, sessionId: st.presence.sessionId, bindToken: null, pid: null };
               }
-            }
-            return;
-          }
-
-          if (cmd.type === 'renew') {
-            const sid = SESSION_IDS[cmd.sessionIdx];
-            const cred = st.credentials.get(sid);
-            if (!cred) return;
-            const leaseFile = leasePathFor(st.docPath);
-            const rawLeaseBefore = existsSync(leaseFile) ? readFileSync(leaseFile, 'utf8') : null;
-
-            const isCurrentBoundOwner = Boolean(
-              st.lease
-              && st.lease.requireToken
-              && st.lease.bindToken
-              && st.lease.sessionId === sid
-              && st.lease.bindToken === cred.bindToken,
-            );
-
-            if (!isCurrentBoundOwner) {
-              await assert.rejects(
-                () => renewLease(st.docPath, {
-                  sessionId: sid,
-                  bindToken: cred.bindToken,
-                  waiter: cmd.waiter,
-                  role: cmd.role,
-                  now,
-                  isPidAlive,
-                }),
-                (err) => err?.code === 'session_superseded' || err?.code === 'lease_invalid',
-              );
-            } else {
-              const pid = cmd.waiter
-                ? (st.presence?.online && st.presence.sessionId === sid && st.presence.bindToken === cred.bindToken && st.alivePids.has(st.presence.pid)
-                  ? st.presence.pid
-                  : (() => { const p = st.nextPid++; st.alivePids.add(p); return p; })())
-                : null;
-              const res = await renewLease(st.docPath, {
-                sessionId: sid,
-                bindToken: cred.bindToken,
-                ownerPid: pid,
-                waiter: cmd.waiter,
-                role: cmd.role,
-                now,
-                isPidAlive,
-              });
-              assert.equal(res.ok, true);
-              assert.equal(res.lease.status, 'active');
-              if (cmd.waiter) {
-                st.presence = { online: true, sessionId: sid, bindToken: cred.bindToken, pid };
-              }
-            }
-
-            // renewLease MUST NEVER mutate lease.json
-            if (rawLeaseBefore !== null) {
-              assert.equal(readFileSync(leaseFile, 'utf8'), rawLeaseBefore, 'renewLease must NEVER write lease.json');
             }
             return;
           }
@@ -599,28 +593,35 @@ test('property (P19 / CE-10 / CE-12): lease, presence, dead-PID fallback & offli
               id: sub.task.id,
               sessionId: targetSid,
               status: 'pending',
-              acked: false,
             });
             return;
           }
 
           if (cmd.type === 'waitConsume') {
             const sid = SESSION_IDS[cmd.sessionIdx];
-            const futureStart = new Date(Date.now() + 60_000).toISOString();
-            const consumed = await consumePendingWaiterTask(st.docPath, {
-              sessionId: sid,
-              startedAt: futureStart,
-            });
+            const res = await claimNextWaiterTask(st.docPath, { sessionId: sid });
+            const resumable = st.tasks.find((t) => t.status === 'claimed' && t.sessionId === sid);
+            if (resumable) {
+              assert.ok(res.task, `Expected waiter for ${sid} to resume claimed task ${resumable.id}`);
+              assert.equal(res.resumed, true);
+              assert.equal(res.task.id, resumable.id);
+              assert.equal(res.task.status, 'claimed');
+              assert.equal(res.task.session_id, sid);
+              return;
+            }
             const expected = st.tasks.find(
-              (t) => t.status === 'pending' && !t.acked && (!t.sessionId || t.sessionId === sid),
+              (t) => t.status === 'pending' && (!t.sessionId || t.sessionId === sid),
             );
             if (!expected) {
-              assert.equal(consumed, null);
+              assert.equal(res.task, null);
+              assert.equal(res.resumed, false);
             } else {
-              assert.ok(consumed, `Expected waiter for ${sid} to consume task ${expected.id}`);
-              assert.equal(consumed.id, expected.id);
-              assert.equal(consumed.session_id, sid, 'Consumed unbound/owned task must be bound to waiter session');
-              expected.acked = true;
+              assert.ok(res.task, `Expected waiter for ${sid} to atomically claim task ${expected.id}`);
+              assert.equal(res.resumed, false);
+              assert.equal(res.task.id, expected.id);
+              assert.equal(res.task.status, 'claimed');
+              assert.equal(res.task.session_id, sid, 'Claimed unbound/owned task must be bound to waiter session');
+              expected.status = 'claimed';
               expected.sessionId = sid;
             }
             return;
@@ -649,8 +650,9 @@ test('property (P19 / CE-10 / CE-12): lease, presence, dead-PID fallback & offli
           const isPidAlive = (pid) => st.alivePids.has(pid);
           const pub = await publicLeaseView(st.docPath, { now, isPidAlive });
 
-          // 1. Public view NEVER leaks bind_token
+          // 1. Public view NEVER leaks bind_token or retired lease_expires_at
           assert.equal('bind_token' in pub, false, 'publicLeaseView must NEVER contain bind_token');
+          assert.equal('lease_expires_at' in pub, false, 'publicLeaseView must NEVER contain retired lease_expires_at');
 
           // 2. Lease NEVER expires
           assert.notEqual(pub.status, 'expired', 'Session Lease must NEVER transition to expired');
@@ -693,8 +695,8 @@ test('property (P19 / CE-10 / CE-12): lease, presence, dead-PID fallback & offli
             }
           }
 
-          // 5. Foreign tasks remain untouched in tasks.json
-          const diskTasks = (await listTasks(st.docPath)).tasks;
+          // 5. Foreign tasks remain untouched in queue.json
+          const diskTasks = (await listTasks(st.docPath, { includeAll: true })).tasks;
           assert.equal(diskTasks.length, st.tasks.length);
           for (let i = 0; i < st.tasks.length; i += 1) {
             assert.equal(diskTasks[i].id, st.tasks[i].id);
@@ -709,4 +711,75 @@ test('property (P19 / CE-10 / CE-12): lease, presence, dead-PID fallback & offli
     },
     { name: 'P19-CE10-CE12-lease-presence-task-adoption', runs: 30 },
   );
+});
+
+test('Review Fix #8: claimNextWaiterTask re-verifies lease inside withDocLock and aborts without writing queue.json when superseded', async () => {
+  const { dir, docPath } = makeTempDoc();
+  try {
+    // 1. Session A acquires lease, an unbound task + session-A task exist
+    const acqA = await acquireLease(docPath, { sessionId: 'sess-toctou-A', runtime: 'local', waiter: true });
+    const tokenA = acqA.lease.bind_token;
+
+    await addNote(docPath, { text: 'Need review', scope: 'doc' });
+    const sub = await submitNotes(docPath, { sessionId: 'sess-toctou-A' });
+    const pendingTaskId = sub.task.id;
+
+    // 2. Session B takes over the lease right before A enters claimNextWaiterTask
+    await acquireLease(docPath, { sessionId: 'sess-toctou-B', runtime: 'local', waiter: false });
+
+    const qPath = queuePathFor(docPath);
+    const rawBefore = readFileSync(qPath, 'utf8');
+
+    // 3. Stale Session A calls claimNextWaiterTask with its now-superseded (sessionId, bindToken)
+    const claimRes = await claimNextWaiterTask(docPath, {
+      sessionId: 'sess-toctou-A',
+      bindToken: tokenA,
+      allowResume: false,
+    });
+    assert.equal(claimRes.superseded, true, 'superseded waiter must be rejected inside withDocLock');
+    assert.equal(claimRes.taken_by, 'sess-toctou-B');
+    assert.equal(claimRes.task, null);
+
+    // Zero queue.json write: task MUST still be pending
+    const rawAfter = readFileSync(qPath, 'utf8');
+    assert.equal(rawAfter, rawBefore, 'superseded claimNextWaiterTask must NOT write queue.json');
+    const tasksAfter = (await listTasks(docPath, { includeAll: true })).tasks;
+    assert.equal(tasksAfter.find((t) => t.id === pendingTaskId)?.status, 'pending');
+
+    // 4. Unbound waiter (sessionId=null, bindToken=null, enforceLease=true) entering while Session B holds bound lease must also abort with superseded
+    const unboundRes = await claimNextWaiterTask(docPath, {
+      sessionId: null,
+      bindToken: null,
+      allowResume: false,
+      enforceLease: true,
+    });
+    assert.equal(unboundRes.superseded, true);
+    assert.equal(unboundRes.taken_by, 'sess-toctou-B');
+    assert.equal(unboundRes.task, null);
+    assert.equal(readFileSync(qPath, 'utf8'), rawBefore);
+
+    // 5. Live waitForTask: Session C waits, Session D takes over AND an unbound task arrives concurrently -> C emits superseded & leaves task pending
+    const { dir: dir2, docPath: doc2 } = makeTempDoc();
+    try {
+      const waitPromise = waitForTask({
+        docPath: doc2,
+        sessionId: 'sess-live-C',
+        timeoutMs: 3000,
+        fallbackMs: 100,
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      await acquireLease(doc2, { sessionId: 'sess-live-D', runtime: 'local', waiter: false });
+      await addNote(doc2, { text: 'For D', scope: 'doc' });
+      const sub2 = await submitNotes(doc2, { sessionId: null });
+      const waitRes = await waitPromise;
+      assert.equal(waitRes.event, 'superseded');
+      assert.equal(waitRes.taken_by, 'sess-live-D');
+      const liveTasks = (await listTasks(doc2, { includeAll: true })).tasks;
+      assert.equal(liveTasks.find((t) => t.id === sub2.task.id)?.status, 'pending', 'superseded waiter must never claim newly arrived task');
+    } finally {
+      rmSync(dir2, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

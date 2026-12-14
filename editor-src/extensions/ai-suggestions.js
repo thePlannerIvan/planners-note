@@ -24,7 +24,7 @@ import {
   spanHunk,
 } from '../suggestions.js';
 import {
-  createMermaidReloadFallback,
+  createMermaidRetryFallback,
   isDarkThemeActive,
   loadMermaidEngine,
 } from './code-mermaid.js';
@@ -193,24 +193,38 @@ function postProcessPreviewDom(frag, ownerDoc, isBlock) {
     if (codeEl) {
       const source = (codeEl.textContent || '').trim();
       if (source) {
-        void loadMermaidEngine().then(async (mmd) => {
-          if (!pre.isConnected) return;
-          if (mmd && typeof mmd.render === 'function') {
-            try {
-              const renderId = `pmd-mmd-prev-${Math.random().toString(36).slice(2, 8)}`;
-              const res = await mmd.render(renderId, source, isDarkThemeActive());
-              if (!pre.isConnected || !res?.svg) return;
-              const stage = ownerDoc.createElement('div');
-              stage.className = 'pm-mermaid-stage';
-              stage.innerHTML = res.svg;
-              pre.replaceWith(stage);
-            } catch {
-              // Keep readable code preview if mermaid syntax is incomplete
+        const renderPreviewMermaid = () => {
+          void loadMermaidEngine().then(async (mmd) => {
+            if (!pre.isConnected) return;
+            if (mmd && typeof mmd.render === 'function') {
+              try {
+                const renderId = `pmd-mmd-prev-${Math.random().toString(36).slice(2, 8)}`;
+                const res = await mmd.render(renderId, source, isDarkThemeActive());
+                if (!pre.isConnected || !res?.svg) return;
+                if (pre.nextElementSibling?.classList?.contains('pm-mermaid-fallback')) {
+                  pre.nextElementSibling.remove();
+                }
+                const stage = ownerDoc.createElement('div');
+                stage.className = 'pm-mermaid-stage';
+                stage.innerHTML = res.svg;
+                pre.replaceWith(stage);
+              } catch {
+                // Keep readable code preview if mermaid syntax is incomplete
+              }
+            } else if (!pre.nextElementSibling?.classList?.contains('pm-mermaid-fallback')) {
+              pre.after(createMermaidRetryFallback(ownerDoc, {
+                compact: true,
+                onRetry: () => {
+                  if (pre.nextElementSibling?.classList?.contains('pm-mermaid-fallback')) {
+                    pre.nextElementSibling.remove();
+                  }
+                  renderPreviewMermaid();
+                },
+              }));
             }
-          } else if (!pre.nextElementSibling?.classList?.contains('pm-mermaid-fallback')) {
-            pre.after(createMermaidReloadFallback(ownerDoc, { compact: true }));
-          }
-        });
+          });
+        };
+        renderPreviewMermaid();
       }
     }
   }
@@ -429,7 +443,7 @@ function buildSuggestionsDecorations(state, pluginState) {
     }
     if (pmTo <= docSize) {
       const checked = s.status === 'checked';
-      const title = checked ? '已选待查证（点击取消）' : '事实存疑（点击选入查证）';
+      const title = checked ? '已勾选待跟进（点击取消）' : '已标记，点击勾选回流跟进';
       decos.push(Decoration.widget(pmTo, () => makeEl('button', {
         type: 'button',
         className: `cm-pmd-flag-badge${checked ? ' is-checked' : ''}`,

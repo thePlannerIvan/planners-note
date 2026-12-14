@@ -38,6 +38,7 @@ import {
   computeCleanReplaceEdit,
   computeRichInlineDiff,
   computeSuggestionDisplay,
+  formatSuggestionRationale,
 } from '../editor-src/suggestions.js';
 import {
   createAiSuggestionsPlugin,
@@ -1941,4 +1942,54 @@ test('normalizeLinkHref preserves relative .md and local paths while still addin
   assert.equal(normalizeLinkHref('mailto:a@b.com'), 'mailto:a@b.com');
   assert.equal(normalizeLinkHref('example.com'), 'https://example.com');
   assert.equal(normalizeLinkHref('github.com/thePlannerIvan/planners-note'), 'https://github.com/thePlannerIvan/planners-note');
+});
+
+test('Ticket #06: formatSuggestionRationale renders neutral flag detail without hardcoded 核查方向： and dead block.type === image checks are removed', () => {
+  assert.equal(
+    formatSuggestionRationale({ kind: 'flag', reason: '缺少来源支撑', detail: '2026 Q3 财报附注' }),
+    '缺少来源支撑\n2026 Q3 财报附注',
+  );
+  assert.equal(
+    formatSuggestionRationale({ kind: 'flag', reason: '', detail: '仅补充说明' }),
+    '仅补充说明',
+  );
+  assert.equal(
+    formatSuggestionRationale({ kind: 'flag', reason: '仅原因', detail: '' }),
+    '仅原因',
+  );
+  assert.equal(
+    formatSuggestionRationale({ kind: 'flag', reason: '', detail: '', verifyHint: 'legacy-ignored' }),
+    '已标记，点击勾选回流跟进',
+  );
+  assert.equal(
+    formatSuggestionRationale({ kind: 'flag', reason: '需确认', verifyHint: 'legacy-ignored' }).includes('核查方向'),
+    false,
+  );
+  assert.equal(
+    formatSuggestionRationale({ kind: 'flag', reason: '需确认', verifyHint: 'legacy-ignored' }),
+    '需确认',
+  );
+
+  // Dead `block.type === 'image'` branches removed in favor of canonical `block.isImage`
+  const dirtySrc = readFileSync(join(ROOT, 'editor-src', 'dirty-markdown.js'), 'utf8');
+  const pmAnchorSrc = readFileSync(join(ROOT, 'editor-src', 'pm-anchor.js'), 'utf8');
+  const suggestionsSrc = readFileSync(join(ROOT, 'editor-src', 'suggestions.js'), 'utf8');
+  const bundleSrc = readFileSync(BUNDLE_PATH, 'utf8');
+
+  assert.equal(/\b(?:block|blk)\.type\s*===\s*['"]image['"]/.test(dirtySrc), false, 'dirty-markdown.js must rely solely on block.isImage');
+  assert.equal(/\b(?:block|blk)\.type\s*===\s*['"]image['"]/.test(pmAnchorSrc), false, 'pm-anchor.js must rely solely on block.isImage');
+  assert.equal(suggestionsSrc.includes('verifyHint'), false, 'suggestions.js must not reference retired verifyHint');
+  assert.equal(suggestionsSrc.includes('核查方向'), false, 'suggestions.js must not hardcode 核查方向');
+  assert.equal(bundleSrc.includes('核查方向'), false, 'rebuilt editor.bundle.js must not hardcode 核查方向');
+  assert.equal(bundleSrc.includes('verifyHint'), false, 'rebuilt editor.bundle.js must not reference retired verifyHint');
+
+  // Image parsing & anchoring continue working via canonical block.isImage
+  const imgDoc = '# Photos\n\n![cover](assets/cover.png)\n\nCaption after image.\n';
+  const { doc, snapshotStore } = parseMarkdownToPmDoc(imgDoc);
+  assert.equal(doc.content[1].type, 'docImage');
+  assert.equal(doc.content[1].attrs.src, 'assets/cover.png');
+  assert.equal(serializePmDocDirty(doc, snapshotStore), imgDoc);
+  const pmDoc = pmDocFromMd(imgDoc);
+  const resolved = resolveAnchorInPm(pmDoc, { anchor: { exact: 'Caption after image.' } });
+  assert.ok(resolved, 'Anchor after standalone image must resolve cleanly');
 });

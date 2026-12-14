@@ -316,8 +316,8 @@ export function mergeDocuments({ baseRaw, diskRaw, editorRaw }) {
       },
       replacement: item.replacementText,
       reason: item.reason,
+      detail: '',
       severity: 'high',
-      verifyHint: null,
       status: 'pending',
     };
   });
@@ -353,8 +353,8 @@ export function compareDocuments({ diskRaw, editorRaw }) {
         anchor: { headingPath: [], exact: '', prefix: '', suffix: '', blockHash: '' },
         replacement: joinBlocks(editorBlocks),
         reason: '基线缺失保留对比：磁盘内容为空，编辑器保留新增草稿',
+        detail: '',
         severity: 'high',
-        verifyHint: null,
         status: 'pending',
       }],
     };
@@ -406,8 +406,8 @@ export function compareDocuments({ diskRaw, editorRaw }) {
       },
       replacement: replacementText,
       reason,
+      detail: '',
       severity: 'high',
-      verifyHint: null,
       status: 'pending',
     });
   }

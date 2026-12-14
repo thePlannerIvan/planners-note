@@ -1,24 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { buildSurface } from '../scripts/planners-note.mjs';
 import { acquireLease, leasePathFor, presencePathFor } from '../scripts/lib/lease.mjs';
-import {
-  addNote,
-  baselinePathFor,
-  completeTask,
-  listNotes,
-  listSuggestions,
-  listTasks,
-  pushSuggestions,
-  suggestionsPathFor,
-  takeNextTask,
-} from '../scripts/lib/review-queue.mjs';
+import { baselinePathFor } from '../scripts/lib/doc-sync.mjs';
+import { listSuggestions, pushSuggestions, suggestionsPathFor } from '../scripts/lib/suggestions-store.mjs';
+import { addNote, completeTask, listNotes, listTasks, takeNextTask } from '../scripts/lib/collab-queue.mjs';
 import { startServer } from '../scripts/lib/server.mjs';
 import { waitForTask } from '../scripts/lib/wait.mjs';
 
@@ -99,7 +92,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
         const tocBefore = tocCurrent ? getComputedStyle(tocCurrent, '::before').content : 'none';
         const callout = document.querySelector('.pm-callout');
         const calloutStyle = callout ? getComputedStyle(callout) : null;
-        const reviewDock = document.querySelector('#reviewDock');
+        const reviewMicroBar = document.querySelector('#reviewMicroBar');
         const iconBtns = [...document.querySelectorAll('.topbar-toggle, #sourceModeToggle')];
         return {
           paperWidth: Math.round(paper.getBoundingClientRect().width),
@@ -119,7 +112,8 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
           hasGutterNotes: document.querySelectorAll('.cm-gutters, .block-feedback').length,
           hasCmdkSlot: Boolean(document.querySelector('#cmdkSlot')),
           hasTasksHistory: Boolean(document.querySelector('#tasksHistorySection')),
-          reviewDockHidden: Boolean(reviewDock?.hidden),
+          reviewMicroBarHidden: Boolean(reviewMicroBar?.hidden),
+          hasRetiredReviewDock: Boolean(document.querySelector('#reviewDock, .review-dock')),
           tocBeforeNone: tocBefore === 'none' || tocBefore === '' || tocBefore === 'normal',
           calloutUniformBorder: calloutStyle ? calloutStyle.borderLeftWidth === calloutStyle.borderTopWidth : true,
           allHaveTooltips: iconBtns.every((b) => Boolean(b.getAttribute('title')) && Boolean(b.getAttribute('aria-label'))),
@@ -140,7 +134,8 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       assert.equal(uiAudit.hasGutterNotes, 0);
       assert.equal(uiAudit.hasCmdkSlot, false);
       assert.equal(uiAudit.hasTasksHistory, false);
-      assert.equal(uiAudit.reviewDockHidden, true);
+      assert.equal(uiAudit.reviewMicroBarHidden, true);
+      assert.equal(uiAudit.hasRetiredReviewDock, false);
       assert.equal(uiAudit.tocBeforeNone, true);
       assert.equal(uiAudit.calloutUniformBorder, true);
       assert.equal(uiAudit.allHaveTooltips, true);
@@ -557,13 +552,13 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
 
       // 2. Push inline replace & flag suggestions -> Review Micro-bar appears live via SSE!
       await pushSuggestions(docPath, [
-        { id: 's-typo', kind: 'replace', source: 'editor', anchor: { exact: 'teh' }, replacement: 'the', reason: '拼写错误', severity: 'high' },
-        { id: 's-del', kind: 'replace', source: 'editor', anchor: { exact: 'redundant' }, replacement: '', reason: '删去多余修饰', severity: 'medium' },
-        { id: 's-keep', kind: 'replace', source: 'editor', anchor: { exact: 'old phrase' }, replacement: 'new phrase', reason: '表达更清晰', severity: 'low' },
-        { id: 's-flag', kind: 'flag', source: 'editor', anchor: { exact: '99% growth' }, reason: '缺少一手财报依据', verifyHint: '核查 Q3 官方财报' },
+        { id: 's-typo', kind: 'replace', source: 'editor', exact: 'teh', replacement: 'the', reason: '拼写错误', severity: 'high' },
+        { id: 's-del', kind: 'replace', source: 'editor', exact: 'redundant', replacement: '', reason: '删去多余修饰', severity: 'medium' },
+        { id: 's-keep', kind: 'replace', source: 'editor', exact: 'old phrase', replacement: 'new phrase', reason: '表达更清晰', severity: 'low' },
+        { id: 's-flag', kind: 'flag', source: 'editor', exact: '99% growth', reason: '缺少一手财报依据', detail: '核查 Q3 官方财报' },
       ]);
       await completeTask(docPath, { task_id: notesTask.id, summary: 'done' });
-      await page.waitForSelector('#reviewDock:not([hidden])');
+      await page.waitForSelector('#reviewMicroBar:not([hidden])');
       await page.waitForSelector('.cm-pmd-replace[data-suggestion-id="s-typo"]');
       await page.waitForFunction(() => (
         document.querySelectorAll('#notesList .note-row:not(.note-draft):not(.is-handled)').length === 0
@@ -604,7 +599,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.waitForFunction(() => window.__plannersNoteApp.editor.getContent().includes('Fix the typo'));
 
       // Review Micro-bar Accept All applies s-del cleanly (collapsing extra space -> "Hello world,")
-      await page.click('#reviewDock #acceptAllBtn');
+      await page.click('#reviewMicroBar #acceptAllBtn');
       await page.waitForFunction(() => window.__plannersNoteApp.editor.getContent().includes('Hello world,'));
       await page.waitForFunction(() => !window.__plannersNoteApp.editor.isDirty());
 
@@ -612,8 +607,8 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.click('.flag-check-body');
       await page.waitForSelector('.pm-note-flash');
       await page.click('.cm-pmd-flag-badge[data-suggestion-id="s-flag"]');
-      await page.waitForSelector('#reviewDock #verifyFlagsBtn');
-      await page.click('#reviewDock #verifyFlagsBtn');
+      await page.waitForSelector('#reviewMicroBar #verifyFlagsBtn');
+      await page.click('#reviewMicroBar #verifyFlagsBtn');
       await page.waitForFunction(async () => {
         const res = await fetch('/api/tasks').then((r) => r.json());
         return res.tasks.some((t) => t.kind === 'flag_verify');
@@ -1055,9 +1050,9 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
         id: 'flag-multi-bullet',
         kind: 'flag',
         source: 'agent',
-        anchor: { exact: multiBulletFlagExact },
+        exact: multiBulletFlagExact,
         reason: '两组口径分母需核实',
-        verifyHint: '回查 2024 规划原稿',
+        detail: '回查 2024 规划原稿',
       },
     ]);
 
@@ -1240,13 +1235,11 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
           id: 's_shokz_denom_fix',
           kind: 'replace',
           source: 'agent',
-          anchor: {
-            exact: [
-              '- **焦点对照数字**：`64.27%` 关注运动内容 ｜ `1.57%` 关注耳机内容',
-              '- **补充锚点**：骨传导市占 `59%`，耳机渗透率 `70.84%` 触顶',
-              '- **图表结论**：确立**运动赛道打认知**主线。',
-            ].join('\n'),
-          },
+          exact: [
+            '- **焦点对照数字**：`64.27%` 关注运动内容 ｜ `1.57%` 关注耳机内容',
+            '- **补充锚点**：骨传导市占 `59%`，耳机渗透率 `70.84%` 触顶',
+            '- **图表结论**：确立**运动赛道打认知**主线。',
+          ].join('\n'),
           replacement: [
             '- **用户平时看什么**：近 60 天 `64.27%` 持续关注运动内容，仅 `1.57%` 关注耳机内容',
             '- **增量空间在哪里**：运动活跃大盘重合度仅 `35.86%`（骨传导市占 `59%`）',
@@ -1259,7 +1252,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
           id: 's_inline_bold_code',
           kind: 'replace',
           source: 'agent',
-          anchor: { exact: '- **单条改写**：原词 `10%` 待升级' },
+          exact: '- **单条改写**：原词 `10%` 待升级',
           replacement: '- **单条改写**：**新词** `20%` 待升级',
           reason: '替换为更精准的加粗指标表达',
           severity: 'low',
@@ -1268,11 +1261,9 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
           id: 's_format_only',
           kind: 'replace',
           source: 'agent',
-          anchor: {
-            exact: '`59%`',
-            prefix: '单句格式测试：市占率 ',
-            suffix: ' 持续领跑。',
-          },
+          exact: '`59%`',
+          prefix: '单句格式测试：市占率 ',
+          suffix: ' 持续领跑。',
           replacement: '**59%**',
           reason: '改用加粗强调核心数字',
           severity: 'low',
@@ -1281,15 +1272,13 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
           id: 's_fotile_search_ratio_fix',
           kind: 'replace',
           source: 'agent',
-          anchor: {
-            exact: [
-              '- **业务病灶**：品类渗透率仅 `3%`，嵌入式占大盘 `73%–77%`',
-              '- **三阶漏斗拆预算**（聚光后台数据反推）：',
-              '  - **品类搜索**（占 `58%` ➔ 投 `60%` 预算）：洗碗机有必要吗',
-              '  - **品牌搜索**（占 `32%` ➔ 投 `30%` 预算）：方太与西门子对比',
-              '  - **型号搜索**（占 `10%` ➔ 投 `10%` 预算）：V6 / Y1 型号深测',
-            ].join('\n'),
-          },
+          exact: [
+            '- **业务病灶**：品类渗透率仅 `3%`，嵌入式占大盘 `73%–77%`',
+            '- **三阶漏斗拆预算**（聚光后台数据反推）：',
+            '  - **品类搜索**（占 `58%` ➔ 投 `60%` 预算）：洗碗机有必要吗',
+            '  - **品牌搜索**（占 `32%` ➔ 投 `30%` 预算）：方太与西门子对比',
+            '  - **型号搜索**（占 `10%` ➔ 投 `10%` 预算）：V6 / Y1 型号深测',
+          ].join('\n'),
           replacement: [
             '- **业务病灶**：中国家庭洗碗机渗透率仅 `3%`，市场超七成买嵌入式（`73%–77%`）',
             '- **三阶搜索投放配比**（按消费者决策旅程分配预算）：',
@@ -1305,11 +1294,9 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
           id: 's_unmapped_hr',
           kind: 'replace',
           source: 'agent',
-          anchor: {
-            exact: '---',
-            prefix: '单句格式测试：市占率 `59%` 持续领跑。\n\n',
-            suffix: '\n\n### 三阶搜索漏斗与预算模型',
-          },
+          exact: '---',
+          prefix: '单句格式测试：市占率 `59%` 持续领跑。\n\n',
+          suffix: '\n\n### 三阶搜索漏斗与预算模型',
           replacement: '***',
           reason: 'backend-resolved HR unmapped in PM text probe',
           severity: 'low',
@@ -1509,14 +1496,14 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
           id: 's_mixed_stacked',
           kind: 'replace',
           source: 'agent',
-          anchor: { exact: '- **图表结论**：保留这一条未被替换的尾部列表项。' },
+          exact: '- **图表结论**：保留这一条未被替换的尾部列表项。',
           replacement: '- **最终结论**：首条混合批量采纳\n- **补充说明**：次条混合批量采纳',
           reason: '混合批量测试',
           severity: 'medium',
         },
       ]);
       await page.waitForSelector('.pm-pmd-stack-ins[data-suggestion-id="s_mixed_stacked"]');
-      await page.click('#reviewDock #acceptAllBtn');
+      await page.click('#reviewMicroBar #acceptAllBtn');
       await page.waitForFunction(() => (
         !document.querySelector('[data-suggestion-id="s_inline_bold_code"]')
         && !document.querySelector('[data-suggestion-id="s_mixed_stacked"]')
@@ -1569,7 +1556,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
           id: 's_mapped_1',
           kind: 'replace',
           source: 'agent',
-          anchor: { exact: '老旧方案' },
+          exact: '老旧方案',
           replacement: '新架构',
           reason: '术语升级',
           severity: 'medium',
@@ -1578,7 +1565,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
           id: 's_mapped_2',
           kind: 'replace',
           source: 'agent',
-          anchor: { exact: '冗余描述' },
+          exact: '冗余描述',
           replacement: '精炼表达',
           reason: '收紧文案',
           severity: 'low',
@@ -1587,7 +1574,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
           id: 's_unmapped_apply',
           kind: 'replace',
           source: 'agent',
-          anchor: { exact: 'https://old-site.example' },
+          exact: 'https://old-site.example',
           replacement: 'https://new-site.example',
           reason: '切换至新版官网域名',
           severity: 'medium',
@@ -1596,7 +1583,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
           id: 's_unmapped_reject',
           kind: 'replace',
           source: 'agent',
-          anchor: { exact: 'mailto:backup@docs.test' },
+          exact: 'mailto:backup@docs.test',
           replacement: '',
           reason: '移除过期备用邮箱链接',
           severity: 'low',
@@ -1609,41 +1596,41 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
 
       await page.waitForSelector('.cm-pmd-replace[data-suggestion-id="s_mapped_1"]');
       await page.waitForSelector('.cm-pmd-replace[data-suggestion-id="s_mapped_2"]');
-      await page.waitForSelector('#reviewDock:not([hidden])');
+      await page.waitForSelector('#reviewMicroBar:not([hidden])');
 
       // 1. Streamlined Review Micro-bar DOM gate & honest mapped count (`1 / 2`, NOT `1 / 4`!)
-      const dockAudit = await page.evaluate(() => {
-        const dock = document.querySelector('#reviewDock');
+      const microBarAudit = await page.evaluate(() => {
+        const bar = document.querySelector('#reviewMicroBar');
         return {
-          hidden: dock?.hidden,
-          countText: dock?.querySelector('.review-dock-count')?.textContent?.trim(),
-          prevCount: dock?.querySelectorAll('[data-review-action="prev"]').length ?? 0,
-          nextCount: dock?.querySelectorAll('[data-review-action="next"]').length ?? 0,
-          acceptAllCount: dock?.querySelectorAll('#acceptAllBtn').length ?? 0,
-          acceptAllTitle: dock?.querySelector('#acceptAllBtn')?.getAttribute('title') ?? '',
-          singleAcceptCount: dock?.querySelectorAll('[data-review-action="accept"]').length ?? 0,
-          singleRejectCount: dock?.querySelectorAll('[data-review-action="reject"]').length ?? 0,
+          hidden: bar?.hidden,
+          countText: bar?.querySelector('.review-micro-bar-count')?.textContent?.trim(),
+          prevCount: bar?.querySelectorAll('[data-review-action="prev"]').length ?? 0,
+          nextCount: bar?.querySelectorAll('[data-review-action="next"]').length ?? 0,
+          acceptAllCount: bar?.querySelectorAll('#acceptAllBtn').length ?? 0,
+          acceptAllTitle: bar?.querySelector('#acceptAllBtn')?.getAttribute('title') ?? '',
+          singleAcceptCount: bar?.querySelectorAll('[data-review-action="accept"]').length ?? 0,
+          singleRejectCount: bar?.querySelectorAll('[data-review-action="reject"]').length ?? 0,
         };
       });
-      assert.equal(dockAudit.hidden, false);
-      assert.equal(dockAudit.countText, '1 / 2', `Expected honest mapped count "1 / 2", got "${dockAudit.countText}"`);
-      assert.equal(dockAudit.prevCount, 1);
-      assert.equal(dockAudit.nextCount, 1);
-      assert.equal(dockAudit.acceptAllCount, 1);
-      assert.equal(dockAudit.acceptAllTitle, '全部采纳 (2)');
-      assert.equal(dockAudit.singleAcceptCount, 0, 'Review Micro-bar MUST NOT render single-item accept button');
-      assert.equal(dockAudit.singleRejectCount, 0, 'Review Micro-bar MUST NOT render single-item reject button');
+      assert.equal(microBarAudit.hidden, false);
+      assert.equal(microBarAudit.countText, '1 / 2', `Expected honest mapped count "1 / 2", got "${microBarAudit.countText}"`);
+      assert.equal(microBarAudit.prevCount, 1);
+      assert.equal(microBarAudit.nextCount, 1);
+      assert.equal(microBarAudit.acceptAllCount, 1);
+      assert.equal(microBarAudit.acceptAllTitle, '全部采纳 (2)');
+      assert.equal(microBarAudit.singleAcceptCount, 0, 'Review Micro-bar MUST NOT render single-item accept button');
+      assert.equal(microBarAudit.singleRejectCount, 0, 'Review Micro-bar MUST NOT render single-item reject button');
 
       // Next / Prev step strictly across the 2 mapped replaces
-      await page.click('#reviewDock [data-review-action="next"]');
-      await page.waitForFunction(() => document.querySelector('#reviewDock .review-dock-count')?.textContent?.trim() === '2 / 2');
-      await page.click('#reviewDock [data-review-action="prev"]');
-      await page.waitForFunction(() => document.querySelector('#reviewDock .review-dock-count')?.textContent?.trim() === '1 / 2');
+      await page.click('#reviewMicroBar [data-review-action="next"]');
+      await page.waitForFunction(() => document.querySelector('#reviewMicroBar .review-micro-bar-count')?.textContent?.trim() === '2 / 2');
+      await page.click('#reviewMicroBar [data-review-action="prev"]');
+      await page.waitForFunction(() => document.querySelector('#reviewMicroBar .review-micro-bar-count')?.textContent?.trim() === '1 / 2');
 
       // Accept All applies ONLY the 2 mapped replaces -> Review Micro-bar hides completely (ZERO zombie `1 / 2` for unmapped!)
-      await page.click('#reviewDock #acceptAllBtn');
+      await page.click('#reviewMicroBar #acceptAllBtn');
       await page.waitForFunction(() => (
-        document.querySelector('#reviewDock')?.hidden === true
+        document.querySelector('#reviewMicroBar')?.hidden === true
         && window.__plannersNoteApp.editor.getContent().includes('新架构')
         && window.__plannersNoteApp.editor.getContent().includes('精炼表达')
       ));
@@ -1656,7 +1643,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.waitForSelector('#suggestionsDrawer:not([hidden]) .unmapped-row[data-suggestion-id="s_unmapped_reject"]');
 
       const drawerAudit = await page.evaluate(() => {
-        const dock = document.querySelector('#reviewDock');
+        const dock = document.querySelector('#reviewMicroBar');
         const drawer = document.querySelector('#suggestionsDrawer');
         const dot = document.querySelector('#notesDot');
         const headText = drawer?.querySelector('.suggestions-drawer-head')?.textContent?.trim() ?? '';
@@ -1740,7 +1727,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
         && document.querySelector('#suggestionsDrawer')?.hidden === true
         && document.querySelector('#notesDot')?.hidden === true
         && document.body.classList.contains('is-notes-collapsed') === true
-        && document.querySelector('#reviewDock')?.hidden === true
+        && document.querySelector('#reviewMicroBar')?.hidden === true
       ));
       await page.waitForFunction(() => (
         document.querySelector('#toastBanner')?.textContent?.includes('已直接应用到原文')
@@ -1763,7 +1750,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
           id: 's_unmapped_stale',
           kind: 'replace',
           source: 'agent',
-          anchor: { exact: 'https://new-site.example' },
+          exact: 'https://new-site.example',
           replacement: 'https://final-site.example',
           reason: '二次域名迁移',
           severity: 'low',
@@ -1828,12 +1815,12 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
 
       await pushSuggestions(docPath, [
-        { id: 's_scroll_top', kind: 'replace', source: 'agent', anchor: { exact: '旧词甲' }, replacement: '新词甲', reason: '顶部词条', severity: 'low' },
-        { id: 's_scroll_bot', kind: 'replace', source: 'agent', anchor: { exact: '旧词乙' }, replacement: '新词乙', reason: '底部词条', severity: 'low' },
+        { id: 's_scroll_top', kind: 'replace', source: 'agent', exact: '旧词甲', replacement: '新词甲', reason: '顶部词条', severity: 'low' },
+        { id: 's_scroll_bot', kind: 'replace', source: 'agent', exact: '旧词乙', replacement: '新词乙', reason: '底部词条', severity: 'low' },
       ]);
       await page.waitForSelector('.cm-pmd-replace[data-suggestion-id="s_scroll_top"]');
       await page.waitForSelector('.cm-pmd-replace[data-suggestion-id="s_scroll_bot"]');
-      await page.waitForSelector('#reviewDock:not([hidden])');
+      await page.waitForSelector('#reviewMicroBar:not([hidden])');
 
       // Record smooth scrollTo calls while letting scrolling take effect immediately so bounding rects settle deterministically
       await page.evaluate(() => {
@@ -1850,8 +1837,8 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       });
 
       // 1. Click Review Micro-bar Next -> jumps down to s_scroll_bot with behavior:'smooth' and topbar clearance
-      await page.click('#reviewDock [data-review-action="next"]');
-      await page.waitForFunction(() => document.querySelector('#reviewDock .review-dock-count')?.textContent?.trim() === '2 / 2');
+      await page.click('#reviewMicroBar [data-review-action="next"]');
+      await page.waitForFunction(() => document.querySelector('#reviewMicroBar .review-micro-bar-count')?.textContent?.trim() === '2 / 2');
       const afterNext = await page.evaluate(() => {
         const barH = document.querySelector('.topbar')?.getBoundingClientRect().height ?? 48;
         const el = document.querySelector('.cm-pmd-replace[data-suggestion-id="s_scroll_bot"]');
@@ -1868,8 +1855,8 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
 
       // 2. Click Review Micro-bar Prev -> jumps UP to s_scroll_top with behavior:'smooth' and topbar clearance (NOT hidden under sticky 48px topbar!)
       await page.evaluate(() => { window.__scrollCalls = []; });
-      await page.click('#reviewDock [data-review-action="prev"]');
-      await page.waitForFunction(() => document.querySelector('#reviewDock .review-dock-count')?.textContent?.trim() === '1 / 2');
+      await page.click('#reviewMicroBar [data-review-action="prev"]');
+      await page.waitForFunction(() => document.querySelector('#reviewMicroBar .review-micro-bar-count')?.textContent?.trim() === '1 / 2');
       const afterPrev = await page.evaluate(() => {
         const barH = document.querySelector('.topbar')?.getBoundingClientRect().height ?? 48;
         const el = document.querySelector('.cm-pmd-replace[data-suggestion-id="s_scroll_top"]');
@@ -1886,7 +1873,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.evaluate(() => { window.__scrollCalls = []; });
       await page.click('.ProseMirror');
       await page.keyboard.press('Alt+ArrowDown');
-      await page.waitForFunction(() => document.querySelector('#reviewDock .review-dock-count')?.textContent?.trim() === '2 / 2');
+      await page.waitForFunction(() => document.querySelector('#reviewMicroBar .review-micro-bar-count')?.textContent?.trim() === '2 / 2');
       const afterKey = await page.evaluate(() => {
         const barH = document.querySelector('.topbar')?.getBoundingClientRect().height ?? 48;
         const el = document.querySelector('.cm-pmd-replace[data-suggestion-id="s_scroll_bot"]');
@@ -2366,13 +2353,13 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
 
       await pushSuggestions(docPath, [
-        { id: 's_at_inline', kind: 'replace', source: 'agent', anchor: { exact: 'teh' }, replacement: 'the', reason: 'typo' },
-        { id: 's_at_rej_inline', kind: 'replace', source: 'agent', anchor: { exact: 'weak' }, replacement: 'strong', reason: 'tone' },
+        { id: 's_at_inline', kind: 'replace', source: 'agent', exact: 'teh', replacement: 'the', reason: 'typo' },
+        { id: 's_at_rej_inline', kind: 'replace', source: 'agent', exact: 'weak', replacement: 'strong', reason: 'tone' },
         {
           id: 's_at_rej_stack',
           kind: 'replace',
           source: 'agent',
-          anchor: { exact: '- Stacked old item 1\n- Stacked old item 2' },
+          exact: '- Stacked old item 1\n- Stacked old item 2',
           replacement: '- Stacked new item A\n- Stacked new item B',
           reason: 'restructure',
         },
@@ -2464,14 +2451,14 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
 
       // 4. CE-15: Accept All sends SINGLE atomic /api/sync with all accepted IDs & ZERO /api/suggest/accept-all calls!
       await pushSuggestions(docPath, [
-        { id: 's_all_1', kind: 'replace', source: 'agent', anchor: { exact: 'alpha word' }, replacement: 'ALPHA', reason: 'b1' },
-        { id: 's_all_2', kind: 'replace', source: 'agent', anchor: { exact: 'beta word' }, replacement: 'BETA', reason: 'b2' },
+        { id: 's_all_1', kind: 'replace', source: 'agent', exact: 'alpha word', replacement: 'ALPHA', reason: 'b1' },
+        { id: 's_all_2', kind: 'replace', source: 'agent', exact: 'beta word', replacement: 'BETA', reason: 'b2' },
       ]);
       await page.waitForSelector('.cm-pmd-replace[data-suggestion-id="s_all_1"]');
       await page.waitForSelector('.cm-pmd-replace[data-suggestion-id="s_all_2"]');
       apiLog.length = 0;
 
-      await page.click('#reviewDock #acceptAllBtn');
+      await page.click('#reviewMicroBar #acceptAllBtn');
       await page.waitForFunction(() => (
         !document.querySelector('[data-suggestion-id="s_all_1"]')
         && !document.querySelector('[data-suggestion-id="s_all_2"]')
@@ -2489,7 +2476,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
 
       // 5. P15: When /api/sync fails closed (baseline_missing), clicking green MUST NOT call /api/suggest/decide or mutate disk/suggestions.json!
       await pushSuggestions(docPath, [
-        { id: 's_p15_guard', kind: 'replace', source: 'agent', anchor: { exact: 'Guard target phrase' }, replacement: 'Rewritten target', reason: 'p15' },
+        { id: 's_p15_guard', kind: 'replace', source: 'agent', exact: 'Guard target phrase', replacement: 'Rewritten target', reason: 'p15' },
       ]);
       await page.waitForSelector('.cm-pmd-replace[data-suggestion-id="s_p15_guard"]');
 
@@ -2615,7 +2602,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await rowA.hover();
       await rowA.locator('.note-delete-btn').click();
       await page.waitForFunction((id) => !document.querySelector(`#notesList .note-row[data-note-id="${id}"]`), nA.note.id);
-      assert.equal((await listTasks(docPath)).tasks.find((t) => t.id === task1.id).status, 'cancelled', 'Deleting last pending note must auto-cancel empty task');
+      assert.equal((await listTasks(docPath, { includeAll: true })).tasks.find((t) => t.id === task1.id).status, 'cancelled', 'Deleting last pending note must auto-cancel empty task');
 
       // 5. Re-submit note B -> agent claims task2 -> SSE transitions UI to locked 处理中 with 0 edit/reopen/delete buttons!
       await page.click('#notesSubmit');
@@ -2668,7 +2655,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
     await pushSuggestions(docPath, [{
       kind: 'replace',
       source: 'agent',
-      anchor: { exact: 'Alpha target text' },
+      exact: 'Alpha target text',
       replacement: 'Beta refined text',
       reason: 'keep review dock visible during idle',
     }]);
@@ -2690,8 +2677,8 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.goto(srv.url, { waitUntil: 'domcontentloaded' });
       await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
       await page.waitForSelector('#sessionState.is-online');
-      await page.waitForSelector('#reviewDock:not([hidden])');
-      await page.waitForFunction(() => document.querySelector('#reviewDock .review-dock-count')?.textContent?.trim() === '1 / 1');
+      await page.waitForSelector('#reviewMicroBar:not([hidden])');
+      await page.waitForFunction(() => document.querySelector('#reviewMicroBar .review-micro-bar-count')?.textContent?.trim() === '1 / 1');
 
       // Let initial boot settle
       await new Promise((r) => setTimeout(r, 120));
@@ -2708,45 +2695,45 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       page.on('request', onReq);
 
       await page.evaluate(() => {
-        window.__idleMutations = { dock: 0, status: 0 };
-        const dock = document.querySelector('#reviewDock');
+        window.__idleMutations = { microBar: 0, status: 0 };
+        const microBar = document.querySelector('#reviewMicroBar');
         const pill = document.querySelector('#sessionState');
-        window.__dockObs = new MutationObserver((records) => {
-          window.__idleMutations.dock += records.length;
+        window.__microBarObs = new MutationObserver((records) => {
+          window.__idleMutations.microBar += records.length;
         });
         window.__pillObs = new MutationObserver((records) => {
           window.__idleMutations.status += records.length;
         });
-        window.__dockObs.observe(dock, { childList: true, subtree: true, attributes: true });
+        window.__microBarObs.observe(microBar, { childList: true, subtree: true, attributes: true });
         window.__pillObs.observe(pill, { childList: true, subtree: true, attributes: true });
       });
 
-      // Hold completely idle for 6.1s (> old 5s fake TTL and > 2x old 2.5s heartbeat storm),
-      // plus send a backward-compatible heartbeat mid-window to verify zero writes / zero SSE storm.
+      // Hold completely idle for 6.1s (> old 5s fake TTL and > 2x old 2.5s storm),
+      // and confirm retired /api/lease/heartbeat returns 404.
       await new Promise((r) => setTimeout(r, 3000));
       const hbRes = await fetch(`${srv.baseUrl}/api/lease/heartbeat`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', origin: srv.baseUrl },
         body: JSON.stringify({ session_id: srv.sessionId, bind_token: srv.bindToken, role: 'client' }),
       });
-      assert.equal(hbRes.status, 200);
+      assert.equal(hbRes.status, 404);
       await new Promise((r) => setTimeout(r, 3100));
 
       const idleStats = await page.evaluate(() => ({
         mutations: { ...window.__idleMutations },
         pillClass: document.querySelector('#sessionState')?.className ?? '',
-        dockCount: document.querySelector('#reviewDock .review-dock-count')?.textContent?.trim() ?? '',
+        microBarCount: document.querySelector('#reviewMicroBar .review-micro-bar-count')?.textContent?.trim() ?? '',
       }));
 
       assert.equal(statSync(leaseFile).mtimeMs, leaseMtimeBefore, 'lease.json mtime must NOT change during 6s idle window');
       assert.equal(statSync(presenceFile).mtimeMs, presenceMtimeBefore, 'presence.json mtime must NOT change during 6s idle window');
       assert.equal(leaseFetchCount, 0, `Expected 0 /api/lease fetches during 6s idle, got ${leaseFetchCount}`);
-      assert.equal(idleStats.mutations.dock, 0, `Expected 0 #reviewDock DOM mutations during 6s idle, got ${idleStats.mutations.dock}`);
+      assert.equal(idleStats.mutations.microBar, 0, `Expected 0 #reviewMicroBar DOM mutations during 6s idle, got ${idleStats.mutations.microBar}`);
       assert.equal(idleStats.mutations.status, 0, `Expected 0 #sessionState DOM mutations during 6s idle, got ${idleStats.mutations.status}`);
       assert.ok(idleStats.pillClass.includes('is-online'), `Expected #sessionState still online after 6s idle, got ${idleStats.pillClass}`);
-      assert.equal(idleStats.dockCount, '1 / 1');
+      assert.equal(idleStats.microBarCount, '1 / 1');
 
-      // Stop waiter -> presence transitions to offline, #reviewDock STILL undergoes ZERO redundant teardown,
+      // Stop waiter -> presence transitions to offline, #reviewMicroBar STILL undergoes ZERO redundant teardown,
       // and user can still write & save freely because lease ownership is independent of waiter presence!
       waitAbort.abort();
       await waitPromise;
@@ -2754,10 +2741,10 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
 
       await page.waitForSelector('#sessionState.is-offline');
       const afterOffline = await page.evaluate(() => ({
-        dockMutations: window.__idleMutations.dock,
+        microBarMutations: window.__idleMutations.microBar,
         bannerHidden: document.querySelector('#leaseBanner')?.hidden,
       }));
-      assert.equal(afterOffline.dockMutations, 0, 'Waiter offline transition must NOT teardown/rebuild #reviewDock');
+      assert.equal(afterOffline.microBarMutations, 0, 'Waiter offline transition must NOT teardown/rebuild #reviewMicroBar');
       assert.equal(afterOffline.bannerHidden, true, 'Waiter offline must NOT show superseded banner');
       assert.equal(statSync(leaseFile).mtimeMs, leaseMtimeBefore, 'Waiter exit must NOT rewrite lease.json');
 
@@ -2770,7 +2757,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await acquireLease(docPath, { sessionId: 'sess-e2e-takeover', runtime: 'local' });
       await page.waitForSelector('#sessionState.is-superseded');
       await page.waitForSelector('#leaseBanner:not([hidden])');
-      const acceptAllDisabled = await page.evaluate(() => Boolean(document.querySelector('#reviewDock #acceptAllBtn')?.disabled));
+      const acceptAllDisabled = await page.evaluate(() => Boolean(document.querySelector('#reviewMicroBar #acceptAllBtn')?.disabled));
       assert.equal(acceptAllDisabled, true, 'Superseded takeover must disable Review Micro-bar actions');
 
       page.off('request', onReq);
@@ -2841,7 +2828,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
           id: 's_ce8_code',
           kind: 'replace',
           source: 'agent',
-          anchor: { exact: 'a = 1' },
+          exact: 'a = 1',
           replacement: 'a = 1\n# compute **power**\nb = a ** 2',
           reason: '补充平方计算行',
           severity: 'medium',
@@ -2850,7 +2837,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
           id: 's_ce2_first',
           kind: 'replace',
           source: 'agent',
-          anchor: { exact: 'beta gamma' },
+          exact: 'beta gamma',
           replacement: 'BETA GAMMA',
           reason: '首条重叠建议',
           severity: 'low',
@@ -2859,7 +2846,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
           id: 's_ce2_overlap',
           kind: 'replace',
           source: 'agent',
-          anchor: { exact: 'gamma delta' },
+          exact: 'gamma delta',
           replacement: 'GAMMA DELTA',
           reason: '次条重叠建议应兜底到右栏',
           severity: 'low',
@@ -2868,7 +2855,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
           id: 's_domser_rich',
           kind: 'replace',
           source: 'agent',
-          anchor: { exact: '待升级为结构化提示与待办的段落。' },
+          exact: '待升级为结构化提示与待办的段落。',
           replacement: '> [!tip] 核心结论\n> 请核查 [官方口径](https://demyth.info) 并勾选：\n\n- [x] 已完成 **DOMSerializer** 校验',
           reason: '验证 DOMSerializer 渲染 Callout 与任务列表',
           severity: 'medium',
@@ -2958,7 +2945,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
     }
   });
 
-  await t.test('Ticket #08: On-demand Mermaid (0 fetch on plain doc, lazy SSE render, DSH slim HTML + offline reload hint + suggest auto-upgrade), 12-lang highlight & native <dialog> lightbox', async () => {
+  await t.test('On-demand Mermaid (0 fetch on plain doc, lazy SSE render, DSH sandboxed iframe worker_stdio gzip-base64 + utf8-chunk + retry), 12-lang highlight & native <dialog> lightbox', async () => {
     const md = [
       '# Plain Doc Without Mermaid',
       '',
@@ -3060,7 +3047,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
           id: 's_t08_mermaid',
           kind: 'replace',
           source: 'agent',
-          anchor: { exact: '待替换为流程图。' },
+          exact: '待替换为流程图。',
           replacement: '```mermaid\nflowchart LR\n  Start --> End\n```',
           reason: '补入流程图',
           severity: 'medium',
@@ -3075,119 +3062,342 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.waitForSelector('.pm-code-wrap.is-mermaid .pm-mermaid-stage svg', { timeout: 10000 });
       assert.equal(mermaidRequests.length, 1, 'Accepting Mermaid suggestion must reuse cached Mermaid singleton');
 
-      // 5. DSH offline surface: slim HTML without Mermaid + graceful offline reload hint + suggest auto-upgrade!
-      const plainDir = mkdtempSync(join(tmpdir(), 'planners-note-dsh-t08-'));
+      // 5. Ticket #05: Sandboxed DSH-style iframe + real worker_stdio (4 MiB OUTPUT_LIMIT) lazy command-channel Mermaid!
+      const plainDir = mkdtempSync(join(tmpdir(), 'planners-note-dsh-t05-'));
       const plainDocPath = join(plainDir, 'plain.md');
       writeFileSync(plainDocPath, '# Slim Surface\n\n普通正文段落。\n', 'utf8');
-      try {
-        const slimOut = await buildSurface({ docPath: plainDocPath });
-        assert.equal(slimOut.mermaid_inlined, false);
-        const slimBytes = statSync(slimOut.entry_path).size;
-        assert.ok(slimBytes < 1_200_000, `Expected slim DSH HTML < 1.2 MB, got ${slimBytes}`);
+      const cliPath = join(import.meta.dirname, '..', 'scripts', 'planners-note.mjs');
+      const siblingBridgePath = join(import.meta.dirname, '..', '..', 'planners-review-core', 'assets', 'review-bridge.js');
+      const realReviewBridgeSrc = existsSync(siblingBridgePath) ? readFileSync(siblingBridgePath, 'utf8') : null;
 
-        // Open slim surface offline when doc content already has a Mermaid block -> editable code + reload hint button
-        const dshPage = await context.newPage();
-        try {
-          const slimHtml = readFileSync(slimOut.entry_path, 'utf8');
-          const offlineBridge = `<script>
-            window.__REVIEW_BASE__ = 'http://localhost';
+      // Helper: mount real sandboxed DSH-style iframe backed by real worker_stdio with 4 MiB stdout line limit
+      const withSandboxedDshIframe = async (targetDocPath, fn) => {
+        const built = await buildSurface({ docPath: targetDocPath });
+        const surfaceBase = join(plainDir, '.planners-note', built.surface.id.split('/')[1]);
+        const worker = spawn(process.execPath, [cliPath, 'command', '--root', plainDir, '--worker-stdio', '--browser'], {
+          cwd: join(import.meta.dirname, '..'),
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        const WORKER_OUTPUT_LIMIT = 4 * 1024 * 1024;
+        const pendingReqs = new Map();
+        let workerSeq = 0;
+        let stdoutBuf = Buffer.alloc(0);
+        worker.stdout.on('data', (chunk) => {
+          stdoutBuf = Buffer.concat([stdoutBuf, chunk]);
+          let nl;
+          while ((nl = stdoutBuf.indexOf(0x0a)) !== -1) {
+            const lineBuf = stdoutBuf.subarray(0, nl);
+            stdoutBuf = stdoutBuf.subarray(nl + 1);
+            if (lineBuf.length > WORKER_OUTPUT_LIMIT) {
+              for (const p of pendingReqs.values()) p.reject(Error(`worker_stdio line exceeded 4 MiB OUTPUT_LIMIT: ${lineBuf.length}`));
+              pendingReqs.clear();
+              worker.kill('SIGKILL');
+              return;
+            }
+            const text = lineBuf.toString('utf8').trim();
+            if (!text) continue;
+            const msg = JSON.parse(text);
+            const entry = pendingReqs.get(msg.id);
+            if (entry) {
+              pendingReqs.delete(msg.id);
+              entry.resolve({ receipt: msg.receipt, lineBytes: lineBuf.length });
+            }
+          }
+        });
+        const runWorkerCmd = (payload) => new Promise((resolveCmd, rejectCmd) => {
+          workerSeq += 1;
+          const id = `cmd-${workerSeq}`;
+          pendingReqs.set(id, { resolve: resolveCmd, reject: rejectCmd });
+          worker.stdin.write(`${JSON.stringify({
+            id,
+            surface: { file: built.surface_path, base: surfaceBase, projectRoot: plainDir, host: 'dsh' },
+            payload,
+          })}\n`);
+        });
+
+        const mermaidCmdLog = [];
+        let failNextMermaid = false;
+        const fallbackBridgeScript = `<script>
+          (function () {
+            var nonce = 'n-' + Math.random().toString(36).slice(2);
+            var seq = 0, pending = new Map(), listeners = { changed: [] };
+            window.addEventListener('message', function (ev) {
+              var d = ev.data;
+              if (!d || d.__review !== true || d.nonce !== nonce) return;
+              if (d.type === 'result' && pending.has(d.id)) {
+                var p = pending.get(d.id); pending.delete(d.id);
+                if (d.ok) p.resolve(d.value); else p.reject(new Error(d.error || 'failed'));
+              } else if (d.type === 'changed') {
+                listeners.changed.forEach(function (fn) { fn(d.payload || {}); });
+              }
+            });
             window.ReviewBridge = {
-              connect: async () => ({
-                capabilities: ['command'],
-                command: async (req) => {
-                  if (req.route === 'open') {
-                    return {
-                      ok: true,
-                      path: 'plain.md',
-                      content: '# Slim Surface\\n\\n\`\`\`mermaid\\nflowchart LR\\n  X --> Y\\n\`\`\`\\n',
-                      sha256: 'slim123',
-                      lease: { status: 'unbound' },
-                      notes: [],
-                      suggestions: [],
-                      tasks: [],
+              connect: function () {
+                return new Promise(function (resolve) {
+                  function onInit(ev) {
+                    var d = ev.data;
+                    if (!d || d.__review !== true || d.type !== 'init' || d.nonce !== nonce) return;
+                    window.removeEventListener('message', onInit);
+                    var call = function (method, payload) {
+                      return new Promise(function (res, rej) {
+                        var id = ++seq;
+                        pending.set(id, { resolve: res, reject: rej });
+                        window.parent.postMessage({ __review: true, nonce: nonce, type: 'call', id: id, method: method, payload: payload }, '*');
+                      });
                     };
+                    resolve({
+                      capabilities: d.capabilities || ['command'],
+                      command: function (payload) { return call('command', payload); },
+                      asset: function (p) { return Promise.resolve(p); },
+                      wake: function (p) { return call('wake', p); },
+                      on: function (name, fn) { if (listeners[name]) listeners[name].push(fn); },
+                    });
                   }
-                  return { ok: true };
-                },
-                on: () => {},
-                wake: async () => ({ ok: true }),
-                asset: async (p) => p,
-              }),
+                  window.addEventListener('message', onInit);
+                  window.parent.postMessage({ __review: true, nonce: nonce, type: 'hello' }, '*');
+                });
+              },
             };
-          </script>`;
-          await dshPage.setContent(slimHtml.replace('{{REVIEW_BRIDGE}}', offlineBridge), { waitUntil: 'domcontentloaded' });
-          await dshPage.waitForSelector('.pm-code-wrap.is-mermaid.is-mermaid-unavailable .pm-mermaid-reload-btn');
-          const fallbackAudit = await dshPage.evaluate(() => {
-            const wrap = document.querySelector('.pm-code-wrap.is-mermaid.is-mermaid-unavailable');
-            const pre = wrap?.querySelector('.pm-code-pre');
-            const btn = wrap?.querySelector('.pm-mermaid-reload-btn');
-            return {
-              preVisible: Boolean(pre && pre.getBoundingClientRect().height > 10),
-              btnText: btn?.textContent?.trim() ?? '',
-              hasMermaidGlobal: Boolean(window.PlannersMermaid),
-            };
+          })();
+        </script>`;
+        const bridgeTag = realReviewBridgeSrc
+          ? `<script>\n${realReviewBridgeSrc.replaceAll('</script', '<\\/script')}\n</script>`
+          : fallbackBridgeScript;
+
+        const hostServer = createServer(async (req, res) => {
+          const u = new URL(req.url, 'http://127.0.0.1');
+          if (u.pathname === '/') {
+            res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+            res.end(`<!doctype html><html><body style="margin:0">
+              <iframe id="dsh-frame" sandbox="allow-scripts allow-same-origin" src="/review.page" style="width:1200px;height:780px;border:0"></iframe>
+              <script>
+                const frame = document.getElementById('dsh-frame');
+                let childNonce = '';
+                const post = (msg) => frame.contentWindow.postMessage(Object.assign({ __review: true, nonce: childNonce }, msg), '*');
+                window.__notifyChanged = () => post({ type: 'changed', payload: {} });
+                window.addEventListener('message', async (ev) => {
+                  if (ev.source !== frame.contentWindow) return;
+                  const d = ev.data;
+                  if (!d || d.__review !== true) return;
+                  if (d.type === 'hello') {
+                    childNonce = String(d.nonce || '');
+                    post({ type: 'init', capabilities: ['command'], host: 'dsh', surface: { id: 'test', title: 'Test' } });
+                    return;
+                  }
+                  if (d.type !== 'call' || d.nonce !== childNonce) return;
+                  if (d.method === 'command') {
+                    const r = await fetch('/api/review.command', {
+                      method: 'POST',
+                      headers: { 'content-type': 'application/json' },
+                      body: JSON.stringify(d.payload || {}),
+                    });
+                    const val = await r.json();
+                    post({ type: 'result', id: d.id, ok: true, value: val });
+                    return;
+                  }
+                  post({ type: 'result', id: d.id, ok: true, value: { ok: true } });
+                });
+              </script>
+            </body></html>`);
+            return;
+          }
+          if (u.pathname === '/review.page') {
+            const surfaceHtml = readFileSync(built.entry_path, 'utf8');
+            const injected = surfaceHtml.replace('{{REVIEW_BRIDGE}}', () => bridgeTag);
+            res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+            res.end(injected);
+            return;
+          }
+          if (u.pathname === '/api/review.command' && req.method === 'POST') {
+            const chunks = [];
+            for await (const c of req) chunks.push(c);
+            const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            if (payload?.route === 'mermaid_bundle' && failNextMermaid) {
+              failNextMermaid = false;
+              const failReceipt = { ok: false, code: 'transient_error', error: 'simulated transient error' };
+              mermaidCmdLog.push({ payload, receipt: failReceipt, lineBytes: 0 });
+              res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify(failReceipt));
+              return;
+            }
+            const { receipt, lineBytes } = await runWorkerCmd(payload);
+            if (payload?.route === 'mermaid_bundle') {
+              mermaidCmdLog.push({ payload, receipt, lineBytes });
+            }
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify(receipt));
+            return;
+          }
+          res.writeHead(404);
+          res.end('not found');
+        });
+        await new Promise((r) => hostServer.listen(0, '127.0.0.1', r));
+        const hostOrigin = `http://127.0.0.1:${hostServer.address().port}`;
+        const dshPage = await context.newPage();
+        const dshErrors = [];
+        dshPage.on('pageerror', (e) => dshErrors.push(String(e)));
+        dshPage.on('console', (m) => { if (m.type() === 'error') dshErrors.push(m.text()); });
+        try {
+          return await fn({
+            built,
+            hostOrigin,
+            dshPage,
+            dshErrors,
+            mermaidCmdLog,
+            setFailNextMermaid: (v) => { failNextMermaid = v; },
           });
-          assert.equal(fallbackAudit.preVisible, true, 'Unrendered offline Mermaid block must stay visible & editable');
-          assert.equal(fallbackAudit.btnText, '重载页面以渲染图表');
-          assert.equal(fallbackAudit.hasMermaidGlobal, false);
         } finally {
           await dshPage.close();
+          await new Promise((r) => hostServer.close(r));
+          worker.stdin.end();
+          worker.kill('SIGTERM');
         }
+      };
 
-        // Run CLI `suggest` with Mermaid replacement -> auto-upgrades DSH surface & emits mermaid_upgraded: true
-        const cliPath = join(import.meta.dirname, '..', 'scripts', 'planners-note.mjs');
-        const payload = JSON.stringify([{
-          id: 's_dsh_upgrade',
-          kind: 'replace',
-          anchor: { exact: '普通正文段落。' },
-          replacement: '```mermaid\nflowchart TD\n  Upgraded --> Works\n```',
-          reason: '自动升级 DSH Mermaid 渲染引擎',
-        }]);
-        const stdout = execFileSync(process.execPath, [cliPath, 'suggest', plainDocPath, '--json'], {
-          input: payload,
-          encoding: 'utf8',
-        });
-        const receipt = JSON.parse(stdout);
-        assert.equal(receipt.mermaid_upgraded, true);
-        const binding = JSON.parse(readFileSync(slimOut.binding_path, 'utf8'));
-        assert.equal(binding.mermaid_inlined, true);
+      try {
+        // 5a. Human types /mermaid inside sandboxed DSH iframe -> lazy gzip-base64 + blob: + revokeObjectURL + 0 reload
+        await withSandboxedDshIframe(plainDocPath, async ({ built, hostOrigin, dshPage, dshErrors, mermaidCmdLog }) => {
+          assert.equal('mermaid_inlined' in built, false);
+          assert.deepEqual(Object.keys(JSON.parse(readFileSync(built.binding_path, 'utf8'))).sort(), ['contract', 'doc']);
+          const slimHtml = readFileSync(built.entry_path, 'utf8');
+          assert.equal(slimHtml.includes('planners-note-mermaid'), false);
+          assert.equal(slimHtml.includes('var PlannersMermaid='), false);
+          assert.ok(statSync(built.entry_path).size < 1_200_000, 'Slim DSH HTML must stay < 1.2 MB');
 
-        // Re-open the auto-upgraded offline HTML -> renders Mermaid SVG completely offline!
-        const upgradedPage = await context.newPage();
-        try {
-          const upgradedHtml = readFileSync(slimOut.entry_path, 'utf8');
-          assert.ok(upgradedHtml.includes('var PlannersMermaid='));
-          const upgradedBridge = `<script>
-            window.__REVIEW_BASE__ = 'http://localhost';
-            window.ReviewBridge = {
-              connect: async () => ({
-                capabilities: ['command'],
-                command: async (req) => {
-                  if (req.route === 'open') {
-                    return {
-                      ok: true,
-                      path: 'plain.md',
-                      content: '# Slim Surface\\n\\n\`\`\`mermaid\\nflowchart TD\\n  Upgraded --> Works\\n\`\`\`\\n',
-                      sha256: 'up123',
-                      lease: { status: 'unbound' },
-                      notes: [],
-                      suggestions: [],
-                      tasks: [],
-                    };
-                  }
-                  return { ok: true };
-                },
-                on: () => {},
-                wake: async () => ({ ok: true }),
-                asset: async (p) => p,
-              }),
+          await dshPage.goto(hostOrigin, { waitUntil: 'domcontentloaded' });
+          const frame = dshPage.frameLocator('#dsh-frame');
+          await frame.locator('.ProseMirror').waitFor({ state: 'visible', timeout: 10000 });
+          await dshPage.evaluate(() => {
+            const win = document.getElementById('dsh-frame').contentWindow;
+            win.__bootToken = 'dsh-human-no-reload';
+            win.__blobLog = { created: [], revoked: [] };
+            const origCreate = win.URL.createObjectURL.bind(win.URL);
+            const origRevoke = win.URL.revokeObjectURL.bind(win.URL);
+            win.URL.createObjectURL = (b) => { const u = origCreate(b); win.__blobLog.created.push(u); return u; };
+            win.URL.revokeObjectURL = (u) => { win.__blobLog.revoked.push(u); return origRevoke(u); };
+          });
+          assert.equal(mermaidCmdLog.length, 0, 'Plain DSH doc must not fetch mermaid_bundle on open');
+          const mtimeBefore = statSync(built.entry_path).mtimeMs;
+
+          // Human types /mermaid + Enter
+          await frame.locator('.ProseMirror p').last().click();
+          await dshPage.keyboard.press('End');
+          await dshPage.keyboard.press('Enter');
+          await dshPage.keyboard.type('/mermaid');
+          await frame.locator('.cm-doc-slash-menu:not([hidden])').waitFor({ state: 'visible', timeout: 5000 });
+          await dshPage.keyboard.press('Enter');
+          await frame.locator('.pm-code-wrap.is-mermaid .pm-mermaid-stage svg').waitFor({ state: 'visible', timeout: 15000 });
+
+          const humanAudit = await dshPage.evaluate(() => {
+            const win = document.getElementById('dsh-frame').contentWindow;
+            return {
+              bootToken: win.__bootToken,
+              hasMermaid: Boolean(win.PlannersMermaid),
+              blobLog: win.__blobLog,
+              reloadBtnCount: win.document.querySelectorAll('.pm-mermaid-reload-btn').length,
             };
-          </script>`;
-          await upgradedPage.setContent(upgradedHtml.replace('{{REVIEW_BRIDGE}}', upgradedBridge), { waitUntil: 'domcontentloaded' });
-          await upgradedPage.waitForSelector('.pm-code-wrap.is-mermaid .pm-mermaid-stage svg', { timeout: 10000 });
-        } finally {
-          await upgradedPage.close();
-        }
+          });
+          assert.equal(humanAudit.bootToken, 'dsh-human-no-reload', 'Human /mermaid must not reload DSH iframe');
+          assert.equal(humanAudit.hasMermaid, true);
+          assert.equal(humanAudit.reloadBtnCount, 0);
+          assert.equal(humanAudit.blobLog.created.length, 1);
+          assert.deepEqual(humanAudit.blobLog.revoked, humanAudit.blobLog.created, 'blob: URL must be revoked immediately');
+          assert.equal(mermaidCmdLog.length, 1);
+          assert.equal(mermaidCmdLog[0].receipt.encoding, 'gzip-base64');
+          assert.ok(mermaidCmdLog[0].lineBytes < 2 * 1024 * 1024, 'worker_stdio line must be comfortably below 4 MiB');
+          assert.equal(statSync(built.entry_path).mtimeMs, mtimeBefore, 'DSH index.html must never be rebuilt');
+          assert.deepEqual(dshErrors, []);
+        });
+
+        // 5b. Agent pushes Mermaid replace suggestion -> lazy preview + accept in DSH iframe (0 rebuild, 0 reload)
+        const agentDocPath = join(plainDir, 'agent-suggest.md');
+        writeFileSync(agentDocPath, '# Agent Mermaid\n\n普通正文段落。\n', 'utf8');
+        await withSandboxedDshIframe(agentDocPath, async ({ built, hostOrigin, dshPage, dshErrors, mermaidCmdLog }) => {
+          await dshPage.goto(hostOrigin, { waitUntil: 'domcontentloaded' });
+          const frame = dshPage.frameLocator('#dsh-frame');
+          await frame.locator('.ProseMirror').waitFor({ state: 'visible', timeout: 10000 });
+          await dshPage.evaluate(() => {
+            const win = document.getElementById('dsh-frame').contentWindow;
+            win.__bootToken = 'dsh-agent-no-reload';
+            win.__blobLog = { created: [], revoked: [] };
+            const origCreate = win.URL.createObjectURL.bind(win.URL);
+            const origRevoke = win.URL.revokeObjectURL.bind(win.URL);
+            win.URL.createObjectURL = (b) => { const u = origCreate(b); win.__blobLog.created.push(u); return u; };
+            win.URL.revokeObjectURL = (u) => { win.__blobLog.revoked.push(u); return origRevoke(u); };
+          });
+          const mtimeBefore = statSync(built.entry_path).mtimeMs;
+          const htmlBefore = readFileSync(built.entry_path, 'utf8');
+
+          const payload = JSON.stringify([{
+            id: 's_dsh_lazy_mmd',
+            kind: 'replace',
+            exact: '普通正文段落。',
+            replacement: '```mermaid\nflowchart TD\n  Agent --> LazyBlob\n```',
+            reason: '命令通道懒加载 Mermaid',
+          }]);
+          const stdout = execFileSync(process.execPath, [cliPath, 'suggest', agentDocPath, '--json-stdin'], {
+            input: payload,
+            encoding: 'utf8',
+          });
+          const receipt = JSON.parse(stdout);
+          assert.equal(receipt.ok, true);
+          assert.equal('mermaid_upgraded' in receipt, false, 'suggest must not emit mermaid_upgraded');
+          assert.equal(statSync(built.entry_path).mtimeMs, mtimeBefore, 'suggest must not rebuild index.html');
+          assert.equal(readFileSync(built.entry_path, 'utf8'), htmlBefore);
+          assert.deepEqual(Object.keys(JSON.parse(readFileSync(built.binding_path, 'utf8'))).sort(), ['contract', 'doc']);
+
+          // Notify sandboxed iframe via ReviewBridge changed event -> lazy renders suggestion preview SVG!
+          await dshPage.evaluate(() => window.__notifyChanged());
+          await frame.locator('.pm-pmd-stack-ins[data-suggestion-id="s_dsh_lazy_mmd"] .pm-mermaid-stage svg').waitFor({ state: 'visible', timeout: 15000 });
+          assert.equal(mermaidCmdLog.length, 1);
+
+          // Accept suggestion -> live Mermaid block renders SVG reusing cached singleton
+          await frame.locator('.pm-pmd-stack-ins[data-suggestion-id="s_dsh_lazy_mmd"]').click();
+          await frame.locator('.pm-code-wrap.is-mermaid .pm-mermaid-stage svg').waitFor({ state: 'visible', timeout: 15000 });
+          assert.equal(mermaidCmdLog.length, 1, 'Accepting Mermaid suggestion must reuse cached singleton');
+          const agentAudit = await dshPage.evaluate(() => {
+            const win = document.getElementById('dsh-frame').contentWindow;
+            return { bootToken: win.__bootToken, blobLog: win.__blobLog };
+          });
+          assert.equal(agentAudit.bootToken, 'dsh-agent-no-reload');
+          assert.deepEqual(agentAudit.blobLog.revoked, agentAudit.blobLog.created);
+          assert.deepEqual(dshErrors, []);
+        });
+
+        // 5c. UTF-8 chunked fallback when DecompressionStream is unavailable + transient error retry button
+        const chunkDocPath = join(plainDir, 'chunk-retry.md');
+        writeFileSync(chunkDocPath, '# Chunk & Retry\n\n```mermaid\nflowchart LR\n  Retry --> Chunked\n```\n', 'utf8');
+        await withSandboxedDshIframe(chunkDocPath, async ({ hostOrigin, dshPage, dshErrors, mermaidCmdLog, setFailNextMermaid }) => {
+          await dshPage.addInitScript(() => {
+            try { Object.defineProperty(window, 'DecompressionStream', { value: undefined, configurable: true }); } catch {}
+          });
+          setFailNextMermaid(true);
+          await dshPage.goto(hostOrigin, { waitUntil: 'domcontentloaded' });
+          const frame = dshPage.frameLocator('#dsh-frame');
+          await frame.locator('.pm-code-wrap.is-mermaid.is-mermaid-unavailable .pm-mermaid-retry-btn').waitFor({ state: 'visible', timeout: 10000 });
+          const failAudit = await dshPage.evaluate(() => {
+            const win = document.getElementById('dsh-frame').contentWindow;
+            const wrap = win.document.querySelector('.pm-code-wrap.is-mermaid.is-mermaid-unavailable');
+            return {
+              preVisible: Boolean(wrap?.querySelector('.pm-code-pre')?.getBoundingClientRect().height > 10),
+              retryText: wrap?.querySelector('.pm-mermaid-retry-btn')?.textContent?.trim() ?? '',
+              reloadBtnCount: win.document.querySelectorAll('.pm-mermaid-reload-btn').length,
+            };
+          });
+          assert.equal(failAudit.preVisible, true, 'Source remains visible & editable on transient load error');
+          assert.equal(failAudit.retryText, '重试加载');
+          assert.equal(failAudit.reloadBtnCount, 0, 'Obsolete reload button must be gone');
+
+          // Click retry -> falls back to bounded utf8-chunk chunks and renders SVG cleanly!
+          await frame.locator('.pm-mermaid-retry-btn').click();
+          await frame.locator('.pm-code-wrap.is-mermaid .pm-mermaid-stage svg').waitFor({ state: 'visible', timeout: 15000 });
+          const chunkCalls = mermaidCmdLog.filter((c) => c.receipt?.encoding === 'utf8-chunk');
+          assert.ok(chunkCalls.length >= 2, `Expected multi-chunk utf8-chunk fallback, got ${chunkCalls.length}`);
+          for (const c of chunkCalls) {
+            assert.ok(c.lineBytes < 2 * 1024 * 1024, `Each utf8-chunk line must be < 2 MiB, got ${c.lineBytes}`);
+          }
+          assert.deepEqual(dshErrors, []);
+        });
       } finally {
         rmSync(plainDir, { recursive: true, force: true });
       }
@@ -3206,9 +3416,9 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
     }
     const { dir, docPath } = makeTempDoc(`${blocks.join('\n\n')}\n`);
     await pushSuggestions(docPath, [
-      { id: 's_300_1', kind: 'replace', anchor: { exact: 'token_40' }, replacement: 'TOKEN_40', reason: 'r1' },
-      { id: 's_300_2', kind: 'replace', anchor: { exact: 'token_120' }, replacement: 'TOKEN_120', reason: 'r2' },
-      { id: 's_300_3', kind: 'replace', anchor: { exact: 'token_220' }, replacement: 'TOKEN_220', reason: 'r3' },
+      { id: 's_300_1', kind: 'replace', exact: 'token_40', replacement: 'TOKEN_40', reason: 'r1' },
+      { id: 's_300_2', kind: 'replace', exact: 'token_120', replacement: 'TOKEN_120', reason: 'r2' },
+      { id: 's_300_3', kind: 'replace', exact: 'token_220', replacement: 'TOKEN_220', reason: 'r3' },
     ]);
     await addNote(docPath, { scope: 'fragment', text: '批注 A', anchor: { exact: 'token_50' } });
     await addNote(docPath, { scope: 'fragment', text: '批注 B', anchor: { exact: 'token_150' } });
@@ -3219,7 +3429,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
     try {
       await page.goto(srv.baseUrl, { waitUntil: 'domcontentloaded' });
       await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
-      await page.waitForSelector('#reviewDock:not([hidden])');
+      await page.waitForSelector('#reviewMicroBar:not([hidden])');
       await page.waitForSelector('#notesList .note-row');
       await page.waitForSelector('#toc button.toc-heading');
 
@@ -3229,7 +3439,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
 
       // Attach MutationObservers counting childList teardown/rebuilds across UI chrome
       await page.evaluate(() => {
-        window.__t08Mutations = { reviewDock: 0, notesList: 0, suggestionsDrawer: 0, tocList: 0 };
+        window.__t08Mutations = { reviewMicroBar: 0, notesList: 0, suggestionsDrawer: 0, tocList: 0 };
         const watch = (id, key) => {
           const el = document.getElementById(id);
           if (!el) return;
@@ -3239,7 +3449,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
             }
           }).observe(el, { childList: true, subtree: true });
         };
-        watch('reviewDock', 'reviewDock');
+        watch('reviewMicroBar', 'reviewMicroBar');
         watch('notesList', 'notesList');
         watch('suggestionsDrawer', 'suggestionsDrawer');
         watch('toc', 'tocList');
@@ -3252,7 +3462,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.waitForTimeout(80);
 
       const mutAfterCursor = await page.evaluate(() => ({ ...window.__t08Mutations }));
-      assert.equal(mutAfterCursor.reviewDock, 0, 'Cursor moves must not rebuild #reviewDock');
+      assert.equal(mutAfterCursor.reviewMicroBar, 0, 'Cursor moves must not rebuild #reviewMicroBar');
       assert.equal(mutAfterCursor.notesList, 0, 'Cursor moves must not rebuild #notesList');
       assert.equal(mutAfterCursor.suggestionsDrawer, 0, 'Cursor moves must not rebuild #suggestionsDrawer');
       assert.equal(mutAfterCursor.tocList, 0, 'Cursor moves must not rebuild #tocList');
@@ -3392,9 +3602,9 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
         id: 'flag-verified-ok',
         kind: 'flag',
         source: 'editor',
-        anchor: { exact: '毛利率达到 68.4%' },
+        exact: '毛利率达到 68.4%',
         reason: '请核实 Q3 财报原文毛利率口径',
-        verifyHint: '2026 Q3 财报利润表',
+        detail: '2026 Q3 财报利润表',
       },
     ]);
     const srv = await startServer({ docPath, port: 0, idleExitGraceMs: 0 });
@@ -3408,8 +3618,8 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
 
       // Check the flag -> #verifyFlagsBtn appears on Review Micro-bar
       await page.click('.cm-pmd-flag-badge[data-suggestion-id="flag-verified-ok"]');
-      await page.waitForSelector('#reviewDock:not([hidden]) #verifyFlagsBtn');
-      await page.click('#reviewDock #verifyFlagsBtn');
+      await page.waitForSelector('#reviewMicroBar:not([hidden]) #verifyFlagsBtn');
+      await page.click('#reviewMicroBar #verifyFlagsBtn');
       await page.waitForFunction(async () => {
         const res = await fetch('/api/tasks').then((r) => r.json());
         return res.tasks.some((tk) => tk.kind === 'flag_verify' && tk.status === 'pending');
@@ -3425,8 +3635,207 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
         !document.querySelector('.cm-pmd-flag[data-suggestion-id="flag-verified-ok"]')
         && !document.querySelector('.cm-pmd-flag-badge[data-suggestion-id="flag-verified-ok"]')
         && !document.querySelector('#flagChecklist')
-        && Boolean(document.querySelector('#reviewDock')?.hidden)
+        && Boolean(document.querySelector('#reviewMicroBar')?.hidden)
       ), undefined, { timeout: 4000 });
+    } finally {
+      await context.close();
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('Ticket #06: neutral flag detail hover/drawer copy & quiet locked-task recovery UI (task_release / task_cancel + Session Lease guard)', async () => {
+    const initial = [
+      '# 协议无关标记与卡死任务恢复',
+      '',
+      '本季度核心转化率为 42.5%，同时区域样本量达到 1200 例。',
+      '',
+      '第二段用于验证多条关联批注在解锁与退回草稿时完整保留原文。',
+      '',
+    ].join('\n');
+    const { dir, docPath } = makeTempDoc(initial);
+    await pushSuggestions(docPath, [
+      {
+        id: 'flag-with-detail',
+        kind: 'flag',
+        source: 'legal-review',
+        exact: '核心转化率为 42.5%',
+        reason: '需确认口径来源',
+        detail: '对照最新季报附注',
+      },
+      {
+        id: 'flag-empty-meta',
+        kind: 'flag',
+        source: 'general',
+        exact: '区域样本量达到 1200 例',
+        reason: '',
+        detail: '',
+      },
+    ]);
+    const n1 = await addNote(docPath, { text: '第一条关键批注内容', anchor: { exact: '核心转化率为 42.5%' } });
+    const n2 = await addNote(docPath, { text: '第二条关键批注内容', anchor: { exact: '第二段用于验证多条关联批注在解锁与退回草稿时完整保留原文。' } });
+
+    const srv = await startServer({ docPath, port: 0, sessionId: 'sess-t06-owner', idleExitGraceMs: 0 });
+    const context = await browser.newContext({ viewport: { width: 1360, height: 860 } });
+    const page = await context.newPage();
+
+    const recoveryApiCalls = [];
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && req.url().includes('/api/task/')) {
+        recoveryApiCalls.push(new URL(req.url()).pathname);
+      }
+    });
+
+    try {
+      await page.goto(srv.url, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
+      await page.waitForSelector('.cm-pmd-flag[data-suggestion-id="flag-with-detail"]');
+      await page.waitForSelector('#flagChecklist .flag-check-row[data-suggestion-id="flag-with-detail"]');
+      await page.waitForSelector('#flagChecklist .flag-check-row[data-suggestion-id="flag-empty-meta"]');
+
+      // 1. Neutral flag hover popover & right-drawer checklist (ZERO hardcoded "核查方向：")
+      await page.hover('.cm-pmd-flag[data-suggestion-id="flag-with-detail"]');
+      const detailPop = await page.evaluate(() => ({
+        hidden: document.querySelector('#suggestionPopover')?.hidden,
+        text: document.querySelector('#suggestionPopover')?.innerText ?? '',
+      }));
+      assert.equal(detailPop.hidden, false);
+      assert.equal(detailPop.text, '需确认口径来源\n对照最新季报附注');
+      assert.equal(detailPop.text.includes('核查方向'), false);
+
+      await page.hover('.cm-pmd-flag[data-suggestion-id="flag-empty-meta"]');
+      const emptyPop = await page.evaluate(() => ({
+        hidden: document.querySelector('#suggestionPopover')?.hidden,
+        text: document.querySelector('#suggestionPopover')?.innerText ?? '',
+      }));
+      assert.equal(emptyPop.hidden, false);
+      assert.equal(emptyPop.text, '已标记，点击勾选回流跟进');
+      assert.equal(emptyPop.text.includes('核查方向'), false);
+
+      const drawerCopy = await page.evaluate(() => {
+        const detailMeta = document.querySelector('#flagChecklist .flag-check-row[data-suggestion-id="flag-with-detail"] .flag-check-meta')?.textContent?.trim();
+        const emptyMeta = document.querySelector('#flagChecklist .flag-check-row[data-suggestion-id="flag-empty-meta"] .flag-check-meta')?.textContent?.trim();
+        const drawerText = document.querySelector('#suggestionsDrawer')?.textContent ?? '';
+        const badgeTitle = document.querySelector('.cm-pmd-flag-badge[data-suggestion-id="flag-empty-meta"]')?.getAttribute('title') ?? '';
+        return { detailMeta, emptyMeta, drawerText, badgeTitle };
+      });
+      assert.equal(drawerCopy.detailMeta, '需确认口径来源 · 对照最新季报附注');
+      assert.equal(drawerCopy.emptyMeta, '待跟进');
+      assert.equal(drawerCopy.drawerText.includes('核查方向'), false);
+      assert.equal(drawerCopy.badgeTitle, '已标记，点击勾选回流跟进');
+
+      // 2. Submit both notes and claim the task -> both rows become locked ("处理中") with quiet hover-only recovery control
+      await page.click('#notesSubmit');
+      await page.waitForFunction(() => {
+        const rows = [...document.querySelectorAll('#notesList .note-row:not(.note-draft):not(.is-handled)')];
+        return rows.length === 2 && rows.every((r) => r.textContent.includes('已派发'));
+      });
+      const taken1 = await takeNextTask(docPath);
+      assert.equal(taken1.task?.status, 'claimed');
+
+      await page.waitForFunction((ids) => ids.every((id) => {
+        const row = document.querySelector(`#notesList .note-row[data-note-id="${id}"]`);
+        return Boolean(
+          row
+          && row.classList.contains('is-locked')
+          && row.textContent.includes('处理中')
+          && row.querySelectorAll('.note-edit-btn, .note-reopen-btn, .note-delete-btn').length === 0
+          && row.querySelectorAll('.note-recovery-toggle').length === 1,
+        );
+      }), [n1.note.id, n2.note.id]);
+
+      // Quiet at rest: recovery toggle lives inside hover-revealed .note-row-actions (opacity 0 until hover/focus)
+      const quietAtRest = await page.evaluate((id) => {
+        const row = document.querySelector(`#notesList .note-row[data-note-id="${id}"]`);
+        const actions = row?.querySelector('.note-row-actions');
+        return {
+          actionsOpacity: actions ? getComputedStyle(actions).opacity : null,
+          barCount: row?.querySelectorAll('.note-recovery-bar').length ?? 0,
+        };
+      }, n1.note.id);
+      assert.equal(quietAtRest.actionsOpacity, '0', 'Locked-task recovery toggle must remain visually quiet at rest');
+      assert.equal(quietAtRest.barCount, 0, 'Recovery actions strip must stay collapsed until user clicks toggle');
+
+      // Open quiet recovery strip -> Esc closes it cleanly
+      const row1 = page.locator(`#notesList .note-row[data-note-id="${n1.note.id}"]`);
+      await row1.hover();
+      await row1.locator('.note-recovery-toggle').click();
+      await page.waitForSelector(`#notesList .note-row[data-note-id="${n1.note.id}"] .note-recovery-bar`);
+      await page.keyboard.press('Escape');
+      await page.waitForFunction(() => !document.querySelector('#notesList .note-recovery-bar'));
+
+      // 3. Click "解锁待处理" (`task_release`) -> unlocks task back to pending & unlocks BOTH linked notes with zero text loss!
+      recoveryApiCalls.length = 0;
+      await row1.hover();
+      await row1.locator('.note-recovery-toggle').click();
+      await page.waitForSelector(`#notesList .note-row[data-note-id="${n1.note.id}"] .note-recovery-release`);
+      await row1.locator('.note-recovery-release').click();
+
+      await page.waitForFunction((ids) => ids.every((id) => {
+        const row = document.querySelector(`#notesList .note-row[data-note-id="${id}"]`);
+        return Boolean(
+          row
+          && !row.classList.contains('is-locked')
+          && row.textContent.includes('已派发')
+          && row.querySelectorAll('.note-reopen-btn').length === 1,
+        );
+      }), [n1.note.id, n2.note.id]);
+
+      assert.deepEqual(recoveryApiCalls, ['/api/task/release']);
+      const releasedTask = (await listTasks(docPath)).tasks.find((tk) => tk.id === taken1.task.id);
+      assert.equal(releasedTask?.status, 'pending');
+      const notesAfterRelease = (await listNotes(docPath)).notes;
+      assert.deepEqual(notesAfterRelease.map((n) => n.text), ['第一条关键批注内容', '第二条关键批注内容']);
+
+      // 4. Re-claim the task -> click "退回草稿" (`task_cancel`) -> cancels task & reverts BOTH linked notes to draft with 100% text preserved!
+      const taken2 = await takeNextTask(docPath);
+      assert.equal(taken2.task?.status, 'claimed');
+      await page.waitForSelector(`#notesList .note-row.is-locked[data-note-id="${n1.note.id}"] .note-recovery-toggle`);
+
+      recoveryApiCalls.length = 0;
+      await row1.hover();
+      await row1.locator('.note-recovery-toggle').click();
+      await page.waitForSelector(`#notesList .note-row[data-note-id="${n1.note.id}"] .note-recovery-cancel`);
+      await row1.locator('.note-recovery-cancel').click();
+
+      await page.waitForFunction((ids) => (
+        ids.every((id) => {
+          const row = document.querySelector(`#notesList .note-row[data-note-id="${id}"]`);
+          return Boolean(
+            row
+            && !row.classList.contains('is-locked')
+            && !row.textContent.includes('处理中')
+            && !row.textContent.includes('已派发'),
+          );
+        })
+        && document.querySelector('#notesSubmit')?.textContent?.includes('(2)')
+        && document.querySelector('#notesSubmit')?.disabled === false
+      ), [n1.note.id, n2.note.id]);
+
+      assert.deepEqual(recoveryApiCalls, ['/api/task/cancel']);
+      const cancelledTask = (await listTasks(docPath, { includeAll: true })).tasks.find((tk) => tk.id === taken2.task.id);
+      assert.equal(cancelledTask?.status, 'cancelled');
+      const notesAfterCancel = (await listNotes(docPath)).notes;
+      assert.deepEqual(notesAfterCancel.map((n) => n.status), ['draft', 'draft']);
+      assert.deepEqual(notesAfterCancel.map((n) => n.task_id), [null, null]);
+      assert.deepEqual(notesAfterCancel.map((n) => n.text), ['第一条关键批注内容', '第二条关键批注内容']);
+
+      // 5. Active Session Lease guard: when superseded, locked-task recovery control is disabled and blocked
+      await page.click('#notesSubmit');
+      await page.waitForFunction((id) => (
+        document.querySelector(`#notesList .note-row[data-note-id="${id}"]`)?.textContent?.includes('已派发')
+      ), n1.note.id);
+      const taken3 = await takeNextTask(docPath);
+      assert.equal(taken3.task?.status, 'claimed');
+      await page.waitForSelector(`#notesList .note-row.is-locked[data-note-id="${n1.note.id}"] .note-recovery-toggle`);
+
+      await acquireLease(docPath, { sessionId: 'sess-t06-takeover', runtime: 'local' });
+      await page.waitForSelector('#sessionState.is-superseded');
+      const recoveryDisabled = await page.evaluate((id) => {
+        const btn = document.querySelector(`#notesList .note-row[data-note-id="${id}"] .note-recovery-toggle`);
+        return Boolean(btn?.disabled);
+      }, n1.note.id);
+      assert.equal(recoveryDisabled, true, 'Superseded session must disable locked-task recovery toggle');
     } finally {
       await context.close();
       await srv.close();

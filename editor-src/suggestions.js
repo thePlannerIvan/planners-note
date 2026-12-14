@@ -197,9 +197,11 @@ export function formatSuggestionRationale(suggestion) {
   if (!suggestion) return '';
   if (suggestion.kind === 'flag') {
     const parts = [];
-    if (suggestion.reason) parts.push(suggestion.reason);
-    if (suggestion.verifyHint) parts.push(`核查方向：${suggestion.verifyHint}`);
-    return parts.join('\n') || '疑似存在事实风险，点击标记为待查证';
+    const reason = typeof suggestion.reason === 'string' ? suggestion.reason.trim() : '';
+    const detail = typeof suggestion.detail === 'string' ? suggestion.detail.trim() : '';
+    if (reason) parts.push(reason);
+    if (detail) parts.push(detail);
+    return parts.join('\n') || '已标记，点击勾选回流跟进';
   }
   const sev = suggestion.severity && SEVERITY_LABEL[suggestion.severity]
     ? `【${SEVERITY_LABEL[suggestion.severity]}】`

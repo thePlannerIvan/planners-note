@@ -5,14 +5,15 @@
  * - Auto-exit grace timer after last SSE client disconnects
  * - Strict single-doc session lease verification on ALL mutating routes
  */
-import { existsSync, readFileSync, realpathSync, statSync, watch } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readAssetCached } from './assets.mjs';
-import { sha256, stateDirFor } from './doc-io.mjs';
-import { acquireLease, isPidAlive, leasePathFor, presencePathFor, readLease, readPublicLeaseSync } from './lease.mjs';
-import { openDocumentSnapshot, syncSidecarHead } from './review-queue.mjs';
+import { sha256, stateDirFor, watchDir } from './doc-io.mjs';
+import { acquireLease, isPidAlive, readLease, readPublicLeaseSync } from './lease.mjs';
+import { openDocumentSnapshot, syncSidecarHead } from './doc-sync.mjs';
 import { dispatchRoute, httpStatusForError, resolveHttpRoute } from './router.mjs';
 
 const HERE = fileURLToPath(new URL('../..', import.meta.url));
@@ -46,7 +47,7 @@ function serveStaticShellAsset(reqPath, res) {
 }
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_IDLE_EXIT_GRACE_MS = 120_000;
-const SSE_KEEPALIVE_MS = 25_000;
+export const DEFAULT_SSE_KEEPALIVE_MS = 25_000;
 
 let cachedIndexHtml = null;
 function loadIndexHtml(htmlPath = DEFAULT_HTML_PATH) {
@@ -116,6 +117,7 @@ export async function startServer({
   runtime = 'local',
   onTask = null,
   idleExitGraceMs = DEFAULT_IDLE_EXIT_GRACE_MS,
+  sseKeepaliveMs = DEFAULT_SSE_KEEPALIVE_MS,
   onClose = null,
   htmlPath = DEFAULT_HTML_PATH,
 } = {}) {
@@ -160,8 +162,7 @@ export async function startServer({
 
   const WATCHED_SIDECAR_LIST = [
     'suggestions.json',
-    'tasks.json',
-    'notes.json',
+    'queue.json',
     'lease.json',
     'presence.json',
     'lease-history.json',
@@ -169,12 +170,18 @@ export async function startServer({
   const LEASE_SIDECAR_FILES = new Set(['lease.json', 'presence.json', 'lease-history.json']);
   const CONTENT_SIDECAR_MAP = [
     ['suggestions.json', 'suggestions_updated'],
-    ['tasks.json', 'tasks_updated'],
-    ['notes.json', 'notes_updated'],
   ];
+  const EMPTY_ARRAY_SHA = sha256('[]');
+
+  const docName = basename(file);
+  const docDir = dirname(file);
+  const sdir = stateDirFor(file);
+  const sdirName = basename(sdir);
 
   function matchWatchedSidecar(filename) {
-    if (!filename) return '*';
+    if (!filename || filename === sdirName || filename === 'write.lock' || filename.startsWith('.write.lock.rel.')) {
+      return '*';
+    }
     for (const name of WATCHED_SIDECAR_LIST) {
       if (filename === name || filename.startsWith(`${name}.`)) return name;
     }
@@ -196,23 +203,11 @@ export async function startServer({
     ]);
   }
 
-  const leaseFile = leasePathFor(file);
-  const presenceFile = presencePathFor(file);
-
-  function statSigOf(filePath) {
-    try {
-      const st = statSync(filePath);
-      return `${st.ino}:${st.size}:${st.mtimeMs}`;
-    } catch {
-      return null;
-    }
-  }
-
   let lastLeaseView = readPublicLeaseSync(file);
   let lastLeaseSig = leaseTransitionSig(lastLeaseView);
-  let lastLeaseFileStat = statSigOf(leaseFile);
-  let lastPresenceFileStat = statSigOf(presenceFile);
-  let presenceMonitorTimer = null;
+  const effectiveSseKeepaliveMs = Number.isFinite(sseKeepaliveMs) && sseKeepaliveMs > 0
+    ? sseKeepaliveMs
+    : DEFAULT_SSE_KEEPALIVE_MS;
   let sseKeepaliveTimer = null;
 
   function armIdleExitTimer() {
@@ -246,6 +241,7 @@ export async function startServer({
             syncSseKeepalive();
             return;
           }
+          checkWaiterLiveness();
           for (const client of sseClients) {
             try {
               client.write(': keepalive\n\n');
@@ -254,11 +250,10 @@ export async function startServer({
             }
           }
           if (sseClients.size === 0) {
-            syncPresenceMonitor();
             syncSseKeepalive();
             armIdleExitTimer();
           }
-        }, SSE_KEEPALIVE_MS);
+        }, effectiveSseKeepaliveMs);
         sseKeepaliveTimer.unref?.();
       }
     } else if (sseKeepaliveTimer) {
@@ -279,8 +274,6 @@ export async function startServer({
   }
 
   function pollLeaseTransition() {
-    lastLeaseFileStat = statSigOf(leaseFile);
-    lastPresenceFileStat = statSigOf(presenceFile);
     const nextView = readPublicLeaseSync(file);
     const nextSig = leaseTransitionSig(nextView);
     if (nextSig !== lastLeaseSig) {
@@ -290,31 +283,10 @@ export async function startServer({
     }
   }
 
-  // Lightweight stat-only + PID-liveness monitor while SSE clients are connected:
-  // - Zero file writes, zero write.lock, zero JSON reads when file stat metadata is unchanged.
-  // - Guarantees delivery of presence/takeover transitions even if OS FSEvents coalesces/drops
-  //   a fresh-directory event or a waiter process crashes via SIGKILL.
-  function syncPresenceMonitor() {
-    if (sseClients.size > 0 && !closed) {
-      if (!presenceMonitorTimer) {
-        presenceMonitorTimer = setInterval(() => {
-          if (closed || sseClients.size === 0) {
-            syncPresenceMonitor();
-            return;
-          }
-          const curLeaseStat = statSigOf(leaseFile);
-          const curPresenceStat = statSigOf(presenceFile);
-          const curPid = lastLeaseView?.waiter_online ? lastLeaseView.waiter?.pid : null;
-          const waiterDied = Boolean(curPid && !isPidAlive(curPid));
-          if (curLeaseStat !== lastLeaseFileStat || curPresenceStat !== lastPresenceFileStat || waiterDied) {
-            pollLeaseTransition();
-          }
-        }, 250);
-        presenceMonitorTimer.unref?.();
-      }
-    } else if (presenceMonitorTimer) {
-      clearInterval(presenceMonitorTimer);
-      presenceMonitorTimer = null;
+  function checkWaiterLiveness() {
+    const curPid = lastLeaseView?.waiter_online ? lastLeaseView.waiter?.pid : null;
+    if (curPid && !isPidAlive(curPid)) {
+      pollLeaseTransition();
     }
   }
 
@@ -322,6 +294,21 @@ export async function startServer({
     if (!existsSync(filePath)) return null;
     try {
       return sha256(readFileSync(filePath));
+    } catch {
+      return null;
+    }
+  }
+
+  function readQueueSectionSigs(queuePath) {
+    if (!existsSync(queuePath)) {
+      return { notesSig: EMPTY_ARRAY_SHA, tasksSig: EMPTY_ARRAY_SHA };
+    }
+    try {
+      const parsed = JSON.parse(readFileSync(queuePath, 'utf8'));
+      return {
+        notesSig: Array.isArray(parsed?.notes) ? sha256(JSON.stringify(parsed.notes)) : EMPTY_ARRAY_SHA,
+        tasksSig: Array.isArray(parsed?.tasks) ? sha256(JSON.stringify(parsed.tasks)) : EMPTY_ARRAY_SHA,
+      };
     } catch {
       return null;
     }
@@ -339,6 +326,20 @@ export async function startServer({
         broadcast(evName, { updated_at: new Date().toISOString() });
       }
     }
+    if (checkAll || changedFiles.has('queue.json')) {
+      const qSigs = readQueueSectionSigs(join(sdir, 'queue.json'));
+      if (qSigs) {
+        const nowIso = new Date().toISOString();
+        if (qSigs.tasksSig !== sidecarShas.get('queue:tasks')) {
+          sidecarShas.set('queue:tasks', qSigs.tasksSig);
+          broadcast('tasks_updated', { updated_at: nowIso });
+        }
+        if (qSigs.notesSig !== sidecarShas.get('queue:notes')) {
+          sidecarShas.set('queue:notes', qSigs.notesSig);
+          broadcast('notes_updated', { updated_at: nowIso });
+        }
+      }
+    }
     const leaseTouched = checkAll || [...LEASE_SIDECAR_FILES].some((name) => changedFiles.has(name));
     if (leaseTouched) {
       pollLeaseTransition();
@@ -350,15 +351,21 @@ export async function startServer({
     const sig = sidecarFileSig(join(stateDirFor(file), name));
     if (sig) sidecarShas.set(name, sig);
   }
+  const initialQueueSigs = readQueueSectionSigs(join(stateDirFor(file), 'queue.json'));
+  sidecarShas.set('queue:notes', initialQueueSigs?.notesSig ?? EMPTY_ARRAY_SHA);
+  sidecarShas.set('queue:tasks', initialQueueSigs?.tasksSig ?? EMPTY_ARRAY_SHA);
 
-  const docName = basename(file);
-  const docDir = dirname(file);
-  const sdir = stateDirFor(file);
   let docWatchTimer = null;
   let stateWatchTimer = null;
   const pendingSidecarFiles = new Set();
+  let resolveStateWatchReady = null;
+  let stateWatchReady = process.platform !== 'darwin';
+  const stateWatchReadyPromise = stateWatchReady
+    ? Promise.resolve()
+    : new Promise((done) => { resolveStateWatchReady = done; });
+  const watchProbeName = `.watch-probe.${process.pid}.${randomBytes(3).toString('hex')}`;
 
-  const docWatcher = watch(docDir, (_ev, filename) => {
+  const docWatcher = watchDir(docDir, (_ev, filename) => {
     if (closed) return;
     if (filename && filename !== docName) return;
     if (docWatchTimer) clearTimeout(docWatchTimer);
@@ -378,8 +385,14 @@ export async function startServer({
     }, 15);
   });
 
-  const stateWatcher = watch(sdir, (_ev, filename) => {
+  const stateWatcher = watchDir(sdir, (_ev, filename) => {
     if (closed) return;
+    if (!stateWatchReady && (filename === watchProbeName || filename === sdirName || !filename)) {
+      stateWatchReady = true;
+      resolveStateWatchReady?.();
+      if (filename === watchProbeName) return;
+    }
+    if (filename === watchProbeName) return;
     const matched = matchWatchedSidecar(filename);
     if (!matched) return;
     pendingSidecarFiles.add(matched);
@@ -446,12 +459,10 @@ export async function startServer({
           connection: 'keep-alive',
         });
         sseClients.add(res);
-        syncPresenceMonitor();
         syncSseKeepalive();
         res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, sha256: lastDocSha })}\n\n`);
         req.on('close', () => {
           sseClients.delete(res);
-          syncPresenceMonitor();
           syncSseKeepalive();
           armIdleExitTimer();
         });
@@ -488,20 +499,22 @@ export async function startServer({
               lastDocSha = data.sha256;
               return;
             }
-            const sidecarFile = eventName === 'suggestions_updated'
-              ? 'suggestions.json'
-              : eventName === 'tasks_updated'
-                ? 'tasks.json'
-                : eventName === 'notes_updated'
-                  ? 'notes.json'
-                  : null;
-            if (sidecarFile) {
-              const sig = sidecarFileSig(join(sdir, sidecarFile));
-              if (sig) sidecarShas.set(sidecarFile, sig);
+            if (eventName === 'suggestions_updated') {
+              const sig = sidecarFileSig(join(sdir, 'suggestions.json'));
+              if (sig) sidecarShas.set('suggestions.json', sig);
+            } else if (eventName === 'tasks_updated' || eventName === 'notes_updated') {
+              const qSigs = readQueueSectionSigs(join(sdir, 'queue.json'));
+              if (qSigs) {
+                if (eventName === 'tasks_updated') sidecarShas.set('queue:tasks', qSigs.tasksSig);
+                if (eventName === 'notes_updated') sidecarShas.set('queue:notes', qSigs.notesSig);
+              }
             }
             broadcast(eventName, data);
           },
         });
+        if (httpRoute.route === 'lease' || httpRoute.route === 'open') {
+          pollLeaseTransition();
+        }
         const status = out?.ok === false ? httpStatusForError(out) : 200;
         return sendJson(res, status, out);
       }
@@ -546,10 +559,6 @@ export async function startServer({
     if (exitTimer) clearTimeout(exitTimer);
     if (docWatchTimer) clearTimeout(docWatchTimer);
     if (stateWatchTimer) clearTimeout(stateWatchTimer);
-    if (presenceMonitorTimer) {
-      clearInterval(presenceMonitorTimer);
-      presenceMonitorTimer = null;
-    }
     if (sseKeepaliveTimer) {
       clearInterval(sseKeepaliveTimer);
       sseKeepaliveTimer = null;
@@ -569,6 +578,23 @@ export async function startServer({
     server.once('error', reject);
     server.listen(port, host, done);
   });
+
+  if (!stateWatchReady) {
+    const probePath = join(sdir, watchProbeName);
+    try {
+      for (let attempt = 0; attempt < 15 && !stateWatchReady && !closed; attempt += 1) {
+        writeFileSync(probePath, String(attempt), 'utf8');
+        await Promise.race([
+          stateWatchReadyPromise,
+          new Promise((done) => setTimeout(done, 15)),
+        ]);
+      }
+    } catch {
+      /* ignore readiness probe errors */
+    } finally {
+      try { unlinkSync(probePath); } catch { /* ignore */ }
+    }
+  }
 
   const addr = server.address();
   const baseUrl = `http://${host}:${addr.port}`;

@@ -689,7 +689,7 @@ export function buildMarkdownRawToPlainMap(rawMd, baseOffset = 0) {
   };
 
   for (const blk of scanMarkdownBlocks(src, { allowFrontmatter: true })) {
-    if (blk.type === 'hr' || blk.isImage || blk.type === 'image' || blk.type === 'link_ref_def') continue;
+    if (blk.type === 'hr' || blk.isImage || blk.type === 'link_ref_def') continue;
     if (blk.type === 'frontmatter') {
       state.markPendingSep();
       for (let i = blk.from; i < blk.to; i += 1) state.emit(src[i], baseOffset + i, baseOffset + i + 1);

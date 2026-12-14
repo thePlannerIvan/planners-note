@@ -9,28 +9,34 @@
  * ALL route definitions, lease enforcement, model-only boundaries, and business
  * dispatch live here.
  */
-import { saveUploadedAsset } from './assets.mjs';
+import { readMermaidBundlePayload, saveUploadedAsset } from './assets.mjs';
 import { listVersions } from './history.mjs';
-import { publicLeaseView, readPublicLeaseCached, renewLease, verifyLease } from './lease.mjs';
+import { readPublicLeaseCached, verifyLease } from './lease.mjs';
+import {
+  openDocumentSnapshot,
+  restoreHistoryVersion,
+  syncDocument,
+} from './doc-sync.mjs';
 import {
   acceptAllSuggestions,
+  decideSuggestion,
+  listSuggestions,
+  pushSuggestions,
+} from './suggestions-store.mjs';
+import {
   addNote,
+  cancelTask,
   claimTask,
   completeTask,
-  decideSuggestion,
   deleteNote,
   dispatchFlags,
   listNotes,
-  listSuggestions,
   listTasks,
-  openDocumentSnapshot,
-  pushSuggestions,
+  releaseTask,
   reopenNote,
-  restoreHistoryVersion,
   submitNotes,
-  syncDocument,
   updateNote,
-} from './review-queue.mjs';
+} from './collab-queue.mjs';
 
 export const MODEL_ONLY_ROUTES = new Set(['claim', 'complete', 'suggest']);
 
@@ -48,8 +54,9 @@ export const FORBIDDEN_CODES = new Set([
 export const BAD_REQUEST_CODES = new Set([
   'sync_request', 'suggest_shape', 'suggest_kind', 'suggest_source', 'suggest_severity',
   'suggest_replacement', 'suggest_request', 'suggest_decision', 'suggest_missing',
-  'suggestion_anchor', 'flags_empty',
+  'suggestion_anchor', 'anchor_not_found', 'anchor_ambiguous', 'anchor_nth_out_of_range', 'flags_empty',
   'note_text', 'note_scope', 'note_id', 'note_missing', 'note_state', 'notes_empty',
+  'task_id', 'task_missing', 'task_status', 'task_cancelled', 'task_request',
   'history_request', 'history_id', 'history_missing',
   'asset_request', 'asset_type', 'asset_content', 'asset_missing',
 ]);
@@ -101,21 +108,6 @@ export const ROUTES = Object.freeze({
     }),
   }),
 
-  heartbeat: Object.freeze({
-    http: Object.freeze({ method: 'POST', path: '/api/lease/heartbeat' }),
-    mutating: true,
-    requireLease: false,
-    handler: async ({ docPath, body, auth }) => {
-      const renewed = await renewLease(docPath, {
-        sessionId: auth.sessionId,
-        bindToken: auth.bindToken,
-        ownerPid: body?.owner_pid ?? null,
-        waiter: Boolean(body?.waiter),
-      });
-      return { ok: true, lease: await publicLeaseView(renewed.lease) };
-    },
-  }),
-
   sync: Object.freeze({
     http: Object.freeze({ method: 'POST', path: '/api/sync' }),
     mutating: true,
@@ -153,10 +145,13 @@ export const ROUTES = Object.freeze({
     modelOnly: true,
     handler: async ({ docPath, body, emit }) => {
       const out = await pushSuggestions(docPath, body);
-      emit?.('suggestions_updated', {
-        added: out.added?.length ?? 0,
-        ...(out.dismissed?.length ? { dismissed: out.dismissed } : {}),
-      });
+      const committed = (out.added?.length ?? 0) + (out.dismissed?.length ?? 0);
+      if (committed > 0) {
+        emit?.('suggestions_updated', {
+          added: out.added?.length ?? 0,
+          ...(out.dismissed?.length ? { dismissed: out.dismissed } : {}),
+        });
+      }
       return out;
     },
   }),
@@ -291,7 +286,45 @@ export const ROUTES = Object.freeze({
     http: Object.freeze({ method: 'GET', path: '/api/tasks' }),
     mutating: false,
     requireLease: false,
-    handler: async ({ docPath, body }) => listTasks(docPath, { status: body?.status ?? null }),
+    handler: async ({ docPath, body }) => {
+      const includeAll = body?.includeAll === true
+        || body?.include_all === true
+        || body?.all === true
+        || body?.all === '1'
+        || body?.all === 'true';
+      return listTasks(docPath, {
+        status: body?.status ?? null,
+        includeAll,
+      });
+    },
+  }),
+
+  task_release: Object.freeze({
+    http: Object.freeze({ method: 'POST', path: '/api/task/release' }),
+    mutating: true,
+    requireLease: true,
+    handler: async ({ docPath, body, emit }) => {
+      const out = await releaseTask(docPath, body);
+      emit?.('tasks_updated', { task_id: out.task.id, status: out.task.status, action: 'release' });
+      if (out.task?.kind === 'notes') {
+        emit?.('notes_updated', { task_id: out.task.id, action: 'release' });
+      }
+      return out;
+    },
+  }),
+
+  task_cancel: Object.freeze({
+    http: Object.freeze({ method: 'POST', path: '/api/task/cancel' }),
+    mutating: true,
+    requireLease: true,
+    handler: async ({ docPath, body, emit }) => {
+      const out = await cancelTask(docPath, body);
+      emit?.('tasks_updated', { task_id: out.task.id, status: out.task.status, action: 'cancel' });
+      if (out.task?.kind === 'notes' || (out.reverted_note_ids?.length ?? 0) > 0) {
+        emit?.('notes_updated', { task_id: out.task.id, action: 'cancel' });
+      }
+      return out;
+    },
   }),
 
   claim: Object.freeze({
@@ -312,9 +345,6 @@ export const ROUTES = Object.freeze({
       emit?.('tasks_updated', { task_id: out.task.id, status: out.task.status });
       if (out.task?.kind === 'notes') {
         emit?.('notes_updated', { task_id: out.task.id, action: 'complete' });
-      }
-      if (out.suggestions_mutated) {
-        emit?.('suggestions_updated', { dismissed: out.dismissed });
       }
       return out;
     },
@@ -349,6 +379,13 @@ export const ROUTES = Object.freeze({
       bytesBase64: body?.bytes_base64,
       sourcePath: body?.source_path,
     }),
+  }),
+
+  mermaid_bundle: Object.freeze({
+    http: null,
+    mutating: false,
+    requireLease: false,
+    handler: async ({ body }) => readMermaidBundlePayload(body),
   }),
 });
 

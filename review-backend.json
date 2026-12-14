@@ -9,7 +9,7 @@
   "model_only_routes": ["claim", "complete", "suggest"],
   "read_only_commands": {
     "keys": ["route", "op"],
-    "values": ["open", "doc", "lease", "heartbeat", "suggestions", "notes", "tasks", "history"]
+    "values": ["open", "doc", "lease", "suggestions", "notes", "tasks", "history", "mermaid_bundle"]
   },
   "max_input_bytes": 16777216,
   "max_body_bytes": 16777216

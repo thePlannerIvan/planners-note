@@ -1,0 +1,15 @@
+# 01: Evict `validate-assets` / `doc-assets/1` and purge legacy history, `heartbeat`, `--ttl`, `cmdk`, and 250 ms polling
+
+**What to build:** Strip retired downstream handoff manifest validation and historical sidecar baggage out of `Planners-note` so the kernel stays lean, contradiction-free, and zero-polling while idle—keeping pure disk `.md` documents, safe image upload/containment `守卫（Guard）`, canonical CAS `版本历史`, and `三路合并` 100% intact.
+
+**Blocked by:** None (can start immediately)
+
+**Status:** done
+
+- [x] Remove the `validate-assets` CLI subcommand, its `--help` usage, and all `doc-assets/1` manifest validation logic (including obsolete `anchors: []` and `replaced_from_sha256` checks) from `Planners-note`; invoking `validate-assets` exits with unknown-subcommand status (`2`).
+- [x] Preserve `Planners-note`'s own image upload and serving `守卫（Guard）` without regression: magic-byte verification (PNG, JPEG, GIF, WebP, AVIF, SVG), zero-prompt relative saving under `<doc-dir>/assets/`, in-directory image reuse, strict path/symlink containment (`403` / `asset_forbidden`), and cached `/asset` serving with `x-content-type-options: nosniff` and SVG `sandbox; script-src 'none'` CSP headers.
+- [x] Delete all three generations of legacy sidecar `版本历史` migration/read fallbacks (inline `record.raw` JSON, `history/index.json`, standalone `history/<id>.md`, and legacy non-standard ID handling) as well as legacy inline `baseline.json` `raw` migration branches; `history/` and `baseline.json` operate solely on canonical CAS-backed slim metadata pointing into `blobs/<sha256>.md`, with `三路合并` (`baseline_missing` HTTP 409, `compare: true`, `force: true`, `source: "external"`) preserved intact.
+- [x] Delete the retired `heartbeat` route (`/api/lease/heartbeat`), `renewLease`, frontend transport `heartbeat` method, and `"heartbeat"` from `review-backend.json` `read_only_commands.values` (eliminating the `read_only_commands` vs `mutating: true` contradiction).
+- [x] Delete `lease_expires_at: null` from `会话租约（Session Lease）` views, `--ttl` / `ttlMs` from `wait`, and `cmdk` remnants across backend source, comments, and CLI usage.
+- [x] Remove the 250 ms `setInterval` presence poller from the local HTTP server; detect `lease.json` / `presence.json` / `lease-history.json` updates via event-driven `fs.watch` and run lightweight PID-liveness checks on existing SSE keepalive ticks (25 s) plus on-demand during `/api/lease` and `/api/doc` reads so an idle server executes zero 4 Hz disk stat polling while still reporting `SIGKILL`-crashed waiters as offline.
+- [x] Keep `contracts/planners-note.md`, `review-backend.json`, and all `Planners-note` unit, lease, history, router/security, contract-sync, and property-based tests green for this slice (note: cross-skill removal of `doc-assets/1` and the `planners-note validate-assets` probe from `planners-board` / `planners-bypage` is handled in `planners-bypage` v2.0 tickets—do not make conflicting edits to `planners-board` or `planners-bypage` here).

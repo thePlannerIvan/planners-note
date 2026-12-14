@@ -14,6 +14,7 @@ import {
   rmSync,
   statSync,
   unlinkSync,
+  watch,
   writeFileSync,
 } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
@@ -496,4 +497,44 @@ export async function withDocLock(docPath, fn, options = {}) {
       IN_PROCESS_CHAINS.delete(key);
     }
   }
+}
+
+const SHARED_DIR_WATCHERS = new Map();
+
+/**
+ * Ref-counted in-process `fs.watch` multiplexer per canonical directory.
+ * Avoids macOS libuv FSEventStream restarts when multiple in-process components
+ * (e.g., local HTTP server + `waitForTask`) watch the same sidecar directory.
+ */
+export function watchDir(dirPath, listener) {
+  const key = canonicalDocPath(dirPath);
+  let entry = SHARED_DIR_WATCHERS.get(key);
+  if (!entry) {
+    const listeners = new Set();
+    const watcher = watch(key, (eventType, filename) => {
+      for (const fn of [...listeners]) {
+        try {
+          fn(eventType, filename);
+        } catch {
+          /* isolate listener errors */
+        }
+      }
+    });
+    watcher.on('error', () => {});
+    entry = { watcher, listeners };
+    SHARED_DIR_WATCHERS.set(key, entry);
+  }
+  entry.listeners.add(listener);
+  let closed = false;
+  return {
+    close() {
+      if (closed) return;
+      closed = true;
+      entry.listeners.delete(listener);
+      if (entry.listeners.size === 0) {
+        SHARED_DIR_WATCHERS.delete(key);
+        try { entry.watcher.close(); } catch { /* ignore */ }
+      }
+    },
+  };
 }

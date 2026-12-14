@@ -25,7 +25,8 @@ test('HTTP server serves bundled ProseMirror + Mermaid static assets and blocks 
     assert.ok(html.includes('editor.bundle.js'));
     assert.equal(html.includes('<script src="/mermaid.bundle.js"></script>'), false, 'local shell omits eager /mermaid.bundle.js');
     assert.ok(html.includes('id="wordCount"'));
-    assert.ok(html.includes('id="reviewDock"'));
+    assert.ok(html.includes('id="reviewMicroBar"'));
+    assert.equal(html.includes('reviewDock') || html.includes('review-dock'), false, 'index.html must not contain retired reviewDock/review-dock selectors');
     assert.ok(html.includes('id="docMenuToggle"'));
     assert.ok(html.includes('id="sourceModeToggle"'));
 
@@ -36,6 +37,9 @@ test('HTTP server serves bundled ProseMirror + Mermaid static assets and blocks 
       ['/editor.bundle.js', 'text/javascript'],
       ['/mermaid.bundle.js', 'text/javascript'],
       ['/app.js', 'text/javascript'],
+      ['/app-review.js', 'text/javascript'],
+      ['/app-notes.js', 'text/javascript'],
+      ['/app-sync.js', 'text/javascript'],
       ['/app-transport.js', 'text/javascript'],
     ]) {
       const res = await fetch(`${srv.baseUrl}${assetPath}`);
@@ -62,11 +66,16 @@ test('buildSurface produces self-contained Bear UI HTML without legacy CM6, cmdk
     assert.ok(html.includes('--wb-bottom'));
     assert.ok(html.includes('--wb-brand-seal'));
     assert.ok(html.includes('DocMdEditor'));
-    assert.equal(out.mermaid_inlined, false);
-    assert.equal(html.includes('var PlannersMermaid='), false, 'plain DSH surface omits Mermaid engine');
+    assert.ok(html.includes('AppReview') && html.includes('AppNotes') && html.includes('AppSync'), 'DSH surface HTML must inline all decomposed frontend controller modules');
+    assert.equal(/<script\s+src="\//.test(html), false, 'DSH surface HTML must inline all local script assets with zero external /script tags');
+    assert.equal(/<link\s+rel="stylesheet"\s+href="\//.test(html), false, 'DSH surface HTML must inline all local stylesheets');
+    assert.equal('mermaid_inlined' in out, false, 'buildSurface result must not emit mermaid_inlined');
+    assert.equal(html.includes('planners-note-mermaid'), false, 'DSH surface must not emit planners-note-mermaid meta');
+    assert.equal(html.includes('var PlannersMermaid='), false, 'DSH surface omits Mermaid engine');
     assert.ok(html.includes('id="wordCount"'));
     assert.ok(html.includes('id="toc"'));
-    assert.ok(html.includes('id="reviewDock"'));
+    assert.ok(html.includes('id="reviewMicroBar"'));
+    assert.equal(html.includes('reviewDock') || html.includes('review-dock'), false, 'DSH surface HTML must not contain retired reviewDock/review-dock selectors');
     assert.ok(!html.includes('cm6-editor'));
     assert.ok(!html.includes('cmdkSlot'));
     assert.ok(!html.includes('block-feedback'));
@@ -126,11 +135,13 @@ test('workbench design gates: canonical token hash, light/dark parity, no native
   // 3. No native window.confirm/prompt/alert or manual save / explicit edit button regressions (DESIGN.md §3.1)
   const html = readFileSync(join(ASSETS_DIR, 'index.html'), 'utf8');
   assert.equal(/保存主稿|保存文档/.test(html), false, 'index.html must never reintroduce manual save buttons');
-  for (const jsName of ['app.js', 'app-layout.js', 'app-toc.js', 'app-images.js', 'app-transport.js']) {
+  for (const jsName of ['app.js', 'app-review.js', 'app-notes.js', 'app-sync.js', 'app-layout.js', 'app-toc.js', 'app-images.js', 'app-transport.js']) {
     const js = readFileSync(join(ASSETS_DIR, jsName), 'utf8');
     assert.equal(/\bwindow\.(?:prompt|confirm|alert)\s*\(/.test(js), false, `${jsName} must not call window.prompt/confirm/alert`);
     assert.equal(/保存主稿|保存文档/.test(js), false, `${jsName} must not reintroduce manual save labels`);
     assert.equal(js.includes('note-edit-btn'), false, `${jsName} must not reintroduce explicit note-edit-btn (DESIGN.md §3.1)`);
+    assert.equal(/reviewDock|review-dock|verifyHint|核查方向/.test(js), false, `${jsName} must not contain retired reviewDock/verifyHint/核查方向 symbols`);
+    assert.equal(/(?<!DSH )Review Dock/.test(js), false, `${jsName} must use Review Micro-bar instead of Review Dock`);
   }
 
   // 3b. Search bar keydown handlers enforce IME composition guard (DESIGN.md §4.3)
@@ -173,19 +184,25 @@ test('workbench design gates: canonical token hash, light/dark parity, no native
   assert.ok(appCss.includes('var(--diff-del-bg-hover)'), 'app.css danger hover must consume shared --diff-del-bg-hover');
   assert.ok(appCss.includes('var(--diff-ins-ink)'), 'app.css unmapped rows must consume shared --diff-ins-ink');
   assert.equal(/\.unmapped-row-actions[\s\S]*?rgb\(180 35 24/.test(appCss), false, 'app.css must not hardcode light-mode rgb(180 35 24 ...) on unmapped danger hover');
-  assert.equal(appCss.includes('.review-dock .pm-icon-btn.is-danger:hover'), false, 'dead .review-dock .pm-icon-btn.is-danger:hover rule must be removed');
+  assert.ok(appCss.includes('.review-micro-bar'), 'app.css must define .review-micro-bar styles');
+  assert.equal(appCss.includes('.review-dock'), false, 'app.css must remove all retired .review-dock* selectors');
+  assert.equal(appCss.includes('.review-micro-bar .pm-icon-btn.is-danger:hover'), false, 'dead .review-micro-bar .pm-icon-btn.is-danger:hover rule must be absent');
   assert.equal(/\.(?:cm-pmd-del|pm-pmd-stack-del|pm-pmd-stack-ins)[^{]*\{[^}]*\.12s\s+ease/.test(editorCss), false, 'diff transitions in editor.css must use --wb-dur-fast and --wb-ease-out');
 
   // 6. Terminology & shortcut alignment (Review Micro-bar, ⌥↑ / ⌥↓, no 红字删除线, no stale 3.37 MB, showcase preserved)
   assert.ok(html.includes('<kbd>⌥↑ / ⌥↓</kbd>'), 'index.html shortcut sheet must display ⌥↑ / ⌥↓');
   assert.equal(html.includes('<kbd>↑ / ↓</kbd>'), false, 'index.html shortcut sheet must not display bare ↑ / ↓');
-  const appJs = readFileSync(join(ASSETS_DIR, 'app.js'), 'utf8');
-  assert.ok(appJs.includes('上一条 (⌥↑)') && appJs.includes('下一条 (⌥↓)'), 'app.js Review Micro-bar buttons must display ⌥↑ / ⌥↓');
-  assert.equal(/(?<!DSH )Review Dock/.test(appJs), false, 'app.js must use Review Micro-bar instead of Review Dock');
+  const appReviewJs = readFileSync(join(ASSETS_DIR, 'app-review.js'), 'utf8');
+  assert.ok(appReviewJs.includes('上一条 (⌥↑)') && appReviewJs.includes('下一条 (⌥↓)'), 'app-review.js Review Micro-bar buttons must display ⌥↑ / ⌥↓');
+  assert.ok(appReviewJs.includes('待跟进'), 'app-review.js must use protocol-agnostic flag fallback copy');
 
   const rootDir = resolve(HERE, '..');
   const readme = readFileSync(join(rootDir, 'README.md'), 'utf8');
-  assert.ok(readme.includes('assets/showcase/note-demo.gif') && readme.includes('assets/showcase/note-workbench.png'), 'README.md must preserve showcase images');
+  assert.ok(
+    (readme.includes('assets/showcase/note-demo.gif') || readme.includes('planners-note-preview-v1.webp'))
+      && readme.includes('assets/showcase/note-workbench.png'),
+    'README.md must preserve showcase images',
+  );
   for (const rel of ['README.md', 'SKILL.md', 'contracts/planners-note.md', 'scripts/planners-note.mjs']) {
     const txt = readFileSync(join(rootDir, rel), 'utf8');
     assert.equal(
@@ -193,5 +210,108 @@ test('workbench design gates: canonical token hash, light/dark parity, no native
       false,
       `${rel} contains forbidden or stale terminology`,
     );
+  }
+});
+
+test('Review Fix #10: handleToggleFlagSuggestion rolls back on error/non-ok/superseded and applies applyInFlightStatuses on success', async () => {
+  const vm = await import('node:vm');
+  const mod = { exports: {} };
+  vm.runInNewContext(readFileSync(join(ASSETS_DIR, 'app-review.js'), 'utf8'), {
+    module: mod,
+    exports: mod.exports,
+  });
+  const { createReviewController } = mod.exports;
+
+  const makeHarness = ({ decideImpl, pendingOps = new Map() }) => {
+    const editorSnapshots = [];
+    const leaseCalls = [];
+    const statusCalls = [];
+    const ctrl = createReviewController({
+      ui: {
+        $: () => null,
+        h: () => ({}),
+        setChildren: () => {},
+        positionPopover: () => {},
+        ICON: {},
+        showToast: () => {},
+        status: (msg, isErr) => statusCalls.push({ msg, isErr }),
+        formatNoteQuote: (v) => String(v ?? ''),
+      },
+      getEditor: () => ({
+        setSuggestions: (list) => editorSnapshots.push(list.map((s) => ({ id: s.id, status: s.status }))),
+        getPendingSuggestionOps: () => pendingOps,
+        getSuggestionResolutionSummary: () => ({ resolvedReplaceIds: [], unmappedReplaceIds: [] }),
+      }),
+      getTransport: () => ({ decideSuggestion: decideImpl }),
+      isSuperseded: () => false,
+      withAuth: (p) => p,
+      flushSaves: async () => ({ ok: true }),
+      flushSavesSafe: async () => ({ ok: true }),
+      applyLeaseState: (st) => leaseCalls.push(st),
+      getTasks: () => [],
+      setTasks: () => {},
+      setDocSha: () => {},
+      onDrawerStateChange: () => {},
+    });
+    ctrl.setInitialSuggestions([
+      { id: 'f1', kind: 'flag', status: 'pending', reason: 'check' },
+      { id: 'r1', kind: 'replace', status: 'accepted', replacement: 'X' },
+    ]);
+    return { ctrl, editorSnapshots, leaseCalls, statusCalls };
+  };
+
+  // 1. Success applies applyInFlightStatuses so concurrent in-flight replace ('accepted') is NOT clobbered back to 'pending'
+  {
+    const pendingOps = new Map([['r1', 'accepted']]);
+    const h = makeHarness({
+      pendingOps,
+      decideImpl: async () => ({
+        ok: true,
+        suggestions: [
+          { id: 'f1', kind: 'flag', status: 'checked', reason: 'check' },
+          { id: 'r1', kind: 'replace', status: 'pending', replacement: 'X' },
+        ],
+      }),
+    });
+    await h.ctrl.handleToggleFlagSuggestion('f1');
+    const finalSugs = h.ctrl.getSuggestions();
+    assert.equal(finalSugs.find((s) => s.id === 'f1')?.status, 'checked');
+    assert.equal(
+      finalSugs.find((s) => s.id === 'r1')?.status,
+      'accepted',
+      'in-flight optimistic replace status must be preserved via applyInFlightStatuses',
+    );
+  }
+
+  // 2. Non-ok response rolls back optimistic flag status
+  {
+    const h = makeHarness({
+      decideImpl: async () => ({ ok: false, error: 'disk_busy' }),
+    });
+    await h.ctrl.handleToggleFlagSuggestion('f1');
+    assert.equal(h.ctrl.getSuggestions().find((s) => s.id === 'f1')?.status, 'pending', 'non-ok must rollback flag status');
+    assert.equal(h.editorSnapshots.at(-1)?.find((s) => s.id === 'f1')?.status, 'pending');
+  }
+
+  // 3. Superseded response rolls back optimistic flag status AND invokes applyLeaseState
+  {
+    const h = makeHarness({
+      decideImpl: async () => ({ ok: false, code: 'session_superseded', details: { taken_by: 'sess-new' } }),
+    });
+    await h.ctrl.handleToggleFlagSuggestion('f1');
+    assert.equal(h.ctrl.getSuggestions().find((s) => s.id === 'f1')?.status, 'pending', 'superseded must rollback flag status');
+    assert.equal(h.leaseCalls.length, 1);
+    assert.equal(h.leaseCalls[0]?.status, 'superseded');
+    assert.equal(h.leaseCalls[0]?.taken_by, 'sess-new');
+  }
+
+  // 4. Thrown transport error rolls back optimistic flag status cleanly
+  {
+    const h = makeHarness({
+      decideImpl: async () => { throw new Error('network_down'); },
+    });
+    await h.ctrl.handleToggleFlagSuggestion('f1');
+    assert.equal(h.ctrl.getSuggestions().find((s) => s.id === 'f1')?.status, 'pending', 'thrown error must rollback flag status');
+    assert.equal(h.editorSnapshots.at(-1)?.find((s) => s.id === 'f1')?.status, 'pending');
   }
 });

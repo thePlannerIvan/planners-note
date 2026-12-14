@@ -564,7 +564,7 @@ function parseSingleBlockToPmNodes(block, docReferences = null) {
   if (block.type === 'hr') {
     return [{ type: 'horizontalRule' }];
   }
-  if (block.isImage || block.type === 'image') {
+  if (block.isImage) {
     const img = block.image ?? parseImageLine(block.raw);
     if (img) {
       return [{

@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { gunzipSync, gzipSync } from 'node:zlib';
+import { runInNewContext } from 'node:vm';
 import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -10,20 +13,16 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { assertProperty, gen } from './lib/prop.mjs';
 import * as blockScanner from '../scripts/lib/block-scanner.mjs';
+import * as plannersNoteCli from '../scripts/planners-note.mjs';
 import { buildSurface, renderSurfaceHtml, runCommand } from '../scripts/planners-note.mjs';
+import * as routerModule from '../scripts/lib/router.mjs';
+import * as surfaceModule from '../scripts/lib/surface.mjs';
 import { stateDirFor } from '../scripts/lib/doc-io.mjs';
 import { acquireLease, readLease } from '../scripts/lib/lease.mjs';
 import { parseDocument } from '../scripts/lib/markdown.mjs';
-import {
-  addNote,
-  listNotes,
-  listSuggestions,
-  listTasks,
-  openDocumentSnapshot,
-  pushSuggestions,
-  submitNotes,
-  syncDocument,
-} from '../scripts/lib/review-queue.mjs';
+import { openDocumentSnapshot, syncDocument } from '../scripts/lib/doc-sync.mjs';
+import { listSuggestions, pushSuggestions } from '../scripts/lib/suggestions-store.mjs';
+import { addNote, listNotes, listTasks, submitNotes } from '../scripts/lib/collab-queue.mjs';
 import { startServer } from '../scripts/lib/server.mjs';
 import * as sidecarAnchor from '../scripts/lib/sidecar-anchor.mjs';
 import {
@@ -117,32 +116,38 @@ function runCli(args, { stdin = null, env = {} } = {}) {
   });
 }
 
-// ── Slice A: On-Demand Mermaid (Local HTTP + DSH Surface + suggest Auto-Upgrade) ──
+// ── Slice A: Zero 4-Layer Mermaid Leakage + Lazy Command-Channel Mermaid ──
 
-test('hasMermaidFence accurately detects backtick/tilde mermaid fences and ignores nested or prose mentions', () => {
-  assert.equal(typeof blockScanner.hasMermaidFence, 'function', 'block-scanner.mjs must export hasMermaidFence');
-  const { hasMermaidFence } = blockScanner;
+test('all 4 layers of DSH Mermaid leakage are removed from block-scanner, surface, CLI, and suggest', async () => {
+  // Layer 1: Pure block scanner & CLI re-exports have no hasMermaidFence
+  assert.equal('hasMermaidFence' in blockScanner, false, 'block-scanner.mjs must NOT export hasMermaidFence');
+  assert.equal('hasMermaidFence' in plannersNoteCli, false, 'planners-note.mjs must NOT re-export hasMermaidFence');
 
-  assert.equal(hasMermaidFence('# Plain\n\nMentioning mermaid in prose only.\n'), false);
-  assert.equal(hasMermaidFence('```js\nconst m = "mermaid";\n```\n'), false);
-  assert.equal(hasMermaidFence('````markdown\n```mermaid\nflowchart LR\n  A-->B\n```\n````\n'), false);
+  // Layer 3 helper removed from surface.mjs
+  assert.equal('maybeUpgradeSurfaceForMermaid' in surfaceModule, false, 'surface.mjs must NOT export maybeUpgradeSurfaceForMermaid');
 
-  assert.equal(hasMermaidFence('```mermaid\nflowchart LR\n  A-->B\n```\n'), true);
-  assert.equal(hasMermaidFence('~~~MERMAID\nsequenceDiagram\n  A->>B: hi\n~~~\n'), true);
-  assert.equal(hasMermaidFence('   ```mermaid title="flow"\nflowchart TD\n  A-->B\n```\n'), true);
-  assert.equal(hasMermaidFence('  - item\n    ```mermaid\n    graph LR\n      A-->B\n    ```'), true);
+  // Layer 4: CLI --mermaid flag rejected & omitted from --help
+  const { dir, docPath } = makeTempDoc('# Plain\n\nBody.\n');
+  try {
+    const flagRes = await runCli(['surface', docPath, '--mermaid', '--json']);
+    assert.equal(flagRes.code, 2, `surface --mermaid must fail with exit 2, got ${flagRes.code}: ${flagRes.stderr}`);
+    assert.match(flagRes.stderr, /--mermaid/);
 
-  assertProperty(
-    gen.record({
-      lang: gen.constantFrom('js', 'ts', 'python', 'bash', 'json', 'yaml', 'go', ''),
-      body: gen.sentence({ minWords: 1, maxWords: 6 }),
-    }),
-    ({ lang, body }) => {
-      const md = `\`\`\`${lang}\n${body}\n\`\`\`\n`;
-      assert.equal(hasMermaidFence(md), false);
-    },
-    { name: 'non-mermaid code fences never trigger hasMermaidFence', numRuns: 40 },
-  );
+    const helpAll = await runCli(['--help']);
+    assert.equal(helpAll.code, 0);
+    assert.equal(helpAll.stdout.includes('--mermaid'), false, '--help must not advertise --mermaid');
+    assert.equal(helpAll.stdout.includes('mermaid_upgraded'), false, '--help must not mention mermaid_upgraded');
+
+    const helpSurf = await runCli(['surface', '--help']);
+    assert.equal(helpSurf.code, 0);
+    assert.equal(helpSurf.stdout.includes('--mermaid'), false, 'surface --help must not advertise --mermaid');
+
+    const helpSug = await runCli(['suggest', '--help']);
+    assert.equal(helpSug.code, 0);
+    assert.equal(helpSug.stdout.includes('mermaid_upgraded'), false, 'suggest --help must not mention mermaid_upgraded');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('local HTTP index.html omits synchronous /mermaid.bundle.js tag while /mermaid.bundle.js remains served on demand', async () => {
@@ -162,7 +167,7 @@ test('local HTTP index.html omits synchronous /mermaid.bundle.js tag while /merm
   }
 });
 
-test('DSH buildSurface omits 3.37MB Mermaid engine on regular docs and inlines it when doc has Mermaid or includeMermaid: true', async () => {
+test('DSH buildSurface always produces lightweight HTML with clean { contract, doc } binding even on Mermaid docs', async () => {
   const { dir: dirPlain, docPath: plainDoc } = makeTempDoc('# Regular Doc\n\nJust prose.\n');
   const { dir: dirMmd, docPath: mmdDoc } = makeTempDoc('# Diagram Doc\n\n```mermaid\nflowchart LR\n  A-->B\n```\n');
   try {
@@ -171,46 +176,36 @@ test('DSH buildSurface omits 3.37MB Mermaid engine on regular docs and inlines i
     const plainBinding = JSON.parse(readFileSync(plainOut.binding_path, 'utf8'));
     const plainBytes = Buffer.byteLength(plainHtml, 'utf8');
 
-    assert.equal(plainOut.mermaid_inlined, false);
-    assert.equal(plainBinding.mermaid_inlined, false);
-    assert.ok(plainHtml.includes('<meta name="planners-note-mermaid" content="omitted">'));
-    assert.equal(plainHtml.includes('var PlannersMermaid='), false, 'regular DSH surface must NOT inline mermaid.bundle.js');
-    assert.ok(plainBytes < 1_200_000, `Expected regular DSH surface < 1.2MB, got ${(plainBytes / 1024).toFixed(1)} KiB`);
+    assert.equal('mermaid_inlined' in plainOut, false, 'buildSurface result must not carry mermaid_inlined');
+    assert.deepEqual(Object.keys(plainBinding).sort(), ['contract', 'doc'], 'binding.json must hold only { contract, doc }');
+    assert.equal(plainHtml.includes('planners-note-mermaid'), false, 'DSH index.html must not emit <meta name="planners-note-mermaid">');
+    assert.equal(plainHtml.includes('var PlannersMermaid='), false, 'DSH surface must NOT inline mermaid.bundle.js');
+    assert.ok(plainBytes < 1_200_000, `Expected lightweight DSH surface < 1.2MB, got ${(plainBytes / 1024).toFixed(1)} KiB`);
 
     const mmdOut = await buildSurface({ docPath: mmdDoc });
     const mmdHtml = readFileSync(mmdOut.entry_path, 'utf8');
     const mmdBinding = JSON.parse(readFileSync(mmdOut.binding_path, 'utf8'));
-    const mmdBytes = Buffer.byteLength(mmdHtml, 'utf8');
 
-    assert.equal(mmdOut.mermaid_inlined, true);
-    assert.equal(mmdBinding.mermaid_inlined, true);
-    assert.ok(mmdHtml.includes('<meta name="planners-note-mermaid" content="inlined">'));
-    assert.ok(mmdHtml.includes('var PlannersMermaid='), 'mermaid DSH surface must inline mermaid.bundle.js');
-    assert.ok(mmdBytes - plainBytes > 3_000_000, 'Mermaid engine difference should exceed 3MB');
-
-    // Explicit includeMermaid: true on plain doc + CLI --mermaid flag
-    const forcedHtml = renderSurfaceHtml({ includeMermaid: true });
-    assert.ok(forcedHtml.includes('var PlannersMermaid='));
-    const cliForced = await runCli(['surface', plainDoc, '--mermaid', '--json']);
-    assert.equal(cliForced.code, 0, cliForced.stderr);
-    const cliForcedOut = JSON.parse(cliForced.stdout);
-    assert.equal(cliForcedOut.mermaid_inlined, true);
-    assert.ok(readFileSync(cliForcedOut.entry_path, 'utf8').includes('var PlannersMermaid='));
+    assert.equal('mermaid_inlined' in mmdOut, false, 'buildSurface result on Mermaid doc must not carry mermaid_inlined');
+    assert.deepEqual(Object.keys(mmdBinding).sort(), ['contract', 'doc'], 'Mermaid doc binding.json must hold only { contract, doc }');
+    assert.equal(mmdHtml.includes('planners-note-mermaid'), false, 'Mermaid doc DSH HTML must not emit <meta name="planners-note-mermaid">');
+    assert.equal(mmdHtml.includes('var PlannersMermaid='), false, 'Mermaid doc DSH HTML must remain lightweight without inlining Mermaid');
+    assert.equal(mmdHtml, plainHtml, 'DSH index.html must have one deterministic lightweight build shape');
+    assert.equal(renderSurfaceHtml(), plainHtml);
   } finally {
     rmSync(dirPlain, { recursive: true, force: true });
     rmSync(dirMmd, { recursive: true, force: true });
   }
 });
 
-test('suggest auto-upgrades non-Mermaid DSH surface and emits mermaid_upgraded: true without disturbing active lease', async () => {
-  const { dir, docPath } = makeTempDoc('# Plan\n\nInsert architecture diagram here.\n');
+test('suggest and runCommand pushing Mermaid replace never rebuild DSH index.html or emit mermaid_upgraded', async () => {
+  const { dir, docPath } = makeTempDoc('# Plan\n\nInsert architecture diagram here.\n\nSecond slot.\n');
   try {
-    // 1. Build regular (non-Mermaid) surface
     const surf = await buildSurface({ docPath });
-    assert.equal(surf.mermaid_inlined, false);
-    assert.equal(readFileSync(surf.entry_path, 'utf8').includes('var PlannersMermaid='), false);
+    const htmlBefore = readFileSync(surf.entry_path, 'utf8');
+    const mtimeBefore = statSync(surf.entry_path).mtimeMs;
+    assert.equal(htmlBefore.includes('var PlannersMermaid='), false);
 
-    // Acquire an active local session lease to verify suggest upgrade does NOT supersede it
     const activeLease = await acquireLease(docPath, {
       sessionId: 'sess-keep-alive',
       runtime: 'local',
@@ -219,28 +214,14 @@ test('suggest auto-upgrades non-Mermaid DSH surface and emits mermaid_upgraded: 
     });
     assert.equal(activeLease.lease.session_id, 'sess-keep-alive');
 
-    // 2. Push non-Mermaid suggestion -> should NOT upgrade
-    const plainSugRes = await runCli(['suggest', docPath, '--json-stdin'], {
-      stdin: JSON.stringify({
-        suggestions: [{
-          kind: 'replace',
-          anchor: { exact: 'Insert architecture diagram here.' },
-          replacement: 'Updated intro sentence.',
-          reason: 'clarity',
-        }],
-      }),
-    });
-    assert.equal(plainSugRes.code, 0, plainSugRes.stderr);
-    const plainSugJson = JSON.parse(plainSugRes.stdout);
-    assert.ok(!plainSugJson.mermaid_upgraded);
-    assert.equal(JSON.parse(readFileSync(surf.binding_path, 'utf8')).mermaid_inlined, false);
+    await new Promise((r) => setTimeout(r, 20));
 
-    // 3. Push Mermaid suggestion -> MUST auto-rebuild surface with Mermaid & return mermaid_upgraded: true
+    // CLI suggest with Mermaid fence -> no HTML rebuild, no mermaid_upgraded
     const mmdSugRes = await runCli(['suggest', docPath, '--json-stdin'], {
       stdin: JSON.stringify({
         suggestions: [{
           kind: 'replace',
-          anchor: { exact: 'Insert architecture diagram here.' },
+          exact: 'Insert architecture diagram here.',
           replacement: '```mermaid\nflowchart LR\n  User-->Kernel\n```',
           reason: 'visualize architecture',
         }],
@@ -248,39 +229,17 @@ test('suggest auto-upgrades non-Mermaid DSH surface and emits mermaid_upgraded: 
     });
     assert.equal(mmdSugRes.code, 0, mmdSugRes.stderr);
     const mmdSugJson = JSON.parse(mmdSugRes.stdout);
-    assert.equal(mmdSugJson.mermaid_upgraded, true);
-    assert.equal(JSON.parse(readFileSync(surf.binding_path, 'utf8')).mermaid_inlined, true);
-    assert.ok(readFileSync(surf.entry_path, 'utf8').includes('var PlannersMermaid='));
+    assert.equal(mmdSugJson.ok, true);
+    assert.equal('mermaid_upgraded' in mmdSugJson, false, 'CLI suggest receipt must not include mermaid_upgraded');
+    assert.equal(statSync(surf.entry_path).mtimeMs, mtimeBefore, 'CLI suggest must NOT rewrite DSH index.html');
+    assert.equal(readFileSync(surf.entry_path, 'utf8'), htmlBefore);
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(surf.binding_path, 'utf8'))).sort(), ['contract', 'doc']);
 
-    // Active lease must NOT have been superseded by suggest surface rebuild!
     const leaseAfter = await readLease(docPath);
     assert.equal(leaseAfter.session_id, 'sess-keep-alive');
     assert.equal(leaseAfter.status, 'active');
 
-    // 4. Subsequent Mermaid suggestion when surface is ALREADY upgraded -> does NOT re-upgrade
-    const secondMmdRes = await runCli(['suggest', docPath, '--json-stdin'], {
-      stdin: JSON.stringify({
-        suggestions: [{
-          kind: 'replace',
-          anchor: { exact: 'Plan' },
-          replacement: 'Plan\n\n~~~mermaid\ngraph TD\n  X-->Y\n~~~',
-          reason: 'add second chart',
-        }],
-      }),
-    });
-    assert.equal(secondMmdRes.code, 0, secondMmdRes.stderr);
-    const secondMmdJson = JSON.parse(secondMmdRes.stdout);
-    assert.ok(!secondMmdJson.mermaid_upgraded);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('runCommand model-only suggest route also auto-upgrades non-Mermaid DSH surface', async () => {
-  const { dir, docPath } = makeTempDoc('# Flow\n\nReplace me.\n');
-  try {
-    const surf = await buildSurface({ docPath });
-    assert.equal(surf.mermaid_inlined, false);
+    // runCommand model-only suggest with Mermaid fence -> also no HTML rebuild, no mermaid_upgraded
     const receipt = await runCommand(
       { file: surf.surface_path, base: join(dir, '.planners-note', surf.surface.id.split('/')[1]), projectRoot: dir, host: 'dsh' },
       {
@@ -288,20 +247,342 @@ test('runCommand model-only suggest route also auto-upgrades non-Mermaid DSH sur
         body: {
           suggestions: [{
             kind: 'replace',
-            anchor: { exact: 'Replace me.' },
-            replacement: '```mermaid\nflowchart LR\n  A-->B\n```',
-            reason: 'diagram',
+            exact: 'Second slot.',
+            replacement: '~~~mermaid\ngraph TD\n  A-->B\n~~~',
+            reason: 'diagram via command',
           }],
         },
       },
       { browser: false },
     );
     assert.equal(receipt.ok, true);
-    assert.equal(receipt.mermaid_upgraded, true);
-    assert.equal(existsSync(surf.entry_path), true);
-    assert.ok(readFileSync(surf.entry_path, 'utf8').includes('var PlannersMermaid='));
+    assert.equal('mermaid_upgraded' in receipt, false, 'runCommand suggest receipt must not include mermaid_upgraded');
+    assert.equal(statSync(surf.entry_path).mtimeMs, mtimeBefore, 'runCommand suggest must NOT rewrite DSH index.html');
+    assert.equal(readFileSync(surf.entry_path, 'utf8'), htmlBefore);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('mermaid_bundle read-only lease-free command route serves cached gzip-base64 (< 2 MiB) & bounded utf8-chunk fallback over worker_stdio', async () => {
+  const { dir, docPath } = makeTempDoc('# Mermaid Lazy Route\n\nPlain text.\n');
+  const mermaidAssetPath = join(ROOT, 'assets', 'mermaid.bundle.js');
+  const expectedRaw = readFileSync(mermaidAssetPath);
+  const expectedText = expectedRaw.toString('utf8');
+  const expectedSha = createHash('sha256').update(expectedRaw).digest('hex');
+  const backendManifest = JSON.parse(readFileSync(join(ROOT, 'review-backend.json'), 'utf8'));
+
+  assert.ok(
+    backendManifest.read_only_commands?.values?.includes('mermaid_bundle'),
+    'review-backend.json read_only_commands.values must include mermaid_bundle',
+  );
+  assert.equal(routerModule.ROUTES.mermaid_bundle?.mutating, false);
+  assert.equal(routerModule.ROUTES.mermaid_bundle?.requireLease, false);
+  assert.equal(routerModule.MODEL_ONLY_ROUTES.has('mermaid_bundle'), false);
+
+  try {
+    const surf = await buildSurface({ docPath });
+    // Acquire a strict bound lease owned by another session to prove mermaid_bundle is lease-free
+    await acquireLease(docPath, {
+      sessionId: 'sess-other-owner',
+      runtime: 'local',
+      ownerPid: process.pid,
+      requireToken: true,
+    });
+    const surfaceObj = {
+      file: surf.surface_path,
+      base: join(dir, '.planners-note', surf.surface.id.split('/')[1]),
+      projectRoot: dir,
+      host: 'dsh',
+    };
+
+    // 1. Default gzip-base64 via runCommand (browser: true, no lease token)
+    const gzReceipt = await runCommand(surfaceObj, { route: 'mermaid_bundle', body: {} }, { browser: true });
+    assert.equal(gzReceipt.ok, true, gzReceipt.error);
+    assert.equal(gzReceipt.encoding, 'gzip-base64');
+    assert.equal(gzReceipt.sha256, expectedSha);
+    assert.equal(typeof gzReceipt.data, 'string');
+    const serializedGzBytes = Buffer.byteLength(JSON.stringify(gzReceipt), 'utf8');
+    assert.ok(serializedGzBytes < 2 * 1024 * 1024, `gzip-base64 receipt must stay < 2 MiB (well below 4 MiB OUTPUT_LIMIT), got ${serializedGzBytes}`);
+    const inflated = gunzipSync(Buffer.from(gzReceipt.data, 'base64'));
+    assert.equal(inflated.equals(expectedRaw), true, 'inflated gzip-base64 must byte-match assets/mermaid.bundle.js');
+
+    // 2. Bounded UTF-8 chunked fallback + clamping oversized chunk_size below 2 MiB
+    const chunks = [];
+    let chunkIndex = 0;
+    let totalChunks = 1;
+    while (chunkIndex < totalChunks) {
+      const ch = await runCommand(
+        surfaceObj,
+        { route: 'mermaid_bundle', body: { encoding: 'utf8-chunk', chunk_index: chunkIndex, chunk_size: 10_000_000 } },
+        { browser: true },
+      );
+      assert.equal(ch.ok, true, ch.error);
+      assert.equal(ch.encoding, 'utf8-chunk');
+      assert.equal(ch.sha256, expectedSha);
+      assert.equal(ch.chunk_index, chunkIndex);
+      assert.ok(ch.chunk_size <= 1_500_000, `chunk_size must be clamped safely <= 1.5MB, got ${ch.chunk_size}`);
+      const chBytes = Buffer.byteLength(JSON.stringify(ch), 'utf8');
+      assert.ok(chBytes < 2 * 1024 * 1024, `utf8-chunk response must stay < 2 MiB, got ${chBytes}`);
+      totalChunks = ch.total_chunks;
+      assert.equal(ch.has_more, chunkIndex + 1 < totalChunks);
+      chunks.push(ch.data);
+      chunkIndex += 1;
+    }
+    assert.ok(totalChunks >= 2, `Expected multi-chunk response, got ${totalChunks}`);
+    assert.equal(chunks.join(''), expectedText, 'reassembled utf8-chunk data must match assets/mermaid.bundle.js');
+
+    // Custom smaller chunk_size also reassembles identically
+    const small0 = await runCommand(
+      surfaceObj,
+      { route: 'mermaid_bundle', body: { encoding: 'utf8-chunk', chunk_index: 0, chunk_size: 700_000 } },
+      { browser: true },
+    );
+    assert.equal(small0.ok, true);
+    assert.equal(small0.chunk_size, 700_000);
+    assert.equal(small0.total_chunks, Math.ceil(expectedText.length / 700_000));
+
+    // Invalid requests fail cleanly with asset_request
+    for (const badBody of [
+      { encoding: 'brotli' },
+      { encoding: 'utf8-chunk', chunk_index: -1 },
+      { encoding: 'utf8-chunk', chunk_index: 9999 },
+      { encoding: 'utf8-chunk', chunk_index: 0, chunk_size: 0 },
+      { encoding: 'utf8-chunk', chunk_index: 0, chunk_size: -5 },
+    ]) {
+      const bad = await runCommand(surfaceObj, { route: 'mermaid_bundle', body: badBody }, { browser: true });
+      assert.equal(bad.ok, false, `Expected failure for ${JSON.stringify(badBody)}`);
+      assert.equal(bad.code, 'asset_request');
+    }
+
+    // 3. Real --worker-stdio --browser NDJSON wire check against 4 MiB OUTPUT_LIMIT
+    const workerChild = spawn(process.execPath, [CLI, 'command', '--root', dir, '--worker-stdio', '--browser'], {
+      cwd: ROOT,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    try {
+      const sendReq = (req) => new Promise((resolveReq, rejectReq) => {
+        let buf = '';
+        const onData = (c) => {
+          buf += c.toString('utf8');
+          const nl = buf.indexOf('\n');
+          if (nl !== -1) {
+            workerChild.stdout.off('data', onData);
+            const line = buf.slice(0, nl);
+            resolveReq({ lineBytes: Buffer.byteLength(line, 'utf8'), parsed: JSON.parse(line) });
+          }
+        };
+        workerChild.stdout.on('data', onData);
+        workerChild.once('error', rejectReq);
+        workerChild.stdin.write(`${JSON.stringify(req)}\n`);
+      });
+
+      const r1 = await sendReq({
+        id: 'mmd-1',
+        surface: { file: surf.surface_path, base: surfaceObj.base, projectRoot: dir, host: 'dsh' },
+        payload: { route: 'mermaid_bundle', body: {} },
+      });
+      assert.equal(r1.parsed.id, 'mmd-1');
+      assert.equal(r1.parsed.receipt.ok, true);
+      assert.equal(r1.parsed.receipt.encoding, 'gzip-base64');
+      assert.equal(r1.parsed.receipt.sha256, expectedSha);
+      assert.ok(r1.lineBytes < 2 * 1024 * 1024, `worker_stdio line must be comfortably < 4 MiB OUTPUT_LIMIT, got ${r1.lineBytes}`);
+
+      // Second call hits in-memory cache and returns identical digest/payload rapidly
+      const tCache0 = performance.now();
+      const r2 = await sendReq({
+        id: 'mmd-2',
+        surface: { file: surf.surface_path, base: surfaceObj.base, projectRoot: dir, host: 'dsh' },
+        payload: { route: 'mermaid_bundle', body: {} },
+      });
+      const cacheMs = performance.now() - tCache0;
+      assert.equal(r2.parsed.receipt.ok, true);
+      assert.equal(r2.parsed.receipt.sha256, expectedSha);
+      assert.equal(r2.parsed.receipt.data, r1.parsed.receipt.data);
+      assert.ok(cacheMs < 500, `Cached worker_stdio mermaid_bundle should be fast, took ${cacheMs.toFixed(1)}ms`);
+    } finally {
+      workerChild.stdin.end();
+      workerChild.kill('SIGTERM');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppTransport sidebar exposes mermaidBundle(body) while local stays on /mermaid.bundle.js', async () => {
+  const transportSrc = readFileSync(join(ROOT, 'assets', 'app-transport.js'), 'utf8');
+  const calls = [];
+  const sidebarSandbox = {
+    globalThis: null,
+    URLSearchParams,
+    setTimeout: (fn, ms) => { const id = setTimeout(fn, ms); id.unref?.(); return id; },
+    clearTimeout,
+    parent: {},
+    __REVIEW_BASE__: 'http://127.0.0.1:1',
+    ReviewBridge: {
+      connect: async () => ({
+        capabilities: ['command'],
+        command: async (req) => {
+          calls.push(req);
+          return { ok: true, encoding: 'gzip-base64', sha256: 'abc', data: 'H4sI' };
+        },
+        on: () => {},
+        wake: async () => ({ ok: true }),
+        asset: async (p) => p,
+      }),
+    },
+  };
+  sidebarSandbox.globalThis = sidebarSandbox;
+  runInNewContext(transportSrc, sidebarSandbox);
+  const sidebarT = await sidebarSandbox.AppTransport.connect();
+  assert.equal(sidebarT.mode, 'sidebar');
+  assert.equal(typeof sidebarT.mermaidBundle, 'function', 'sidebar transport must expose mermaidBundle()');
+  const res = await sidebarT.mermaidBundle({ encoding: 'utf8-chunk', chunk_index: 1 });
+  assert.equal(res.ok, true);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(calls)),
+    [{ route: 'mermaid_bundle', body: { encoding: 'utf8-chunk', chunk_index: 1 } }],
+  );
+
+  const localSandbox = { globalThis: null, URLSearchParams };
+  localSandbox.globalThis = localSandbox;
+  runInNewContext(transportSrc, localSandbox);
+  const localT = await localSandbox.AppTransport.connect();
+  assert.equal(localT.mode, 'local');
+  assert.equal(typeof localT.mermaidBundle, 'undefined', 'local transport stays on static /mermaid.bundle.js');
+});
+
+test('code-mermaid removes isOfflineMermaidOmitted/reload fallback and lazily loads gzip-base64 + utf8-chunk via blob: singleton with immediate URL.revokeObjectURL', async () => {
+  assert.equal('isOfflineMermaidOmitted' in codeMermaid, false, 'isOfflineMermaidOmitted must be removed');
+  assert.equal('createMermaidReloadFallback' in codeMermaid, false, 'createMermaidReloadFallback must be removed');
+  assert.equal(typeof codeMermaid.setMermaidBundleFetcher, 'function', 'setMermaidBundleFetcher must be exported');
+  assert.equal(typeof codeMermaid.createMermaidRetryFallback, 'function', 'createMermaidRetryFallback must be exported');
+
+  // Install minimal DOM + URL harness around loadMermaidEngine
+  const prevDocument = globalThis.document;
+  const prevMermaid = globalThis.PlannersMermaid;
+  const prevCreateObjectURL = URL.createObjectURL;
+  const prevRevokeObjectURL = URL.revokeObjectURL;
+  const prevDecompressionStream = globalThis.DecompressionStream;
+
+  const createdBlobs = new Map();
+  const revokedUrls = [];
+  let blobSeq = 0;
+  let nextScriptBehavior = 'load';
+
+  const makeMockDocument = () => {
+    const scripts = [];
+    return {
+      head: {
+        append(el) {
+          scripts.push(el);
+          queueMicrotask(async () => {
+            if (nextScriptBehavior === 'error') {
+              el.onerror?.();
+              return;
+            }
+            const blob = createdBlobs.get(el.src);
+            const code = blob ? await blob.text() : '';
+            if (code.includes('TEST_MERMAID_PAYLOAD')) {
+              globalThis.PlannersMermaid = { render: async () => ({ svg: '<svg/>' }), __source: code };
+            }
+            el.onload?.();
+          });
+        },
+      },
+      querySelector: () => null,
+      createElement(tag) {
+        return {
+          tagName: tag.toUpperCase(),
+          dataset: {},
+          removed: false,
+          remove() { this.removed = true; },
+        };
+      },
+    };
+  };
+
+  try {
+    globalThis.document = makeMockDocument();
+    URL.createObjectURL = (blob) => {
+      blobSeq += 1;
+      const url = `blob:test-mermaid-${blobSeq}`;
+      createdBlobs.set(url, blob);
+      return url;
+    };
+    URL.revokeObjectURL = (url) => {
+      revokedUrls.push(url);
+    };
+
+    // 1. Gzip-base64 happy path + singleton deduplication + immediate revokeObjectURL
+    delete globalThis.PlannersMermaid;
+    const sampleJs = '/* TEST_MERMAID_PAYLOAD */ window.PlannersMermaid = { ok: 1 };';
+    const sampleGzB64 = gzipSync(Buffer.from(sampleJs, 'utf8')).toString('base64');
+    let gzCalls = 0;
+    codeMermaid.setMermaidBundleFetcher(async (req) => {
+      gzCalls += 1;
+      assert.equal(req?.encoding, 'gzip-base64');
+      return { ok: true, encoding: 'gzip-base64', sha256: 'deadbeef', data: sampleGzB64 };
+    });
+
+    const [m1, m2] = await Promise.all([
+      codeMermaid.loadMermaidEngine(),
+      codeMermaid.loadMermaidEngine(),
+    ]);
+    assert.ok(m1 && m1 === m2, 'Concurrent loadMermaidEngine calls must share one singleton promise');
+    assert.equal(gzCalls, 1, 'Concurrent calls must invoke mermaidBundle exactly once');
+    assert.equal(m1.__source, sampleJs, 'Inflated blob script text must match original JS');
+    assert.equal(revokedUrls.length, 1, 'URL.revokeObjectURL must be called immediately on script load');
+    assert.equal(revokedUrls[0], 'blob:test-mermaid-1');
+
+    // 2. Script error revokes blob URL immediately AND resets singleton so retry succeeds
+    delete globalThis.PlannersMermaid;
+    nextScriptBehavior = 'error';
+    const failed = await codeMermaid.loadMermaidEngine();
+    assert.equal(failed, null);
+    assert.equal(revokedUrls.length, 2, 'URL.revokeObjectURL must be called immediately on script error');
+    assert.equal(revokedUrls[1], 'blob:test-mermaid-2');
+
+    // Retry now succeeds
+    nextScriptBehavior = 'load';
+    const retried = await codeMermaid.loadMermaidEngine();
+    assert.ok(retried && typeof retried.render === 'function');
+    assert.equal(revokedUrls.length, 3);
+
+    // 3. UTF-8 chunked fallback when DecompressionStream is absent
+    delete globalThis.PlannersMermaid;
+    globalThis.DecompressionStream = undefined;
+    const chunkParts = ['/* TEST_MERMAID_PAYLOAD */ ', 'var a = 1; ', 'var b = 2;'];
+    const chunkReqs = [];
+    codeMermaid.setMermaidBundleFetcher(async (req) => {
+      chunkReqs.push(req);
+      const idx = req?.chunk_index ?? 0;
+      return {
+        ok: true,
+        encoding: 'utf8-chunk',
+        sha256: 'chunksha',
+        chunk_index: idx,
+        chunk_size: 32,
+        total_chunks: chunkParts.length,
+        has_more: idx + 1 < chunkParts.length,
+        data: chunkParts[idx],
+      };
+    });
+    const mChunked = await codeMermaid.loadMermaidEngine();
+    assert.ok(mChunked && mChunked.__source === chunkParts.join(''), 'UTF-8 chunks must reassemble identically');
+    assert.deepEqual(
+      chunkReqs.map((r) => [r.encoding, r.chunk_index]),
+      [['utf8-chunk', 0], ['utf8-chunk', 1], ['utf8-chunk', 2]],
+    );
+    assert.equal(revokedUrls.length, 4);
+  } finally {
+    codeMermaid.setMermaidBundleFetcher(null);
+    globalThis.document = prevDocument;
+    if (prevMermaid === undefined) delete globalThis.PlannersMermaid;
+    else globalThis.PlannersMermaid = prevMermaid;
+    URL.createObjectURL = prevCreateObjectURL;
+    URL.revokeObjectURL = prevRevokeObjectURL;
+    globalThis.DecompressionStream = prevDecompressionStream;
   }
 });
 
@@ -314,7 +595,7 @@ test('read-only snapshot/list APIs serve from (mtimeMs, size, ino) cache WITHOUT
     const snap0 = await openDocumentSnapshot(docPath);
     assert.equal(snap0.ok, true);
     await pushSuggestions(docPath, {
-      suggestions: [{ kind: 'replace', anchor: { exact: 'Alpha line' }, replacement: 'Beta line', reason: 'test' }],
+      suggestions: [{ kind: 'replace', exact: 'Alpha line', replacement: 'Beta line', reason: 'test' }],
     });
     await addNote(docPath, { text: 'Initial note', scope: 'doc' });
     await submitNotes(docPath);
@@ -848,13 +1129,26 @@ test('app-layout.js removes runtime-injected @container CSS and app.css defines 
   assert.ok(appCss.includes('@container workbench (max-width: 639.98px)'), 'app.css must contain static compact @container rule');
 });
 
-test('app.js defines compact h() builder and guards right-drawer suggestions, notes, and Review Micro-bar with state signatures', () => {
+test('frontend controller is decomposed into 4 cohesive browser modules with h() builder and state-signature render guards', () => {
   const appSrc = readFileSync(join(ROOT, 'assets', 'app.js'), 'utf8');
+  const reviewSrc = readFileSync(join(ROOT, 'assets', 'app-review.js'), 'utf8');
+  const notesSrc = readFileSync(join(ROOT, 'assets', 'app-notes.js'), 'utf8');
+  const syncSrc = readFileSync(join(ROOT, 'assets', 'app-sync.js'), 'utf8');
+
   assert.ok(/\bfunction\s+h\s*\(/.test(appSrc), 'app.js must define declarative h() DOM builder helper');
-  assert.ok(appSrc.includes('lastReviewDockSig'), 'app.js must preserve lastReviewDockSig guard');
   assert.ok(appSrc.includes('lastLeaseUiSig'), 'app.js must preserve lastLeaseUiSig guard');
-  assert.ok(appSrc.includes('lastSuggestionsDrawerSig'), 'app.js must guard #suggestionsDrawer with state signature diffing');
-  assert.ok(appSrc.includes('lastNotesListSig'), 'app.js must guard #notesList with state signature diffing');
+  assert.ok(appSrc.includes('AppReview.createReviewController'), 'app.js must delegate review micro-bar & suggestions drawer to AppReview');
+  assert.ok(appSrc.includes('AppNotes.createNotesController'), 'app.js must delegate notes drawer & task recovery to AppNotes');
+  assert.ok(appSrc.includes('AppSync.createSyncController'), 'app.js must delegate sync, conflict banner & history to AppSync');
+  assert.ok(appSrc.split('\n').length < 1100, `Decomposed app.js shell should stay concise (< 1100 lines), got ${appSrc.split('\n').length}`);
+  for (const movedFn of ['function renderReviewMicroBar', 'function renderSuggestionsUi', 'function buildNoteRow', 'function resolveBaselineConflict', 'function openHistory']) {
+    assert.equal(appSrc.includes(movedFn), false, `app.js must delegate "${movedFn}" to its cohesive controller module`);
+  }
+
+  assert.ok(reviewSrc.includes('lastReviewMicroBarSig'), 'app-review.js must guard #reviewMicroBar with lastReviewMicroBarSig');
+  assert.ok(reviewSrc.includes('lastSuggestionsDrawerSig'), 'app-review.js must guard #suggestionsDrawer with state signature diffing');
+  assert.ok(notesSrc.includes('lastNotesListSig'), 'app-notes.js must guard #notesList with state signature diffing');
+  assert.ok(syncSrc.includes('resolveBaselineConflict') && syncSrc.includes('openHistory'), 'app-sync.js must own conflict banner resolution & version history');
 });
 
 

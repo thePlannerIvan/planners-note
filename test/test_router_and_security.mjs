@@ -15,18 +15,18 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 
 import { spawn } from 'node:child_process';
+import { pushSuggestions } from '../scripts/lib/suggestions-store.mjs';
 import {
   addNote,
   completeTask,
   listNotes,
   listTasks,
-  pushSuggestions,
   submitNotes,
   takeNextTask,
-  tasksPathFor,
-  TASKS_CONTRACT,
-} from '../scripts/lib/review-queue.mjs';
-import * as reviewQueueModule from '../scripts/lib/review-queue.mjs';
+  queuePathFor,
+  QUEUE_CONTRACT,
+} from '../scripts/lib/collab-queue.mjs';
+import * as collabQueueModule from '../scripts/lib/collab-queue.mjs';
 import * as leaseModule from '../scripts/lib/lease.mjs';
 import { acquireLease } from '../scripts/lib/lease.mjs';
 import { saveUploadedAsset } from '../scripts/lib/assets.mjs';
@@ -280,11 +280,12 @@ test('property (P20 / CE-11): adversarial source_path inputs never read or copy 
   }
 });
 
-test('cmdk write path is fully retired across HTTP, command backend, review-queue, and AppTransport while preserving read-only legacy tasks.json compatibility', async () => {
-  // 1. review-queue.mjs must NOT export dispatchCmdk
-  assert.equal('dispatchCmdk' in reviewQueueModule, false, 'dispatchCmdk must be removed from review-queue.mjs');
+test('cmdk and heartbeat routes are fully retired across HTTP, command backend, lease.mjs, collab-queue, and AppTransport', async () => {
+  // 1. collab-queue.mjs must NOT export dispatchCmdk; lease.mjs must NOT export renewLease
+  assert.equal('dispatchCmdk' in collabQueueModule, false, 'dispatchCmdk must be removed from collab-queue.mjs');
+  assert.equal('renewLease' in leaseModule, false, 'renewLease must be removed from lease.mjs');
 
-  // 2. assets/app-transport.js must NOT expose cmdk route or transport.cmdk method (both local and sidebar modes)
+  // 2. assets/app-transport.js must NOT expose cmdk or heartbeat routes/methods (both local and sidebar modes)
   const transportSrc = readFileSync(join(ROOT_DIR, 'assets', 'app-transport.js'), 'utf8');
   const localSandbox = { globalThis: null, URLSearchParams };
   localSandbox.globalThis = localSandbox;
@@ -292,9 +293,11 @@ test('cmdk write path is fully retired across HTTP, command backend, review-queu
   const appTransport = localSandbox.AppTransport;
   assert.ok(appTransport && appTransport.ROUTES, 'AppTransport should initialize in browser sandbox');
   assert.equal('cmdk' in appTransport.ROUTES, false, 'AppTransport.ROUTES must not include cmdk');
+  assert.equal('heartbeat' in appTransport.ROUTES, false, 'AppTransport.ROUTES must not include heartbeat');
   const localT = await appTransport.connect();
   assert.equal(localT.mode, 'local');
   assert.equal('cmdk' in localT, false, 'localTransport must not expose cmdk()');
+  assert.equal('heartbeat' in localT, false, 'localTransport must not expose heartbeat()');
 
   const sidebarSandbox = {
     globalThis: null,
@@ -319,6 +322,7 @@ test('cmdk write path is fully retired across HTTP, command backend, review-queu
   const sidebarT = await sidebarSandbox.AppTransport.connect();
   assert.equal(sidebarT.mode, 'sidebar');
   assert.equal('cmdk' in sidebarT, false, 'sidebarTransport must not expose cmdk()');
+  assert.equal('heartbeat' in sidebarT, false, 'sidebarTransport must not expose heartbeat()');
 
   const { root, docDir, docPath } = makeWorkspace('# Legacy Cmdk Compat\n\nTarget paragraph.\n');
   const srv = await startServer({ docPath, port: 0, idleExitGraceMs: 0 });
@@ -333,27 +337,41 @@ test('cmdk write path is fully retired across HTTP, command backend, review-queu
   };
 
   try {
-    // 3. HTTP POST /api/cmdk -> 404 not_found
-    const httpRes = await postJson(srv.baseUrl, '/api/cmdk', { prompt: 'legacy write' });
-    assert.equal(httpRes.status, 404);
-    assert.equal(httpRes.data.ok, false);
-    assert.equal(httpRes.data.code, 'not_found');
-
-    // 4. Command route `cmdk` -> command_operation rejected (both browser and model)
-    for (const browser of [true, false]) {
-      const cmdRes = await runCommand(surface, { route: 'cmdk', body: { prompt: 'legacy write' } }, { browser });
-      assert.equal(cmdRes.ok, false);
-      assert.equal(cmdRes.code, 'command_operation');
+    // 3. HTTP POST /api/cmdk and /api/lease/heartbeat -> 404 not_found
+    for (const retiredPath of ['/api/cmdk', '/api/lease/heartbeat']) {
+      const httpRes = await postJson(srv.baseUrl, retiredPath, { prompt: 'legacy write' });
+      assert.equal(httpRes.status, 404, `Expected 404 for retired ${retiredPath}, got ${httpRes.status}`);
+      assert.equal(httpRes.data.ok, false);
+      assert.equal(httpRes.data.code, 'not_found');
     }
 
-    // 5. Historical `kind: "cmdk"` entry already present in tasks.json remains safely readable, claimable, and completable
+    // 4. Command routes `cmdk` and `heartbeat` -> command_operation rejected (both browser and model)
+    for (const retiredRoute of ['cmdk', 'heartbeat']) {
+      for (const browser of [true, false]) {
+        const cmdRes = await runCommand(surface, { route: retiredRoute, body: {} }, { browser });
+        assert.equal(cmdRes.ok, false);
+        assert.equal(cmdRes.code, 'command_operation');
+      }
+    }
+
+    // 4b. Open source tags accept custom non-empty tags while rejecting empty, oversized, control-char, and reserved "external"
+    const openSrcRes = await pushSuggestions(docPath, [
+      { kind: 'replace', source: 'external', exact: 'Target paragraph.', replacement: 'Updated.', reason: 'reserved' },
+      { kind: 'replace', source: '   ', exact: 'Target paragraph.', replacement: 'Updated.', reason: 'blank' },
+      { kind: 'replace', source: 'x'.repeat(65), exact: 'Target paragraph.', replacement: 'Updated.', reason: 'oversized' },
+    ]);
+    assert.equal(openSrcRes.ok, false);
+    assert.equal(openSrcRes.status, 'rejected');
+    assert.deepEqual(openSrcRes.rejected.map((r) => r.code), ['suggest_source', 'suggest_source', 'suggest_source']);
+
+    // 5. Historical `kind: "cmdk"` entry already present in queue.json remains safely readable, claimable, and completable
     const noteRes = await addNote(docPath, { text: 'Keep this note submitted', scope: 'doc' });
     const subRes = await submitNotes(docPath, { sessionId: 'sess-legacy' });
     assert.equal(subRes.task.kind, 'notes');
 
-    // Inject a historical kind:"cmdk" record into tasks.json (simulating pre-ADR-0018 queue)
-    const tasksFile = tasksPathFor(docPath);
-    const existingTasks = JSON.parse(readFileSync(tasksFile, 'utf8'));
+    // Inject a historical kind:"cmdk" record into queue.json (simulating pre-ADR-0018 queue)
+    const queueFile = queuePathFor(docPath);
+    const existingQueue = JSON.parse(readFileSync(queueFile, 'utf8'));
     const legacyTask = {
       id: 't_legacy_cmdk_001',
       kind: 'cmdk',
@@ -364,13 +382,12 @@ test('cmdk write path is fully retired across HTTP, command backend, review-queu
       items: [{ anchor: { exact: 'Target paragraph.' }, prompt: 'Historical Cmd+K rewrite request' }],
       anchor: { exact: 'Target paragraph.' },
       doc: { path: docPath, sha256: 'abc123' },
-      acked_by_waiter: false,
       created_at: '2026-01-01T00:00:00.000Z',
       claimed_at: null,
       completed_at: null,
     };
-    existingTasks.tasks.push(legacyTask);
-    writeJsonAtomic(tasksFile, { ...existingTasks, contract: TASKS_CONTRACT });
+    existingQueue.tasks.push(legacyTask);
+    writeJsonAtomic(queueFile, { ...existingQueue, contract: QUEUE_CONTRACT });
 
     // Readable via kernel, HTTP /api/tasks, HTTP /api/doc, and command `tasks`
     const listed = await listTasks(docPath);
@@ -398,6 +415,19 @@ test('cmdk write path is fully retired across HTTP, command backend, review-queu
     assert.equal(completed.ok, true);
     assert.equal(completed.task.status, 'completed');
 
+    // Active-only default vs all/status filtering parity across HTTP /api/tasks and command `tasks`
+    const httpActive = await (await fetch(`${srv.baseUrl}/api/tasks`)).json();
+    assert.equal(httpActive.tasks.some((t) => t.id === 't_legacy_cmdk_001'), false, 'Default HTTP /api/tasks must omit completed tasks');
+    const httpAll = await (await fetch(`${srv.baseUrl}/api/tasks?all=true`)).json();
+    assert.equal(httpAll.tasks.some((t) => t.id === 't_legacy_cmdk_001' && t.status === 'completed'), true);
+    const httpCompleted = await (await fetch(`${srv.baseUrl}/api/tasks?status=completed`)).json();
+    assert.equal(httpCompleted.tasks.length, 1);
+    assert.equal(httpCompleted.tasks[0].id, 't_legacy_cmdk_001');
+    const cmdActive = await runCommand(surface, { route: 'tasks' }, { browser: true });
+    assert.equal(cmdActive.tasks.some((t) => t.id === 't_legacy_cmdk_001'), false);
+    const cmdAll = await runCommand(surface, { route: 'tasks', body: { includeAll: true } }, { browser: true });
+    assert.equal(cmdAll.tasks.some((t) => t.id === 't_legacy_cmdk_001'), true);
+
     // Unrelated submitted note was NOT touched by completing the legacy cmdk task
     const notesAfter = (await listNotes(docPath)).notes;
     assert.equal(notesAfter.find((n) => n.id === noteRes.note.id).status, 'submitted');
@@ -421,9 +451,15 @@ test('unified router module is single source of truth shared by HTTP server, run
   assert.equal(router.resolveRouteName('accept_all'), 'suggest_accept_all');
   assert.equal(router.resolveRouteName('cmdk'), null);
   assert.equal(router.resolveHttpRoute('/api/cmdk'), null);
+  assert.equal(router.resolveRouteName('heartbeat'), null);
+  assert.equal(router.resolveHttpRoute('/api/lease/heartbeat'), null);
   assert.equal(router.resolveHttpRoute('/api/claim'), null);
   assert.equal(router.resolveHttpRoute('/api/complete'), null);
   assert.equal(router.resolveHttpRoute('/api/suggest'), null);
+  assert.equal(router.resolveHttpRoute('/api/task/release')?.route, 'task_release');
+  assert.equal(router.resolveHttpRoute('/api/task/cancel')?.route, 'task_cancel');
+  assert.equal(router.MODEL_ONLY_ROUTES.has('task_release'), false);
+  assert.equal(router.MODEL_ONLY_ROUTES.has('task_cancel'), false);
 
   // HTTP status mapping
   assert.equal(router.httpStatusForError({ code: 'asset_forbidden' }), 403);
@@ -476,8 +512,8 @@ test('unified router module is single source of truth shared by HTTP server, run
   try {
     // Seed identical suggestions on all 3 docs
     const seedSugs = [
-      { id: 's_rep_1', kind: 'replace', source: 'agent', anchor: { exact: 'Alpha sentence.' }, replacement: 'Alpha refined.', reason: 'clarity' },
-      { id: 's_flg_1', kind: 'flag', source: 'editor', anchor: { exact: 'Beta claim 99%.' }, reason: 'verify', verifyHint: 'check report' },
+      { id: 's_rep_1', kind: 'replace', source: 'agent', exact: 'Alpha sentence.', replacement: 'Alpha refined.', reason: 'clarity' },
+      { id: 's_flg_1', kind: 'flag', source: 'editor', exact: 'Beta claim 99%.', reason: 'verify', detail: 'check report' },
     ];
     await pushSuggestions(wsHttp.docPath, seedSugs);
     await pushSuggestions(wsCmd.docPath, seedSugs);
@@ -606,10 +642,30 @@ test('unified router module is single source of truth shared by HTTP server, run
     assert.equal(wEscape.ok, false);
     assert.equal(wEscape.code, 'asset_forbidden');
 
-    // 7. Model-only routes work when browser:false, blocked when browser:true
+    // 7. Model-only routes work when browser:false, blocked when browser:true;
+    //    task_release & task_cancel work when browser:true across HTTP, runCommand, and worker-stdio
+    await takeNextTask(wsHttp.docPath);
+    await takeNextTask(wsCmd.docPath);
+    await takeNextTask(wsWorker.docPath);
+    const hRel = await postJson(srv.baseUrl, '/api/task/release', { task_id: hSub.data.task.id });
+    const cRel = await runCommand(surfaceCmd, { route: 'task_release', body: { task_id: cSub.task.id } }, { browser: true });
+    const wRel = (await sendWorker('12', 'task_release', { task_id: wSub.task.id })).receipt;
+    assert.equal(hRel.status, 200);
+    assert.equal(hRel.data.task.status, 'pending');
+    assert.equal(cRel.task.status, 'pending');
+    assert.equal(wRel.task.status, 'pending');
+
+    const hCan = await postJson(srv.baseUrl, '/api/task/cancel', { task_id: hSub.data.task.id });
+    const cCan = await runCommand(surfaceCmd, { route: 'task_cancel', body: { task_id: cSub.task.id } }, { browser: true });
+    const wCan = (await sendWorker('13', 'task_cancel', { task_id: wSub.task.id })).receipt;
+    assert.equal(hCan.status, 200);
+    assert.equal(hCan.data.task.status, 'cancelled');
+    assert.equal(cCan.task.status, 'cancelled');
+    assert.equal(wCan.task.status, 'cancelled');
+
     const modelPush = await runCommand(surfaceCmd, {
       route: 'suggest',
-      body: { suggestions: [{ kind: 'replace', anchor: { exact: 'Gamma line.' }, replacement: 'Gamma done.', reason: 'model' }] },
+      body: { suggestions: [{ kind: 'replace', exact: 'Gamma line.', replacement: 'Gamma done.', reason: 'model' }] },
     }, { browser: false });
     assert.equal(modelPush.ok, true);
     assert.equal(modelPush.added.length, 1);
@@ -629,7 +685,7 @@ test('unified router module is single source of truth shared by HTTP server, run
 test('property (P19): monotonic lease takeover across unified HTTP & command routes rejects all superseded mutations and never leaks bind_token', async () => {
   const stepGen = gen.array(
     gen.record({
-      kind: gen.constantFrom('takeover', 'http_write', 'cmd_write', 'http_heartbeat', 'cmd_heartbeat', 'http_read', 'cmd_read'),
+      kind: gen.constantFrom('takeover', 'http_write', 'cmd_write', 'http_read', 'cmd_read'),
       sessionIdx: gen.int(0, 2),
       mutRoute: gen.constantFrom('sync', 'note_add', 'suggest_accept_all'),
     }),
@@ -683,24 +739,6 @@ test('property (P19): monotonic lease takeover across unified HTTP & command rou
             const res = await runCommand(surface, { route: 'lease', body: creds }, { browser: true });
             assert.equal('bind_token' in (res.lease ?? {}), false, 'command lease must never leak bind_token');
             if (!isActive) assert.equal(res.lease.status, 'superseded');
-          } else if (step.kind === 'http_heartbeat') {
-            const res = await postJson(srv.baseUrl, '/api/lease/heartbeat', { ...creds, role: 'client' });
-            if (isActive) {
-              assert.equal(res.status, 200);
-              assert.equal('bind_token' in (res.data.lease ?? {}), false);
-            } else {
-              assert.equal(res.status, 409);
-              assert.equal(res.data.code, 'session_superseded');
-            }
-          } else if (step.kind === 'cmd_heartbeat') {
-            const res = await runCommand(surface, { route: 'heartbeat', body: { ...creds, role: 'client' } }, { browser: true });
-            if (isActive) {
-              assert.equal(res.ok, true);
-              assert.equal('bind_token' in (res.lease ?? {}), false);
-            } else {
-              assert.equal(res.ok, false);
-              assert.equal(res.code, 'session_superseded');
-            }
           } else if (step.kind === 'http_write') {
             const routeMap = {
               sync: ['/api/sync', { ...creds, content: '# Lease Prop\n\nUpdated.\n' }],
@@ -764,15 +802,17 @@ test('regression (Fix #4): unbound local & offline DSH tasks are tagged session_
       assert.equal(subRes.status, 200);
       assert.equal(subRes.data.task.session_id, null, 'Unbound local note_submit must tag task session_id: null');
 
-      // Explicit agent session wakes immediately via waitForTask and adopts the task
+      // Explicit agent session wakes immediately via waitForTask, adopts AND atomically claims the task
       const wake = await waitForTask({ docPath, sessionId: 'agent-1', timeoutMs: 2000, fallbackMs: 100 });
       assert.equal(wake.event, 'task');
+      assert.equal(wake.resumed, false);
       assert.equal(wake.task.id, subRes.data.task.id);
+      assert.equal(wake.task.status, 'claimed');
       assert.equal(wake.task.session_id, 'agent-1');
 
+      // Already claimed atomically by wait -> takeNextTask returns null (no redundant round-trip)
       const taken = await takeNextTask(docPath, { sessionId: 'agent-1' });
-      assert.equal(taken.task?.id, subRes.data.task.id);
-      assert.equal(taken.task?.session_id, 'agent-1');
+      assert.equal(taken.task, null);
     } finally {
       await srv.close();
     }
@@ -801,9 +841,10 @@ test('regression (Fix #4): unbound local & offline DSH tasks are tagged session_
     await pushSuggestions(docPath, [{
       kind: 'flag',
       source: 'agent',
-      anchor: { headingPath: ['Doc'], exact: 'Suspect claim here.' },
+      headingPath: ['Doc'],
+      exact: 'Suspect claim here.',
       reason: 'Check claim',
-      verifyHint: 'Verify source',
+      detail: 'Verify source',
     }]);
     const listSug = await runCommand(surface, { route: 'suggestions', body: {} }, { browser: true });
     const flagId = listSug.suggestions[0].id;

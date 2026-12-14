@@ -40,7 +40,7 @@ import {
   baselinePathFor,
   openDocumentSnapshot,
   syncDocument,
-} from '../scripts/lib/review-queue.mjs';
+} from '../scripts/lib/doc-sync.mjs';
 import { mergeDocuments } from '../scripts/lib/doc-merge.mjs';
 import { parseDocument } from '../scripts/lib/markdown.mjs';
 import { resolveAnchor } from '../scripts/lib/sidecar-anchor.mjs';
@@ -356,7 +356,7 @@ test('CAS detects corrupted blobs and rejects invalid/traversal digest inputs', 
   }
 });
 
-// --- Slice 3: CAS-Backed History (50 entries, <2KB metadata JSON, legacy compat) ---
+// --- Slice 3: CAS-Backed History (50 entries, <2KB metadata JSON, canonical CAS only) ---
 
 test('history stores SHA refs in slim <2KB metadata files backed by shared CAS blobs and deduplicates', () => {
   const { dir, docPath } = makeTempDoc('large-history.md');
@@ -397,84 +397,9 @@ test('history stores SHA refs in slim <2KB metadata files backed by shared CAS b
   }
 });
 
-test('history seamlessly reads legacy inline JSON, legacy history/*.md, and legacy index.json formats', () => {
-  const { dir, docPath } = makeTempDoc('legacy-hist.md');
-  try {
-    const hdir = historyDirFor(docPath);
-    mkdirSync(hdir, { recursive: true });
+// --- Slice 4: 128-Slot CAS Baseline and CE-5 Fail-Closed ---
 
-    // 1. Legacy inline JSON format (with raw embedded, no preview, no CAS blob)
-    const legacyInlineRaw = '# Legacy Inline\n\nStored directly inside JSON.\n';
-    const legacyInlineSha = sha256(legacyInlineRaw);
-    const legacyInlineId = `2026-01-01T00-00-00-000Z-0000-${legacyInlineSha.slice(0, 8)}-aa11bb`;
-    writeFileSync(
-      join(hdir, `${legacyInlineId}.json`),
-      JSON.stringify({
-        contract: HISTORY_CONTRACT,
-        doc: 'legacy-hist.md',
-        sha256: legacyInlineSha,
-        bytes: Buffer.byteLength(legacyInlineRaw),
-        operation: 'sync',
-        archived_at: '2026-01-01T00:00:00.000Z',
-        raw: legacyInlineRaw,
-      }, null, 2),
-      'utf8',
-    );
-
-    // 2. Legacy standalone history/<id>.md format (no JSON sidecar, no CAS blob)
-    const legacyMdRaw = '# Legacy Markdown\n\nPlain markdown snapshot file.\n';
-    const legacyMdSha = sha256(legacyMdRaw);
-    const legacyMdId = `2026-01-02T00-00-00-000Z-0000-${legacyMdSha.slice(0, 8)}-cc22dd`;
-    writeFileSync(join(hdir, `${legacyMdId}.md`), legacyMdRaw, 'utf8');
-
-    // 3. Legacy history/index.json pointing to another .md file
-    const legacyIdxRaw = '# Legacy Indexed\n\nReferenced by legacy index.json.\n';
-    const legacyIdxSha = sha256(legacyIdxRaw);
-    const legacyIdxId = `2026-01-03T00-00-00-000Z-0000-${legacyIdxSha.slice(0, 8)}-ee33ff`;
-    writeFileSync(join(hdir, `${legacyIdxId}.md`), legacyIdxRaw, 'utf8');
-    writeFileSync(
-      join(hdir, 'index.json'),
-      JSON.stringify({
-        contract: HISTORY_CONTRACT,
-        versions: [
-          {
-            id: legacyIdxId,
-            sha256: legacyIdxSha,
-            bytes: Buffer.byteLength(legacyIdxRaw),
-            operation: 'legacy_index',
-            archived_at: '2026-01-03T00:00:00.000Z',
-            file: `${legacyIdxId}.md`,
-          },
-        ],
-      }),
-      'utf8',
-    );
-
-    // Also archive a new CAS-backed snapshot alongside legacy entries
-    const casMeta = archiveVersion(docPath, { raw: '# New CAS\n\nModern entry.\n', operation: 'sync' });
-
-    const listed = listVersions(docPath);
-    assert.equal(listed.errors.length, 0, `Unexpected history errors: ${JSON.stringify(listed.errors)}`);
-    const ids = listed.versions.map((v) => v.id);
-    assert.ok(ids.includes(casMeta.id));
-    assert.ok(ids.includes(legacyInlineId));
-    assert.ok(ids.includes(legacyMdId));
-    assert.ok(ids.includes(legacyIdxId));
-
-    assert.equal(readVersion(docPath, legacyInlineId).raw, legacyInlineRaw);
-    assert.equal(readVersion(docPath, legacyInlineSha.slice(0, 8)).raw, legacyInlineRaw);
-    assert.equal(readVersion(docPath, legacyMdId).raw, legacyMdRaw);
-    assert.equal(readVersion(docPath, legacyMdSha.slice(0, 8)).raw, legacyMdRaw);
-    assert.equal(readVersion(docPath, legacyIdxId).raw, legacyIdxRaw);
-    assert.equal(readVersion(docPath, casMeta.id).raw, '# New CAS\n\nModern entry.\n');
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-// --- Slice 4: 128-Slot CAS Baseline, Legacy Baseline Compat, and CE-5 Fail-Closed ---
-
-test('baseline.json uses shared CAS SHA refs (<2KB at 16 slots of 80KB doc), expands to 128 slots, and reads legacy inline baseline', async () => {
+test('baseline.json uses shared CAS SHA refs (<2KB at 16 slots of 80KB doc), expands to 128 slots, and ignores legacy inline raw entries', async () => {
   // 1. Compactness (<2 KB at 16 slots even for an 80 KB document) + shared CAS blobs
   {
     const bigPad = 'Strategy analysis body paragraph with concrete evidence. '.repeat(1450);
@@ -525,7 +450,7 @@ test('baseline.json uses shared CAS SHA refs (<2KB at 16 slots of 80KB doc), exp
     }
   }
 
-  // 3. Seamless legacy inline baseline.json compatibility + auto-migration to CAS
+  // 3. Retired legacy inline baseline.json (inline `raw`, no CAS blob) is NOT migrated or read; sync fails closed with baseline_missing
   {
     const baseRaw = '# Legacy\n\nPara A base.\n\nPara B base.\n';
     const diskRaw = '# Legacy\n\nPara A disk.\n\nPara B base.\n';
@@ -535,29 +460,23 @@ test('baseline.json uses shared CAS SHA refs (<2KB at 16 slots of 80KB doc), exp
       const baseSha = sha256(baseRaw);
       const bPath = baselinePathFor(docPath);
       mkdirSync(stateDirFor(docPath), { recursive: true });
-      // Write old pre-ADR-0018 inline baseline.json with ZERO blobs/ directory
       writeFileSync(
         bPath,
         JSON.stringify({
           contract: BASELINE_CONTRACT,
           current_sha256: baseSha,
-          snapshots: [{ sha256: baseSha, raw: baseRaw, saved_at: '2026-01-01T00:00:00.000Z' }],
+          snapshots: [{ sha: baseSha, raw: baseRaw, saved_at: '2026-01-01T00:00:00.000Z' }],
         }, null, 2),
         'utf8',
       );
       assert.equal(existsSync(blobsDirFor(docPath)), false);
 
-      const merged = await syncDocument(docPath, { content: editorRaw, base_sha256: baseSha });
-      assert.equal(merged.ok, true);
-      assert.equal(merged.merged, true);
-      assert.equal(merged.conflicts.length, 0);
-      assert.equal(merged.content, '# Legacy\n\nPara A disk.\n\nPara B editor.\n');
-
-      // After write, baseline.json has migrated to SHA-only CAS refs
-      const migrated = JSON.parse(readFileSync(bPath, 'utf8'));
-      assert.ok(migrated.snapshots.every((s) => !('raw' in s)));
-      assert.equal(hasBlob(docPath, baseSha), true);
-      assert.equal(hasBlob(docPath, merged.sha256), true);
+      const res = await syncDocument(docPath, { content: editorRaw, base_sha256: baseSha });
+      assert.equal(res.ok, false);
+      assert.equal(res.status, 'baseline_missing');
+      assert.equal(res.code, 'baseline_missing');
+      assert.equal(readFileSync(docPath, 'utf8'), diskRaw, 'Disk must stay untouched on missing CAS baseline');
+      assert.equal(hasBlob(docPath, baseSha), false, 'Legacy inline baseline raw must NOT be migrated into CAS');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

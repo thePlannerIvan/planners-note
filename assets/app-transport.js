@@ -13,7 +13,6 @@
     open: '/api/doc',
     sync: '/api/sync',
     lease: '/api/lease',
-    heartbeat: '/api/lease/heartbeat',
     suggestions: '/api/suggestions',
     suggest_decide: '/api/suggest/decide',
     suggest_accept_all: '/api/suggest/accept-all',
@@ -25,6 +24,8 @@
     note_reopen: '/api/note/reopen',
     note_submit: '/api/note/submit',
     tasks: '/api/tasks',
+    task_release: '/api/task/release',
+    task_cancel: '/api/task/cancel',
     history: '/api/history',
     restore: '/api/history/restore',
     asset_upload: '/api/assets/upload',
@@ -71,7 +72,6 @@
       open: (query) => httpJson(withQuery(ROUTES.open, query)),
       sync: (body) => send('sync', body),
       lease: (query) => httpJson(withQuery(ROUTES.lease, query)),
-      heartbeat: (body) => send('heartbeat', body),
       suggestions: () => httpJson(ROUTES.suggestions),
       decideSuggestion: (body) => send('suggest_decide', body),
       acceptAllSuggestions: (body) => send('suggest_accept_all', body),
@@ -83,7 +83,16 @@
       deleteNote: (body) => send('note_delete', body),
       reopenNote: (body) => send('note_reopen', body),
       submitNotes: (body) => send('note_submit', body),
-      tasks: () => httpJson(ROUTES.tasks),
+      tasks: (query) => {
+        if (!query || typeof query !== 'object') return httpJson(ROUTES.tasks);
+        const params = new URLSearchParams();
+        if (query.status) params.set('status', query.status);
+        if (query.all || query.includeAll || query.include_all) params.set('all', 'true');
+        const qs = params.toString();
+        return httpJson(qs ? `${ROUTES.tasks}?${qs}` : ROUTES.tasks);
+      },
+      releaseTask: (body) => send('task_release', body),
+      cancelTask: (body) => send('task_cancel', body),
       history: () => httpJson(ROUTES.history),
       restore: (body) => send('restore', body),
       uploadAsset: (body) => send('asset_upload', body),
@@ -140,7 +149,6 @@
       open: (body) => send('open', body),
       sync: (body) => send('sync', body),
       lease: (body) => send('lease', body),
-      heartbeat: (body) => send('heartbeat', body),
       suggestions: () => send('suggestions'),
       decideSuggestion: (body) => send('suggest_decide', body),
       acceptAllSuggestions: (body) => send('suggest_accept_all', body),
@@ -152,10 +160,13 @@
       deleteNote: (body) => send('note_delete', body),
       reopenNote: (body) => send('note_reopen', body),
       submitNotes: (body) => dispatchWithWake('note_submit', body),
-      tasks: () => send('tasks'),
+      tasks: (body) => send('tasks', body),
+      releaseTask: (body) => send('task_release', body),
+      cancelTask: (body) => send('task_cancel', body),
       history: () => send('history'),
       restore: (body) => send('restore', body),
       uploadAsset: (body) => send('asset_upload', body),
+      mermaidBundle: (body) => send('mermaid_bundle', body),
       imageUrl: (path, version) => review.asset(String(path), version ? { v: version } : undefined),
       subscribe: (handlers = {}) => {
         if (typeof review.on === 'function') {

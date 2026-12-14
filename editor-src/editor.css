@@ -637,7 +637,7 @@ body[data-ds-dark-theme] .pm-editor-host .ProseMirror .selectedCell::after {
   border-radius: 6px;
   background: var(--trough, #F1F1F3);
 }
-.pm-mermaid-reload-btn {
+.pm-mermaid-retry-btn {
   appearance: none;
   flex: none;
   border: 1px solid var(--line, rgb(20 20 23 / 12%));
@@ -651,15 +651,15 @@ body[data-ds-dark-theme] .pm-editor-host .ProseMirror .selectedCell::after {
   cursor: pointer;
   transition: background var(--wb-dur-fast, 110ms) var(--wb-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), border-color var(--wb-dur-fast, 110ms) var(--wb-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), transform var(--wb-dur-fast, 110ms) var(--wb-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
 }
-.pm-mermaid-reload-btn:hover {
+.pm-mermaid-retry-btn:hover {
   background: var(--hover, rgb(20 20 23 / 5%));
   border-color: var(--line-strong, rgb(20 20 23 / 22%));
 }
-.pm-mermaid-reload-btn:focus-visible {
+.pm-mermaid-retry-btn:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--wb-focus-ring, rgb(47 111 79 / 28%));
 }
-.pm-mermaid-reload-btn:active:not(:disabled) {
+.pm-mermaid-retry-btn:active:not(:disabled) {
   transform: scale(var(--wb-press-scale, 0.97));
 }
 .pm-mermaid-loading {

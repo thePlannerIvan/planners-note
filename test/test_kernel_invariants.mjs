@@ -161,13 +161,13 @@ test('suggest --file works and open CLI auto-exits after last SSE client disconn
   writeFileSync(
     sugFile,
     JSON.stringify({
-      suggestion: {
+      suggestions: [{
         kind: 'replace',
-        source: 'cmdk',
-        anchor: { exact: 'Body text.' },
+        source: 'agent',
+        exact: 'Body text.',
         replacement: 'Refined body text.',
         reason: 'Tighter phrasing',
-      },
+      }],
     }),
     'utf8',
   );
@@ -240,7 +240,6 @@ test('runCommand rejects superseded session across all mutating routes', async (
       ['suggest_accept_all', { ...authA }],
       ['restore', { ...authA, id: 'bad' }],
       ['asset_upload', { ...authA, filename: 'x.png', bytes_base64: '' }],
-      ['heartbeat', { ...authA, role: 'client' }],
     ]) {
       const r = await runCommand(surface, { route, body }, { browser: true });
       assert.equal(r.ok, false, `Expected failure on ${route}`);

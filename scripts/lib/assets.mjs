@@ -6,12 +6,11 @@
  * - In-memory static asset cache + SVG sandbox CSP headers
  */
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
-import { atomicWrite, sha256 } from './doc-io.mjs';
-import { extractImageRefs } from './markdown.mjs';
-
-export const ASSET_CONTRACT = 'doc-assets/1';
+import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
+import { atomicWrite } from './doc-io.mjs';
 
 export const IMAGE_MIME = Object.freeze({
   '.svg': 'image/svg+xml',
@@ -277,126 +276,93 @@ export function readAssetCached(docPath, requestedPath) {
   return { mime, buffer };
 }
 
-export const assetKind = (filePath) => (extname(String(filePath ?? '')).toLowerCase() === '.svg' ? 'svg' : 'bitmap');
+const MERMAID_BUNDLE_PATH = fileURLToPath(new URL('../../assets/mermaid.bundle.js', import.meta.url));
+const MERMAID_MAX_GZIP_BASE64_BYTES = 2_500_000;
+const MERMAID_DEFAULT_CHUNK_SIZE = 1_500_000;
+const MERMAID_MAX_CHUNK_SIZE = 1_500_000;
+let mermaidBundleCache = null;
 
-export function manifestPathFor(docPath) {
-  const absolute = resolve(docPath);
-  const ext = extname(absolute);
-  return ext ? `${absolute.slice(0, -ext.length)}.assets.json` : `${absolute}.assets.json`;
+function loadMermaidBundleCached(bundlePath = MERMAID_BUNDLE_PATH) {
+  if (!existsSync(bundlePath) || !statSync(bundlePath).isFile()) {
+    throw Object.assign(Error('Missing bundled asset: mermaid.bundle.js'), { code: 'asset_missing' });
+  }
+  const real = realpathSync(bundlePath);
+  const st = statSync(real);
+  const sig = `${real}:${st.mtimeMs}:${st.size}`;
+  if (mermaidBundleCache && mermaidBundleCache.sig === sig) {
+    return mermaidBundleCache;
+  }
+  const rawBuffer = readFileSync(real);
+  const rawText = rawBuffer.toString('utf8');
+  const sha256 = createHash('sha256').update(rawBuffer).digest('hex');
+  const gzipBase64 = gzipSync(rawBuffer, { level: 6 }).toString('base64');
+  mermaidBundleCache = {
+    sig,
+    rawBytes: rawBuffer.length,
+    rawText,
+    sha256,
+    gzipBase64,
+  };
+  return mermaidBundleCache;
 }
 
 /**
- * Validate a `doc-assets/1` manifest against a pure Markdown document and files on disk.
+ * Serve the in-memory cached Mermaid bundle over the read-only command channel.
+ * - Default: single-shot `gzip-base64` (~1.31 MiB, comfortably below the 4 MiB worker_stdio OUTPUT_LIMIT).
+ * - Fallback: deterministic bounded `utf8-chunk` (`chunk_index`, `chunk_size` capped safely below 2 MiB per response).
  */
-export function validateAssetManifest(docPath, manifestPath = manifestPathFor(docPath)) {
-  const errors = [];
-  const push = (code, message, extra = {}) => errors.push({ code, message, ...extra });
-  const doc = resolve(docPath);
-  const manifestFile = resolve(manifestPath);
-  const rawDoc = readFileSync(doc, 'utf8');
-  const rawRefs = extractImageRefs(rawDoc);
-
-  const byPath = new Map();
-  for (const ref of rawRefs) {
-    const entry = byPath.get(ref.path) ?? { path: ref.path, alt: '' };
-    if (!entry.alt && ref.alt) entry.alt = ref.alt;
-    byPath.set(ref.path, entry);
-  }
-  const references = [...byPath.values()];
-  const checked = { doc, manifest: manifestFile, assets: rawRefs.length };
-
-  if (!existsSync(manifestFile)) {
-    push('manifest_missing', `资产清单不存在：${manifestFile}`);
-    return { contract: ASSET_CONTRACT, valid: false, errors, checked };
-  }
-  let manifest;
-  try {
-    manifest = JSON.parse(readFileSync(manifestFile, 'utf8'));
-  } catch (error) {
-    push('manifest_syntax', `资产清单不是合法 JSON：${error.message}`);
-    return { contract: ASSET_CONTRACT, valid: false, errors, checked };
-  }
-  if (manifest?.contract !== ASSET_CONTRACT) {
-    push('contract_version', `contract 必须是 "${ASSET_CONTRACT}"，实际 ${JSON.stringify(manifest?.contract ?? null)}`);
-  }
-  if (manifest?.doc !== basename(doc)) {
-    push('doc_mismatch', `清单属于 ${JSON.stringify(manifest?.doc ?? null)}，不是 ${basename(doc)}`);
-  }
-  if (!Array.isArray(manifest?.assets)) {
-    push('assets_type', 'assets 必须是数组');
-    return { contract: ASSET_CONTRACT, valid: false, errors, checked };
+export function readMermaidBundlePayload(body = {}, { bundlePath = MERMAID_BUNDLE_PATH } = {}) {
+  const opts = body && typeof body === 'object' ? body : {};
+  const requestedEncoding = opts.encoding === undefined || opts.encoding === null || opts.encoding === ''
+    ? 'gzip-base64'
+    : opts.encoding;
+  if (requestedEncoding !== 'gzip-base64' && requestedEncoding !== 'utf8-chunk') {
+    throw Object.assign(
+      Error(`Unsupported mermaid_bundle encoding: ${String(requestedEncoding)}`),
+      { code: 'asset_request' },
+    );
   }
 
-  const entries = new Map();
-  for (const [index, asset] of manifest.assets.entries()) {
-    if (!asset || typeof asset !== 'object') {
-      push('asset_shape', `第 ${index + 1} 个条目不是对象`, { index });
-      continue;
-    }
-    const assetPath = typeof asset.path === 'string' ? asset.path : '';
-    if (!isRelativeAssetPath(assetPath)) {
-      push('asset_path', `第 ${index + 1} 个条目的 path 必须是相对路径，实际 ${JSON.stringify(asset.path ?? null)}`, { index });
-      continue;
-    }
-    if (entries.has(assetPath)) {
-      push('asset_duplicate', `资产 ${assetPath} 在清单里出现了两次`, { path: assetPath });
-      continue;
-    }
-    entries.set(assetPath, { asset, index });
+  const entry = loadMermaidBundleCached(bundlePath);
+
+  if (requestedEncoding === 'gzip-base64' && entry.gzipBase64.length <= MERMAID_MAX_GZIP_BASE64_BYTES) {
+    return {
+      ok: true,
+      encoding: 'gzip-base64',
+      sha256: entry.sha256,
+      bytes: entry.rawBytes,
+      data: entry.gzipBase64,
+    };
   }
 
-  const expected = new Map(references.map((reference) => [reference.path, reference]));
-  for (const reference of references) {
-    const file = resolveInside(doc, reference.path);
-    if (!file || !existsSync(file) || !statSync(file).isFile()) {
-      push('asset_missing', `正文引用的图不存在：${reference.path}`, { path: reference.path });
-      continue;
+  let chunkSize = MERMAID_DEFAULT_CHUNK_SIZE;
+  if (opts.chunk_size !== undefined && opts.chunk_size !== null) {
+    if (typeof opts.chunk_size !== 'number' || !Number.isInteger(opts.chunk_size) || opts.chunk_size <= 0) {
+      throw Object.assign(Error('chunk_size must be a positive integer'), { code: 'asset_request' });
     }
-    if (!realPathInside(doc, file)) {
-      push('asset_path', `图片指向文档目录之外：${reference.path}`, { path: reference.path });
-      continue;
-    }
-    if (!entries.has(reference.path)) {
-      push('asset_unregistered', `正文引用了 ${reference.path}，但清单里没有登记`, { path: reference.path });
-    }
+    chunkSize = Math.min(opts.chunk_size, MERMAID_MAX_CHUNK_SIZE);
   }
 
-  for (const [assetPath, { asset, index }] of entries) {
-    const reference = expected.get(assetPath);
-    if (!reference) {
-      push('asset_unreferenced', `清单里的 ${assetPath} 没有被正文引用`, { path: assetPath, index });
-      continue;
-    }
-    const file = resolveInside(doc, assetPath);
-    if (!file || !existsSync(file) || !statSync(file).isFile()) {
-      push('asset_missing', `清单里的 ${assetPath} 指向的文件不存在`, { path: assetPath, index });
-      continue;
-    }
-    const bytes = readFileSync(file);
-    if (asset.kind !== assetKind(assetPath)) {
-      push('asset_kind', `${assetPath} 的 kind 应为 ${assetKind(assetPath)}，实际 ${JSON.stringify(asset.kind ?? null)}`, { path: assetPath, index });
-    }
-    if (!asset.sha256 || asset.sha256 !== sha256(bytes)) {
-      push('asset_hash_mismatch', `${assetPath} 的 sha256 与磁盘文件不一致；文件被换过或清单过期`, { path: assetPath, index });
-    }
-    if (asset.bytes !== bytes.length) {
-      push('asset_bytes_mismatch', `${assetPath} 的 bytes 应为 ${bytes.length}，实际 ${JSON.stringify(asset.bytes ?? null)}`, { path: assetPath, index });
-    }
-    if (!Array.isArray(asset.anchors) || asset.anchors.length !== 0) {
-      push('asset_anchors', `${assetPath} 绑定的块身份应为 []，实际 ${JSON.stringify(asset.anchors ?? null)}`, { path: assetPath, index });
-    }
-    if ((asset.alt ?? '') !== reference.alt) {
-      push('asset_alt', `${assetPath} 的 alt 应为 ${JSON.stringify(reference.alt)}，实际 ${JSON.stringify(asset.alt ?? null)}`, { path: assetPath, index });
-    }
-    if ('replaced_from_sha256' in asset) {
-      const previous = asset.replaced_from_sha256;
-      if (typeof previous !== 'string' || !/^[0-9a-f]{64}$/.test(previous)) {
-        push('asset_lineage', `${assetPath} 的 replaced_from_sha256 必须是 64 位小写十六进制`, { path: assetPath, index });
-      } else if (previous === asset.sha256) {
-        push('asset_lineage', `${assetPath} 的 replaced_from_sha256 不能等于当前 sha256`, { path: assetPath, index });
-      }
-    }
+  const totalChunks = Math.max(1, Math.ceil(entry.rawText.length / chunkSize));
+  const chunkIndex = opts.chunk_index === undefined || opts.chunk_index === null ? 0 : opts.chunk_index;
+  if (typeof chunkIndex !== 'number' || !Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks) {
+    throw Object.assign(
+      Error(`chunk_index out of range (expected 0..${totalChunks - 1})`),
+      { code: 'asset_request' },
+    );
   }
 
-  return { contract: ASSET_CONTRACT, valid: errors.length === 0, errors, checked };
+  const start = chunkIndex * chunkSize;
+  const end = Math.min(entry.rawText.length, start + chunkSize);
+  return {
+    ok: true,
+    encoding: 'utf8-chunk',
+    sha256: entry.sha256,
+    bytes: entry.rawBytes,
+    chunk_index: chunkIndex,
+    chunk_size: chunkSize,
+    total_chunks: totalChunks,
+    has_more: chunkIndex + 1 < totalChunks,
+    data: entry.rawText.slice(start, end),
+  };
 }

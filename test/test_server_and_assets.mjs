@@ -7,7 +7,13 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { acquireLease, leasePathFor, presencePathFor } from '../scripts/lib/lease.mjs';
-import { pushSuggestions } from '../scripts/lib/review-queue.mjs';
+import { pushSuggestions } from '../scripts/lib/suggestions-store.mjs';
+import {
+  addNote,
+  claimTask,
+  completeTask,
+  submitNotes,
+} from '../scripts/lib/collab-queue.mjs';
 import { startServer } from '../scripts/lib/server.mjs';
 import { waitForTask } from '../scripts/lib/wait.mjs';
 
@@ -85,7 +91,7 @@ test('SSE pushes file_changed, suggestions_updated, tasks_updated, lease_updated
     // Trigger file_changed via external write
     writeFileSync(docPath, '# Server Test\n\nAlpha paragraph.\n\nExternal addition.\n', 'utf8');
     // Trigger suggestions_updated
-    await pushSuggestions(docPath, [{ kind: 'replace', anchor: { exact: 'Alpha paragraph.' }, replacement: 'Beta paragraph.', reason: 'test' }]);
+    await pushSuggestions(docPath, [{ kind: 'replace', exact: 'Alpha paragraph.', replacement: 'Beta paragraph.', reason: 'test' }]);
     // Trigger tasks_updated via note_add + note_submit
     await postJson(srv.baseUrl, '/api/note', {
       text: 'Polish intro',
@@ -129,18 +135,123 @@ test('SSE pushes file_changed, suggestions_updated, tasks_updated, lease_updated
   }
 });
 
+test('SSE watching unified queue.json emits semantic notes_updated and tasks_updated independently without duplicates', async () => {
+  const { dir, docPath } = makeTempDoc();
+  const srv = await startServer({
+    docPath,
+    port: 0,
+    sessionId: 'sess-queue-sse',
+    idleExitGraceMs: 0,
+  });
+
+  const controller = new AbortController();
+  try {
+    const res = await fetch(`${srv.baseUrl}/api/events`, { signal: controller.signal });
+    assert.equal(res.status, 200);
+    const events = [];
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const pump = (async () => {
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() ?? '';
+          for (const frame of frames) {
+            const evMatch = frame.match(/^event:\s*(.+)$/m);
+            const dataMatch = frame.match(/^data:\s*(.+)$/m);
+            if (evMatch && dataMatch) {
+              events.push({ event: evMatch[1].trim(), data: JSON.parse(dataMatch[1]) });
+            }
+          }
+        }
+      } catch { /* aborted */ }
+    })();
+
+    const waitUntil = async (pred, timeoutMs = 2000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (pred()) return;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      throw new Error(`Timed out waiting for SSE event; got ${JSON.stringify(events)}`);
+    };
+
+    await waitUntil(() => events.some((e) => e.event === 'connected'));
+
+    // 1. External addNote -> modifies ONLY notes section of queue.json -> emits notes_updated, NOT tasks_updated
+    events.length = 0;
+    await addNote(docPath, { text: 'External note 1', scope: 'doc' });
+    await waitUntil(() => events.some((e) => e.event === 'notes_updated'));
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(events.map((e) => e.event), ['notes_updated']);
+
+    // 2. External submitNotes -> modifies BOTH notes & tasks -> emits BOTH notes_updated and tasks_updated
+    events.length = 0;
+    const sub = await submitNotes(docPath, { sessionId: 'sess-queue-sse' });
+    await waitUntil(() => events.some((e) => e.event === 'notes_updated') && events.some((e) => e.event === 'tasks_updated'));
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(events.map((e) => e.event).sort(), ['notes_updated', 'tasks_updated']);
+
+    // 3. External claimTask -> modifies ONLY tasks section -> emits tasks_updated, NOT notes_updated
+    events.length = 0;
+    await claimTask(docPath, { task_id: sub.task.id });
+    await waitUntil(() => events.some((e) => e.event === 'tasks_updated'));
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(events.map((e) => e.event), ['tasks_updated']);
+
+    // 4. External completeTask -> modifies BOTH tasks & notes -> emits BOTH
+    events.length = 0;
+    await completeTask(docPath, { task_id: sub.task.id, summary: 'done' });
+    await waitUntil(() => events.some((e) => e.event === 'notes_updated') && events.some((e) => e.event === 'tasks_updated'));
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(events.map((e) => e.event).sort(), ['notes_updated', 'tasks_updated']);
+
+    controller.abort();
+    await pump.catch(() => {});
+  } finally {
+    controller.abort();
+    await srv.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('asset upload validates magic bytes, reuses in-dir image, serves SVG with sandbox CSP', async () => {
   const { dir, docPath } = makeTempDoc();
   const srv = await startServer({ docPath, port: 0, idleExitGraceMs: 0 });
   try {
-    // 1. Upload valid PNG
-    const up = await postJson(srv.baseUrl, '/api/assets/upload', {
-      filename: 'shot.png',
-      bytes_base64: VALID_PNG.toString('base64'),
-    });
-    assert.equal(up.status, 200);
-    assert.match(up.data.path, /^assets\/\d{8}-\d{6}-[0-9a-f]{4}\.png$/);
-    assert.equal(existsSync(join(dir, up.data.path)), true);
+    // 1. Upload all 6 supported magic-byte image formats (PNG, JPEG, GIF, WebP, AVIF, SVG)
+    const validSamples = [
+      ['shot.png', VALID_PNG, 'image/png', '.png'],
+      ['photo.jpg', Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]), 'image/jpeg', '.jpg'],
+      ['anim.gif', Buffer.from('GIF89a\x01\x00\x01\x00', 'ascii'), 'image/gif', '.gif'],
+      ['hero.webp', Buffer.from('RIFF\x1a\x00\x00\x00WEBP', 'ascii'), 'image/webp', '.webp'],
+      ['next.avif', Buffer.from('\x00\x00\x00\x1cftypavif', 'ascii'), 'image/avif', '.avif'],
+      ['vec.svg', Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><rect width="4" height="4"/></svg>', 'utf8'), 'image/svg+xml', '.svg'],
+    ];
+    let uploadedPngPath = null;
+    for (const [filename, buf, expectedMime, expectedExt] of validSamples) {
+      const up = await postJson(srv.baseUrl, '/api/assets/upload', {
+        filename,
+        bytes_base64: buf.toString('base64'),
+      });
+      assert.equal(up.status, 200, `Upload failed for ${filename}: ${JSON.stringify(up.data)}`);
+      assert.equal(up.data.mime, expectedMime);
+      assert.match(up.data.path, new RegExp(`^assets/\\d{8}-\\d{6}-[0-9a-f]{4}\\${expectedExt}$`));
+      assert.equal(existsSync(join(dir, up.data.path)), true);
+      if (expectedExt === '.png') uploadedPngPath = up.data.path;
+    }
+
+    // Cached /asset serving sets x-content-type-options: nosniff for bitmap images
+    const pngRes = await fetch(`${srv.baseUrl}/asset?path=${encodeURIComponent(uploadedPngPath)}`);
+    assert.equal(pngRes.status, 200);
+    assert.equal(pngRes.headers.get('content-type'), 'image/png');
+    assert.equal(pngRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(pngRes.headers.get('content-security-policy'), null);
+    assert.deepEqual(Buffer.from(await pngRes.arrayBuffer()), VALID_PNG);
 
     // 2. Fake PNG (HTML bytes) rejected
     const bad = await postJson(srv.baseUrl, '/api/assets/upload', {
@@ -168,6 +279,7 @@ test('asset upload validates magic bytes, reuses in-dir image, serves SVG with s
     writeFileSync(svgPath, '<svg xmlns="http://www.w3.org/2000/svg"></svg>', 'utf8');
     const svgRes = await fetch(`${srv.baseUrl}/asset?path=${encodeURIComponent('assets/chart.svg')}`);
     assert.equal(svgRes.status, 200);
+    assert.equal(svgRes.headers.get('x-content-type-options'), 'nosniff');
     assert.equal(svgRes.headers.get('content-security-policy'), "sandbox; script-src 'none'");
 
     // 5. Path traversal blocked
@@ -213,7 +325,7 @@ test('superseded session is rejected on ALL mutating HTTP routes', async () => {
   try {
     const authA = { session_id: srv.sessionId, bind_token: srv.bindToken };
     const docSnap = await (await fetch(`${srv.baseUrl}/api/doc`)).json();
-    const sRes = await pushSuggestions(docPath, [{ kind: 'replace', anchor: { exact: 'Alpha paragraph.' }, replacement: 'Beta.', reason: 'r' }]);
+    const sRes = await pushSuggestions(docPath, [{ kind: 'replace', exact: 'Alpha paragraph.', replacement: 'Beta.', reason: 'r' }]);
     const sugId = sRes.added[0].id;
     const nRes = await postJson(srv.baseUrl, '/api/note', { ...authA, text: 'note 1', scope: 'doc' });
     assert.equal(nRes.status, 200);
@@ -231,9 +343,10 @@ test('superseded session is rejected on ALL mutating HTTP routes', async () => {
       ['/api/note/delete', { ...authA, id: nRes.data.note.id }],
       ['/api/note/reopen', { ...authA, id: nRes.data.note.id }],
       ['/api/note/submit', { ...authA }],
+      ['/api/task/release', { ...authA, task_id: 't_dummy' }],
+      ['/api/task/cancel', { ...authA, task_id: 't_dummy' }],
       ['/api/history/restore', { ...authA, id: 'nonexistent' }],
       ['/api/assets/upload', { ...authA, filename: 'a.png', bytes_base64: VALID_PNG.toString('base64') }],
-      ['/api/lease/heartbeat', { ...authA, role: 'client' }],
     ];
 
     for (const [route, body] of mutatingCalls) {
@@ -247,7 +360,7 @@ test('superseded session is rejected on ALL mutating HTTP routes', async () => {
   }
 });
 
-test('CE-10: idle server + live wait + repeated heartbeats produce zero lease.json/presence.json writes and zero SSE storm, while real presence transitions broadcast once', async () => {
+test('CE-10: idle server + live wait produce zero lease.json/presence.json writes and zero SSE storm, while real presence transitions broadcast once (and /api/lease/heartbeat is 404)', async () => {
   const { dir, docPath } = makeTempDoc();
   const srv = await startServer({ docPath, port: 0, sessionId: 'sess-idle-sse', idleExitGraceMs: 0 });
   const sseAbort = new AbortController();
@@ -312,32 +425,20 @@ test('CE-10: idle server + live wait + repeated heartbeats produce zero lease.js
     assert.equal('bind_token' in (onlineEvents[0].data.lease ?? {}), false, 'SSE lease_updated must never leak bind_token');
     assert.equal(statSync(leaseFile).mtimeMs, leaseMtimeInitial, 'Starting same-session wait must not rewrite lease.json');
 
-    // 2. Idle window (> 3.2s, exceeding old 2.5s heartbeat storm) + repeated unchanged heartbeats -> ZERO writes & ZERO SSE
+    // 2. Idle window (> 3.2s) -> ZERO writes & ZERO SSE; retired /api/lease/heartbeat returns 404
     await new Promise((r) => setTimeout(r, 60)); // settle watcher debounce
     const eventsBeforeIdle = events.length;
     const presMtimeBeforeIdle = statSync(presenceFile).mtimeMs;
 
     const auth = { session_id: srv.sessionId, bind_token: srv.bindToken };
-    for (let i = 0; i < 3; i += 1) {
-      const hbClient = await postJson(srv.baseUrl, '/api/lease/heartbeat', { ...auth, role: 'client' });
-      assert.equal(hbClient.status, 200);
-      assert.equal(hbClient.data.lease.status, 'active');
-      assert.equal(hbClient.data.lease.waiter_online, true);
+    const retiredHb = await postJson(srv.baseUrl, '/api/lease/heartbeat', { ...auth, role: 'client' });
+    assert.equal(retiredHb.status, 404);
+    assert.equal(retiredHb.data.code, 'not_found');
 
-      const hbWaiter = await postJson(srv.baseUrl, '/api/lease/heartbeat', {
-        ...auth,
-        role: 'waiter',
-        waiter: true,
-        owner_pid: process.pid,
-      });
-      assert.equal(hbWaiter.status, 200);
-      assert.equal(hbWaiter.data.lease.waiter_online, true);
+    await new Promise((r) => setTimeout(r, 3300));
 
-      await new Promise((r) => setTimeout(r, 1100));
-    }
-
-    assert.equal(statSync(leaseFile).mtimeMs, leaseMtimeInitial, 'lease.json mtime must NOT change during idle + heartbeats');
-    assert.equal(statSync(presenceFile).mtimeMs, presMtimeBeforeIdle, 'presence.json mtime must NOT change during idle + unchanged heartbeats');
+    assert.equal(statSync(leaseFile).mtimeMs, leaseMtimeInitial, 'lease.json mtime must NOT change during idle');
+    assert.equal(statSync(presenceFile).mtimeMs, presMtimeBeforeIdle, 'presence.json mtime must NOT change during idle');
     const idleEvents = events.slice(eventsBeforeIdle);
     assert.equal(idleEvents.length, 0, `Expected ZERO SSE events during idle window, got ${JSON.stringify(idleEvents)}`);
 
@@ -365,13 +466,24 @@ test('CE-10: idle server + live wait + repeated heartbeats produce zero lease.js
   }
 });
 
-test('CE-10: SIGKILLed waiter process honestly transitions waiter_online to false via PID liveness fallback while lease stays active', async () => {
+test('CE-10: SIGKILLed waiter is detected on-demand via /api/lease and /api/doc AND on SSE keepalive ticks with zero 250ms polling', async () => {
+  const { DEFAULT_SSE_KEEPALIVE_MS } = await import('../scripts/lib/server.mjs');
+  assert.equal(DEFAULT_SSE_KEEPALIVE_MS, 25_000, 'Default SSE keepalive interval must remain 25s');
+
   const { dir, docPath } = makeTempDoc();
-  const srv = await startServer({ docPath, port: 0, sessionId: 'sess-crash-wait', idleExitGraceMs: 0 });
+  const recordedIntervals = [];
+  const origSetInterval = globalThis.setInterval;
+  globalThis.setInterval = (fn, ms, ...rest) => {
+    recordedIntervals.push(ms);
+    return origSetInterval(fn, ms, ...rest);
+  };
+
+  let srv = null;
   const sseAbort = new AbortController();
   let child = null;
 
   try {
+    srv = await startServer({ docPath, port: 0, sessionId: 'sess-crash-wait', idleExitGraceMs: 0 });
     const res = await fetch(`${srv.baseUrl}/api/events`, { signal: sseAbort.signal });
     const events = [];
     const reader = res.body.getReader();
@@ -409,43 +521,142 @@ test('CE-10: SIGKILLed waiter process honestly transitions waiter_online to fals
 
     await waitUntil(() => events.some((e) => e.event === 'connected'));
 
-    child = spawn(process.execPath, [
-      CLI,
-      'wait',
-      docPath,
-      '--session',
-      srv.sessionId,
-      '--token',
-      srv.bindToken,
-      '--timeout',
-      '10000',
-    ], { stdio: 'ignore' });
+    // Restore setInterval right after SSE connected and verify zero sub-second (250ms) pollers were registered
+    globalThis.setInterval = origSetInterval;
+    assert.deepEqual(
+      recordedIntervals.filter((ms) => Number(ms) < 1000),
+      [],
+      `Idle server must register ZERO sub-second setInterval pollers, got intervals=${JSON.stringify(recordedIntervals)}`,
+    );
+    assert.ok(
+      recordedIntervals.includes(25_000),
+      `Expected only 25s SSE keepalive interval, got intervals=${JSON.stringify(recordedIntervals)}`,
+    );
 
-    await waitUntil(() => events.some((e) => e.event === 'lease_updated' && e.data?.lease?.waiter_online === true));
+    const spawnAndKillWaiter = async () => {
+      const prevCount = events.length;
+      child = spawn(process.execPath, [
+        CLI,
+        'wait',
+        docPath,
+        '--session',
+        srv.sessionId,
+        '--token',
+        srv.bindToken,
+        '--timeout',
+        '10000',
+      ], { stdio: 'ignore' });
+      await waitUntil(() => events.slice(prevCount).some((e) => e.event === 'lease_updated' && e.data?.lease?.waiter_online === true));
+      const exited = new Promise((r) => child.once('exit', r));
+      child.kill('SIGKILL');
+      await exited;
+      child = null;
+      return events.length;
+    };
 
-    // Hard crash (SIGKILL) -> exit cleanup cannot run
-    const exited = new Promise((r) => child.once('exit', r));
-    child.kill('SIGKILL');
-    await exited;
-    child = null;
-
-    // Immediate GET /api/lease must report waiter_online: false & status: active
+    // 1. SIGKILL -> on-demand GET /api/lease detects dead PID & pushes SSE lease_updated (waiter_online: false)
+    const afterKill1 = await spawnAndKillWaiter();
     const q = new URLSearchParams({ session_id: srv.sessionId, bind_token: srv.bindToken }).toString();
     const leaseRes = await (await fetch(`${srv.baseUrl}/api/lease?${q}`)).json();
     assert.equal(leaseRes.ok, true);
     assert.equal(leaseRes.lease.status, 'active');
     assert.equal(leaseRes.lease.waiter_online, false);
+    await waitUntil(() => events.slice(afterKill1).some((e) => e.event === 'lease_updated' && e.data?.lease?.waiter_online === false));
 
-    // Server PID liveness monitor also pushes SSE transition to waiter_online: false
-    await waitUntil(() => events.some((e) => e.event === 'lease_updated' && e.data?.lease?.waiter_online === false));
+    // 2. SIGKILL -> on-demand GET /api/doc detects dead PID & pushes SSE lease_updated (waiter_online: false)
+    const afterKill2 = await spawnAndKillWaiter();
+    const docRes = await (await fetch(`${srv.baseUrl}/api/doc?${q}`)).json();
+    assert.equal(docRes.ok, true);
+    assert.equal(docRes.lease.status, 'active');
+    assert.equal(docRes.lease.waiter_online, false);
+    await waitUntil(() => events.slice(afterKill2).some((e) => e.event === 'lease_updated' && e.data?.lease?.waiter_online === false));
 
     sseAbort.abort();
     await pump.catch(() => {});
   } finally {
+    globalThis.setInterval = origSetInterval;
     if (child && child.exitCode === null) child.kill('SIGKILL');
     sseAbort.abort();
-    await srv.close();
+    if (srv) await srv.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 3. SSE keepalive tick detects SIGKILLed waiter automatically without any /api/lease or /api/doc request
+  const { dir: dir2, docPath: docPath2 } = makeTempDoc();
+  const srv2 = await startServer({
+    docPath: docPath2,
+    port: 0,
+    sessionId: 'sess-keepalive-liveness',
+    idleExitGraceMs: 0,
+    sseKeepaliveMs: 120,
+  });
+  const sseAbort2 = new AbortController();
+  let child2 = null;
+  try {
+    const res2 = await fetch(`${srv2.baseUrl}/api/events`, { signal: sseAbort2.signal });
+    const events2 = [];
+    const reader2 = res2.body.getReader();
+    const decoder2 = new TextDecoder();
+    let buf2 = '';
+    const pump2 = (async () => {
+      try {
+        while (true) {
+          const { value, done } = await reader2.read();
+          if (done) break;
+          buf2 += decoder2.decode(value, { stream: true });
+          const frames = buf2.split('\n\n');
+          buf2 = frames.pop() ?? '';
+          for (const frame of frames) {
+            const evMatch = frame.match(/^event:\s*(.+)$/m);
+            const dataMatch = frame.match(/^data:\s*(.+)$/m);
+            if (evMatch && dataMatch) {
+              events2.push({ event: evMatch[1].trim(), data: JSON.parse(dataMatch[1]) });
+            }
+          }
+        }
+      } catch {
+        /* aborted */
+      }
+    })();
+
+    const waitUntil2 = async (pred, timeoutMs = 4000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (pred()) return;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out waiting for keepalive liveness event; events=${JSON.stringify(events2)}`);
+    };
+
+    await waitUntil2(() => events2.some((e) => e.event === 'connected'));
+    child2 = spawn(process.execPath, [
+      CLI,
+      'wait',
+      docPath2,
+      '--session',
+      srv2.sessionId,
+      '--token',
+      srv2.bindToken,
+      '--timeout',
+      '10000',
+    ], { stdio: 'ignore' });
+    await waitUntil2(() => events2.some((e) => e.event === 'lease_updated' && e.data?.lease?.waiter_online === true));
+
+    const exited2 = new Promise((r) => child2.once('exit', r));
+    child2.kill('SIGKILL');
+    await exited2;
+    child2 = null;
+
+    // Do NOT call /api/lease or /api/doc — wait for SSE keepalive tick to detect dead PID and broadcast offline!
+    await waitUntil2(() => events2.some((e) => e.event === 'lease_updated' && e.data?.lease?.waiter_online === false));
+
+    sseAbort2.abort();
+    await pump2.catch(() => {});
+  } finally {
+    if (child2 && child2.exitCode === null) child2.kill('SIGKILL');
+    sseAbort2.abort();
+    await srv2.close();
+    rmSync(dir2, { recursive: true, force: true });
   }
 });
 

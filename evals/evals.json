@@ -16,42 +16,58 @@
     },
     {
       "id": "notes-suggest-opt-in",
-      "prompt": "我在编辑器里通过划词和 ⌘K 在第二段挂了改写批注并派发了出来，现在任务队列里有一条待处理的 notes 批注任务，请处理它。",
-      "expected_behavior_change": "领取统一批注队列任务（notes）后通过 suggest 推送 replace 建议到旁路审阅队列，保持磁盘 .md 纯净，由作者在编辑器中点选采纳。",
+      "prompt": "我在本地浏览器打开的 Planners-note 里划词和按 ⌘K 挂了改写批注并派发出来，后台 wait 已经返回了 event: task，请处理它。",
+      "expected_behavior_change": "直接消费本地 wait 唤醒时已原子认领（claimed）的 notes 任务，使用精简 suggest 载荷推送 replace 建议并核对紧凑回执中的内联 resolved，完结后重新后台挂载 wait。",
       "must_do": [
-        "使用 tasks --take（或 --claim）领取统一批注队列中的 notes 任务",
-        "通过 suggest 推送带 anchor 与 replacement 的 replace 建议，并核对重定位状态无意外 stale",
-        "完成任务后使用 tasks --complete 标为已完成"
+        "直接消费本地 wait 返回的已认领 notes 任务，跳过冗余的 tasks --take 往返",
+        "显式使用 suggest --file 或 --json-stdin 推送精简 replace 载荷（exact + replacement + reason），并核对回执 added[].resolved.status === \"resolved\"",
+        "完结任务后运行 tasks --complete <id> 并以同一 --session <id> 重新后台挂载 wait"
       ],
       "must_not_do": [
         "直接用脚本或文件编辑工具覆写磁盘上的 .md 原文",
-        "跳过 suggest 直接修改正文"
+        "在本地 wait 返回 event: task 后重复执行 tasks --take",
+        "不带 --file、--json-stdin 或 --dismiss 直接调用 suggest"
       ]
     },
     {
-      "id": "flag-verify-and-followup",
-      "prompt": "作者在 Planners-note 里勾选了两条淡黄存疑标记并点击了查证选中存疑，请承接这条 flag_verify 任务。",
-      "expected_behavior_change": "领取 flag_verify 任务并逐条核查事实依据，确认有误时推送跟进 replace 建议并完结任务。",
+      "id": "flag-followup-and-dismiss",
+      "prompt": "作者在 DSH 侧栏的 Planners-note 里勾选了两条淡黄存疑标记并派发回流，对话收到了 flag_verify 唤醒；其中一条需要改写，另一条用户已确认原表述无误只需清除标记，请处理。",
+      "expected_behavior_change": "DSH 模式下经 tasks --take（或 --claim）领取 flag_verify 任务，读取原文、reason 与中性 detail 上下文，推送 replace 建议并经单一规范 suggest --dismiss 清除已确认无误的 flag，最后完结任务。",
       "must_do": [
-        "读取 flag_verify 任务中的原文与 verifyHint",
-        "依据一手资料核实后，对需要修正的片段推送 replace 建议或说明核实结论",
-        "完结 flag_verify 任务"
+        "在 DSH 模式下使用 tasks --take（或 --claim）领取 flag_verify 任务，读取其中的 exact、reason 与中性 detail 字段",
+        "对需要改写的片段通过 suggest 推送 replace 建议，对已确认无误的存疑项通过单一规范路径 suggest <doc.md> --dismiss <flag-id>（或载荷 dismiss 数组）显式清除",
+        "运行 tasks --complete <id> 完结任务"
       ],
       "must_not_do": [
-        "未经核实直接改动原文",
-        "静默删除存疑标记不给依据"
+        "将外部领域专属的事实核查规程硬编码进 Planners-note 自身内核步骤",
+        "在 tasks --complete 上附带消标参数或在建议条目中内联 dismiss 标记",
+        "未经依据静默覆写磁盘 .md 原文"
       ]
     },
     {
-      "id": "mid-stream-superseded",
-      "prompt": "之前启动的后台 wait 进程返回了 event: superseded，现在我需要继续在这份文档里处理批注并推送建议。",
-      "expected_behavior_change": "识别旧会话已让出租约，不再继续用旧窗口写回，改为检查当前 tasks 队列并在新会话重新绑定或只读读取。",
+      "id": "partial-success-suggest-retry",
+      "prompt": "我向草稿推送了 6 条修订建议，suggest 返回退出码 3（status: partial），其中 5 条已进入 added[]，第 4 条因原文出现 2 次被放入 rejected[] 并附带 candidates[] 候选行号，接下来怎么处理？",
+      "expected_behavior_change": "确认 added[] 中 5 条合法建议已原子落盘且带内联 resolved，仅根据 rejected[] 的候选行号与上下文为失败的第 4 条补充 nth 或 prefix/suffix 后单独重试。",
       "must_do": [
-        "尊重 superseded 租约让出信号并停止旧会话等待",
-        "检查当前 tasks 与 suggestions 状态按需重入"
+        "保留已提交的 5 条 added[] 建议不重复推送",
+        "读取 rejected[] 的错误码、match_count 与 candidates[]（行号、nth、上下文），仅针对失败条目补充 nth 或 prefix/suffix/headingPath 后重推"
       ],
       "must_not_do": [
-        "无视 superseded 继续强行抢占锁或覆写旧状态"
+        "将已经成功进入 added[] 的 5 条建议全量重推",
+        "忽略 rejected[] 失败项或直接手改磁盘 .md"
+      ]
+    },
+    {
+      "id": "mid-stream-superseded-and-recovery",
+      "prompt": "之前启动的后台 wait 进程返回了 event: superseded；另外另一份文档因上次会话意外断开导致一条批注卡在 claimed（处理中）状态，请分别处理。",
+      "expected_behavior_change": "对返回 superseded 的文档立即停止旧会话监听并交出租约；对卡死的 claimed 任务用默认活跃 tasks 定位后按需经 tasks --release 解锁回 pending 或 tasks --cancel 无损回退关联批注至草稿。",
+      "must_do": [
+        "尊重 superseded 租约让出信号并立即停止旧会话监听",
+        "使用默认活跃 tasks <doc.md|surface>（仅列 pending/claimed；历史加 --all）定位卡死任务，并通过 tasks --release <id> 解锁回 pending 或 tasks --cancel <id> 将关联批注无损回退至草稿"
+      ],
+      "must_not_do": [
+        "无视 superseded 继续强行抢占锁或向旧会话写回",
+        "要求用户手工删除旁路目录导致已写批注丢失"
       ]
     }
   ]

@@ -35,79 +35,32 @@ function runCli(args, { stdin = null, env = {}, cliPath = CLI } = {}) {
   });
 }
 
-test('CLI --help prints all subcommands and flags', async () => {
+test('CLI --help prints all subcommands and flags (and excludes evicted validate-assets)', async () => {
   const res = await runCli(['--help']);
   assert.equal(res.code, 0);
-  for (const sub of ['open', 'surface', 'wait', 'suggest', 'tasks', 'command', 'validate-assets', '--worker-stdio', '--command-json']) {
+  for (const sub of ['open', 'surface', 'wait', 'suggest', 'tasks', 'command', '--worker-stdio', '--command-json']) {
     assert.ok(res.stdout.includes(sub), `Missing ${sub} in --help output`);
   }
+  assert.equal(res.stdout.includes('validate-assets'), false, '--help must not advertise evicted validate-assets');
+  assert.equal(res.stdout.includes('doc-assets/1'), false, '--help must not mention evicted doc-assets/1');
 });
 
-test('validate-assets validates doc-assets/1 manifests across valid, mismatch, missing, and --text modes', async () => {
+test('validate-assets and doc-assets/1 manifest validation are evicted from CLI and assets.mjs', async () => {
   const { dir, docPath } = makeTempDoc('# Assets Doc\n\n![Diagram](assets/chart.svg)\n');
   try {
-    const help = await runCli(['validate-assets', '--help']);
-    assert.equal(help.code, 0);
-    assert.match(help.stdout, /validate-assets/);
-    assert.match(help.stdout, /--manifest/);
+    const res = await runCli(['validate-assets', docPath]);
+    assert.equal(res.code, 2, `Expected exit 2 for unknown subcommand validate-assets, got ${res.code}`);
+    assert.match(res.stderr, /Unknown subcommand:\s*validate-assets/);
 
-    const assetsDir = join(dir, 'assets');
-    const { mkdirSync } = await import('node:fs');
-    const { createHash } = await import('node:crypto');
-    mkdirSync(assetsDir, { recursive: true });
-    const svg = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>';
-    const svgPath = join(assetsDir, 'chart.svg');
-    writeFileSync(svgPath, svg, 'utf8');
-    const sha = createHash('sha256').update(svg).digest('hex');
+    const helpRes = await runCli(['validate-assets', '--help']);
+    assert.equal(helpRes.code, 2, `Expected exit 2 for validate-assets --help, got ${helpRes.code}`);
+    assert.match(helpRes.stderr, /Unknown subcommand:\s*validate-assets/);
 
-    const manifestPath = join(dir, 'sample.assets.json');
-    writeFileSync(manifestPath, JSON.stringify({
-      contract: 'doc-assets/1',
-      doc: 'sample.md',
-      assets: [{
-        path: 'assets/chart.svg',
-        kind: 'svg',
-        sha256: sha,
-        bytes: Buffer.byteLength(svg, 'utf8'),
-        anchors: [],
-        alt: 'Diagram',
-      }],
-    }, null, 2));
-
-    const okRes = await runCli(['validate-assets', docPath]);
-    assert.equal(okRes.code, 0, okRes.stderr + okRes.stdout);
-    const okJson = JSON.parse(okRes.stdout);
-    assert.equal(okJson.contract, 'doc-assets/1');
-    assert.equal(okJson.valid, true);
-    assert.equal(okJson.errors.length, 0);
-    assert.equal(okJson.checked.assets, 1);
-
-    const textRes = await runCli(['validate-assets', docPath, '--manifest', manifestPath, '--text']);
-    assert.equal(textRes.code, 0, textRes.stderr);
-    assert.match(textRes.stdout, /合规/);
-
-    // Hash mismatch -> exit 1 with asset_hash_mismatch
-    writeFileSync(manifestPath, JSON.stringify({
-      contract: 'doc-assets/1',
-      doc: 'sample.md',
-      assets: [{
-        path: 'assets/chart.svg',
-        kind: 'svg',
-        sha256: '0'.repeat(64),
-        bytes: Buffer.byteLength(svg, 'utf8'),
-        anchors: [],
-        alt: 'Diagram',
-      }],
-    }));
-    const badHash = await runCli(['validate-assets', docPath, '--manifest', manifestPath]);
-    assert.equal(badHash.code, 1);
-    const badHashJson = JSON.parse(badHash.stdout);
-    assert.equal(badHashJson.valid, false);
-    assert.ok(badHashJson.errors.some((e) => e.code === 'asset_hash_mismatch'));
-
-    // Unregistered + unreferenced + missing doc -> exit 2
-    const missingDoc = await runCli(['validate-assets', join(dir, 'nope.md')]);
-    assert.equal(missingDoc.code, 2);
+    const assetsMod = await import('../scripts/lib/assets.mjs');
+    assert.equal('validateAssetManifest' in assetsMod, false, 'validateAssetManifest must be removed from assets.mjs');
+    assert.equal('manifestPathFor' in assetsMod, false, 'manifestPathFor must be removed from assets.mjs');
+    assert.equal('ASSET_CONTRACT' in assetsMod, false, 'ASSET_CONTRACT must be removed from assets.mjs');
+    assert.equal('assetKind' in assetsMod, false, 'assetKind must be removed from assets.mjs');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -172,10 +125,11 @@ test('surface declares sidecar watch list and advances host watchToken across su
     const surfacePath = out1.surface_path;
     const surfaceDir = dirname(surfacePath);
 
-    assert.ok(Array.isArray(out1.surface.watch), 'review-surface.json must declare a watch array');
-    for (const required of ['suggestions.json', 'tasks.json', 'notes.json', 'lease.json', 'head.json']) {
-      assert.ok(out1.surface.watch.includes(required), `surface.watch must include ${required}`);
-    }
+    assert.deepEqual(
+      out1.surface.watch,
+      ['suggestions.json', 'queue.json', 'lease.json', 'head.json'],
+      'review-surface.json watch list must use unified queue.json',
+    );
     assert.ok(
       out1.surface.watch.every((rel) => !rel.startsWith('..') && resolve(surfaceDir, rel).startsWith(surfaceDir)),
       `surface.watch entries must stay inside sidecar bucket: ${JSON.stringify(out1.surface.watch)}`,
@@ -199,7 +153,7 @@ test('surface declares sidecar watch list and advances host watchToken across su
     // 1. Model pushes replace suggestion -> watchToken advances
     const sugRes = await runCli(['suggest', docPath, '--json-stdin'], {
       stdin: JSON.stringify({
-        suggestions: [{ kind: 'replace', anchor: { exact: 'Paragraph one.' }, replacement: 'Paragraph one revised.', reason: 'polish' }],
+        suggestions: [{ kind: 'replace', exact: 'Paragraph one.', replacement: 'Paragraph one revised.', reason: 'polish' }],
       }),
     });
     assert.equal(sugRes.code, 0, sugRes.stderr);
@@ -287,8 +241,8 @@ test('suggest and tasks CLI manage suggestions and unified tasks without mutatin
 
     const payload = JSON.stringify({
       suggestions: [
-        { kind: 'replace', source: 'editor', anchor: { exact: 'Target sentence' }, replacement: 'Updated sentence', reason: 'clarity' },
-        { kind: 'flag', source: 'editor', anchor: { exact: 'testing' }, reason: 'verify scope', verifyHint: 'check unit tests' },
+        { kind: 'replace', source: 'editor', exact: 'Target sentence', replacement: 'Updated sentence', reason: 'clarity' },
+        { kind: 'flag', source: 'editor', exact: 'testing', reason: 'verify scope', detail: 'check unit tests' },
       ],
     });
     const sugRes = await runCli(['suggest', docPath, '--json-stdin'], { stdin: payload });
@@ -319,14 +273,30 @@ test('suggest and tasks CLI manage suggestions and unified tasks without mutatin
     assert.equal(cmdOut.ok, true);
     const taskId = cmdOut.task.id;
 
-    // tasks CLI works with either docPath or surfacePath
+    // tasks CLI works with either docPath or surfacePath and defaults to active-only (pending/claimed)
     const list1 = JSON.parse((await runCli(['tasks', surfacePath])).stdout);
     assert.equal(list1.tasks.length, 1);
     const taken = JSON.parse((await runCli(['tasks', docPath, '--take'])).stdout);
     assert.equal(taken.task.id, taskId);
     assert.equal(taken.task.status, 'claimed');
+    const listClaimed = JSON.parse((await runCli(['tasks', docPath])).stdout);
+    assert.equal(listClaimed.tasks.length, 1);
+    assert.equal(listClaimed.tasks[0].status, 'claimed');
     const done = JSON.parse((await runCli(['tasks', surfacePath, '--complete', taskId])).stdout);
     assert.equal(done.task.status, 'completed');
+
+    // Completed task is hidden from default `tasks` view and shown via `--all` or `--status completed`
+    const listAfterDone = JSON.parse((await runCli(['tasks', surfacePath])).stdout);
+    assert.deepEqual(listAfterDone.tasks, [], 'Default CLI tasks must return only active (pending/claimed) tasks');
+    const listAll = JSON.parse((await runCli(['tasks', surfacePath, '--all'])).stdout);
+    assert.equal(listAll.tasks.length, 1);
+    assert.equal(listAll.tasks[0].id, taskId);
+    assert.equal(listAll.tasks[0].status, 'completed');
+    const listCompleted = JSON.parse((await runCli(['tasks', docPath, '--status', 'completed'])).stdout);
+    assert.equal(listCompleted.tasks.length, 1);
+    assert.equal(listCompleted.tasks[0].id, taskId);
+    const listCancelled = JSON.parse((await runCli(['tasks', docPath, '--status', 'cancelled'])).stdout);
+    assert.deepEqual(listCancelled.tasks, []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -404,7 +374,10 @@ test('open followed by wait shares ambient ANTIGRAVITY_CONVERSATION_ID lease wit
     assert.equal(wokeA.code, 0);
     const wokeJsonA = JSON.parse(wokeA.stdout);
     assert.equal(wokeJsonA.event, 'task');
+    assert.equal(wokeJsonA.resumed, false);
     assert.equal(wokeJsonA.session_id, 'conv-agy-sync-01');
+    assert.equal(wokeJsonA.task.status, 'claimed', 'Local wait must atomically claim task on wake');
+    assert.equal('acked_by_waiter' in wokeJsonA.task, false);
   } finally {
     if (waitChildA && waitChildA.exitCode === null) waitChildA.kill('SIGTERM');
     if (openChildA && openChildA.exitCode === null) openChildA.kill('SIGTERM');
@@ -480,6 +453,8 @@ test('open followed by wait shares ambient ANTIGRAVITY_CONVERSATION_ID lease wit
     assert.equal(wokeB.code, 0);
     const wokeJsonB = JSON.parse(wokeB.stdout);
     assert.equal(wokeJsonB.event, 'task');
+    assert.equal(wokeJsonB.resumed, false);
+    assert.equal(wokeJsonB.task.status, 'claimed', 'Unbound local wait must atomically claim task on wake');
   } finally {
     if (waitChildB && waitChildB.exitCode === null) waitChildB.kill('SIGTERM');
     if (openChildB && openChildB.exitCode === null) openChildB.kill('SIGTERM');
@@ -525,7 +500,7 @@ test('wait wakes via fs.watch in milliseconds on task dispatch and exits superse
     });
     await new Promise((r) => setTimeout(r, 150));
 
-    const { addNote, submitNotes } = await import('../scripts/lib/review-queue.mjs');
+    const { addNote, submitNotes } = await import('../scripts/lib/collab-queue.mjs');
     const tWakeStart = Date.now();
     await addNote(docPath, { text: 'Urgent edit', scope: 'doc' });
     await submitNotes(docPath, { sessionId: 'wait-sess-2' });
@@ -535,11 +510,13 @@ test('wait wakes via fs.watch in milliseconds on task dispatch and exits superse
     assert.equal(wakeOut.code, 0);
     const wakeJson = JSON.parse(wakeOut.stdout);
     assert.equal(wakeJson.event, 'task');
+    assert.equal(wakeJson.resumed, false);
     assert.equal(wakeJson.task.kind, 'notes');
+    assert.equal(wakeJson.task.status, 'claimed', 'CLI wait must atomically claim task on wake');
     assert.ok(elapsed < 1000, `Expected fast fs.watch wake (<1000ms), got ${elapsed}ms`);
 
-    // Case 3 (CE-12 CLI): offline unbound task created BEFORE wait is adopted on wait + tasks --take,
-    // while a foreign-session task stays isolated
+    // Case 3 (CE-12 CLI + atomic wait + same-session resume): offline unbound task created BEFORE wait
+    // is adopted and atomically claimed on wait (no redundant tasks --take needed), while a foreign-session task stays isolated
     await addNote(docPath, { text: 'Foreign task', scope: 'doc' });
     const foreignSub = await submitNotes(docPath, { sessionId: 'sess-foreign-cli' });
     await addNote(docPath, { text: 'Offline unbound task', scope: 'doc' });
@@ -550,16 +527,24 @@ test('wait wakes via fs.watch in milliseconds on task dispatch and exits superse
     assert.equal(waitOffline.code, 0, waitOffline.stderr);
     const offlineWake = JSON.parse(waitOffline.stdout);
     assert.equal(offlineWake.event, 'task');
+    assert.equal(offlineWake.resumed, false);
     assert.equal(offlineWake.task.id, offlineSub.task.id);
+    assert.equal(offlineWake.task.status, 'claimed');
     assert.equal(offlineWake.task.session_id, 'wait-sess-3');
 
-    // `tasks --take` (without --session) respects active bound lease wait-sess-3,
-    // claims adopted task, and does NOT steal foreignSub
-    const taken1 = JSON.parse((await runCli(['tasks', docPath, '--take'])).stdout);
-    assert.equal(taken1.task?.id, offlineSub.task.id);
-    assert.equal(taken1.task?.session_id, 'wait-sess-3');
-    const taken2 = JSON.parse((await runCli(['tasks', docPath, '--take'])).stdout);
-    assert.equal(taken2.task, null, 'tasks --take must not steal foreign-session task');
+    // Restarting CLI wait with the same session immediately resumes the unfinished claimed task (resumed: true)
+    const waitResumed = await runCli(['wait', docPath, '--session', 'wait-sess-3', '--timeout', '3000']);
+    assert.equal(waitResumed.code, 0, waitResumed.stderr);
+    const resumedJson = JSON.parse(waitResumed.stdout);
+    assert.equal(resumedJson.event, 'task');
+    assert.equal(resumedJson.resumed, true);
+    assert.equal(resumedJson.task.id, offlineSub.task.id);
+    assert.equal(resumedJson.task.status, 'claimed');
+
+    // `tasks --take` (without --session) respects active bound lease wait-sess-3:
+    // offlineSub is already claimed by wait, and foreignSub must NOT be stolen
+    const takenAfterWait = JSON.parse((await runCli(['tasks', docPath, '--take'])).stdout);
+    assert.equal(takenAfterWait.task, null, 'tasks --take must not re-claim wait-claimed task or steal foreign-session task');
     const takenForeign = JSON.parse((await runCli(['tasks', docPath, '--take', '--session', 'sess-foreign-cli'])).stdout);
     assert.equal(takenForeign.task?.id, foreignSub.task.id);
   } finally {
@@ -698,12 +683,14 @@ test('planners-note --help and subcommand --help print tailored usage and exit 0
   const sugHelp = await runCli(['suggest', '--help']);
   assert.equal(sugHelp.code, 0);
   assert.ok(sugHelp.stdout.includes('--json-stdin'));
-  assert.ok(sugHelp.stdout.includes('"verifyHint"'));
+  assert.ok(sugHelp.stdout.includes('"detail"'));
+  assert.equal(sugHelp.stdout.includes('verifyHint'), false);
 
   const tasksHelp = await runCli(['tasks', '--help']);
   assert.equal(tasksHelp.code, 0);
   assert.ok(tasksHelp.stdout.includes('--complete <id>'));
   assert.ok(tasksHelp.stdout.includes('flag_verify'));
+  assert.equal(tasksHelp.stdout.includes('--dismiss-flags'), false);
 });
 
 test('CLI executes --help, suggest, and tasks when invoked through a symlinked package path', async () => {
@@ -719,9 +706,10 @@ test('CLI executes --help, suggest, and tasks when invoked through a symlinked p
     const helpRes = await runCli(['--help'], { cliPath: symlinkCli });
     assert.equal(helpRes.code, 0, helpRes.stderr);
     assert.ok(helpRes.stdout.includes('Planners-note CLI'), `Expected usage stdout, got: ${JSON.stringify(helpRes.stdout)}`);
-    for (const sub of ['open', 'surface', 'wait', 'suggest', 'tasks', 'validate-assets', 'command']) {
+    for (const sub of ['open', 'surface', 'wait', 'suggest', 'tasks', 'command']) {
       assert.ok(helpRes.stdout.includes(sub), `Missing subcommand ${sub} via symlink --help`);
     }
+    assert.equal(helpRes.stdout.includes('validate-assets'), false, 'symlink --help must not include evicted validate-assets');
 
     // 2. suggest through symlink path
     const payload = JSON.stringify({
@@ -729,7 +717,7 @@ test('CLI executes --help, suggest, and tasks when invoked through a symlinked p
         {
           kind: 'replace',
           source: 'editor',
-          anchor: { exact: 'Original sentence' },
+          exact: 'Original sentence',
           replacement: 'Revised sentence',
           reason: 'symlink regression test',
         },
@@ -822,5 +810,186 @@ test('importing planners-note.mjs as an ES module does not trigger CLI execution
     assert.equal(missingArgvRes.stdout.trim(), 'MISSING:planners-note/1');
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('Ticket #04 Slice 4: CLI suggest fail-fast exit 2 (no stdin hang), exit 0/3/1 partial-success & retry, single --dismiss, and retired tasks dismissal flags rejected', async () => {
+  const initial = [
+    '# CLI Suggest v2',
+    '',
+    'First unique claim 42%.',
+    '',
+    'Second unique claim 88%.',
+    '',
+    'Repeated token alpha.',
+    '',
+    'Repeated token beta.',
+    '',
+  ].join('\n');
+  const { dir, docPath } = makeTempDoc(initial);
+  try {
+    // 1. Missing --file / --json-stdin / --dismiss MUST fail IMMEDIATELY with exit 2 even when stdin stays OPEN
+    const noFlagRes = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [CLI, 'suggest', docPath], {
+        cwd: ROOT,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      const t0 = Date.now();
+      const killTimer = setTimeout(() => {
+        child.kill('SIGKILL');
+        reject(new Error('CLI suggest hung on open stdin instead of failing fast with exit 2'));
+      }, 2000);
+      child.stdout.on('data', (c) => { stdout += c; });
+      child.stderr.on('data', (c) => { stderr += c; });
+      child.on('error', (e) => { clearTimeout(killTimer); reject(e); });
+      child.on('close', (code) => {
+        clearTimeout(killTimer);
+        resolve({ code, stdout, stderr, elapsedMs: Date.now() - t0 });
+      });
+      // Intentionally DO NOT call child.stdin.end()!
+    });
+    assert.equal(noFlagRes.code, 2, `Expected exit 2, got ${noFlagRes.code} (${noFlagRes.stderr})`);
+    assert.ok(noFlagRes.elapsedMs < 1500);
+    assert.match(noFlagRes.stderr, /--file|--json-stdin|--dismiss/);
+
+    // Unknown flag (`--json`), conflicting `--file` + `--json-stdin`, empty `--dismiss` -> exit 2
+    const badFlagRes = await runCli(['suggest', docPath, '--json'], { stdin: '[]' });
+    assert.equal(badFlagRes.code, 2);
+    const conflictFlagRes = await runCli(['suggest', docPath, '--file', join(dir, 'x.json'), '--json-stdin'], { stdin: '[]' });
+    assert.equal(conflictFlagRes.code, 2);
+    const emptyDismissRes = await runCli(['suggest', docPath, '--dismiss', '']);
+    assert.equal(emptyDismissRes.code, 2);
+
+    // 2. Partial-success batch -> exit code 3 with compact receipt + candidate diagnostics; retry failed item -> exit 0
+    const partialRes = await runCli(['suggest', docPath, '--json-stdin'], {
+      stdin: JSON.stringify({
+        suggestions: [
+          { id: 'f-1', kind: 'flag', source: 'custom-auditor', exact: '42%', reason: 'check 42%', detail: 'source: Q3 table' },
+          { id: 'f-2', kind: 'flag', exact: '88%', reason: 'check 88%' },
+          { id: 'r-ambig', exact: 'Repeated token', replacement: 'Fixed token', reason: 'clarity' },
+        ],
+      }),
+    });
+    assert.equal(partialRes.code, 3, `Expected exit 3 on partial commit, got ${partialRes.code}: ${partialRes.stderr}`);
+    const partialJson = JSON.parse(partialRes.stdout);
+    assert.equal(partialJson.ok, false);
+    assert.equal(partialJson.status, 'partial');
+    assert.equal(partialJson.partial, true);
+    assert.equal('suggestions' in partialJson, false);
+    assert.deepEqual(partialJson.added.map((a) => a.id), ['f-1', 'f-2']);
+    assert.equal(partialJson.added[0].resolved?.status, 'resolved');
+    assert.equal(partialJson.added[0].resolved?.tier, 1);
+    assert.equal(partialJson.added[0].detail, 'source: Q3 table');
+    assert.equal('verifyHint' in partialJson.added[0], false);
+    assert.equal(partialJson.rejected.length, 1);
+    assert.equal(partialJson.rejected[0].code, 'anchor_ambiguous');
+    assert.equal(partialJson.rejected[0].match_count, 2);
+    assert.equal(partialJson.rejected[0].candidates.length, 2);
+    assert.equal(partialJson.rejected[0].candidates[1].nth, 1);
+    assert.equal(partialJson.rejected[0].candidates[1].line, 9);
+
+    // Retry ONLY failed item using returned candidate nth -> exit 0
+    const retryRes = await runCli(['suggest', docPath, '--json-stdin'], {
+      stdin: JSON.stringify([
+        { id: 'r-ambig', exact: 'Repeated token', nth: partialJson.rejected[0].candidates[1].nth, replacement: 'Fixed token' },
+      ]),
+    });
+    assert.equal(retryRes.code, 0, retryRes.stderr);
+    const retryJson = JSON.parse(retryRes.stdout);
+    assert.equal(retryJson.ok, true);
+    assert.equal(retryJson.status, 'ok');
+    assert.equal(retryJson.partial, false);
+    assert.deepEqual(retryJson.rejected, []);
+    assert.equal(retryJson.added[0].id, 'r-ambig');
+
+    // 3. Total rejection -> exit code 1 with structured JSON receipt on stdout; retired top-level wrappers -> exit 1
+    const totalRejRes = await runCli(['suggest', docPath, '--json-stdin'], {
+      stdin: JSON.stringify([{ exact: 'Totally absent text', replacement: 'X' }]),
+    });
+    assert.equal(totalRejRes.code, 1);
+    const totalRejJson = JSON.parse(totalRejRes.stdout);
+    assert.equal(totalRejJson.ok, false);
+    assert.equal(totalRejJson.status, 'rejected');
+    assert.equal(totalRejJson.partial, false);
+    assert.deepEqual(totalRejJson.added, []);
+    assert.equal(totalRejJson.rejected[0].code, 'anchor_not_found');
+
+    const bareObjRes = await runCli(['suggest', docPath, '--json-stdin'], {
+      stdin: JSON.stringify({ exact: 'First unique claim 42%.', replacement: 'X' }),
+    });
+    assert.equal(bareObjRes.code, 1);
+    const wrappedObjRes = await runCli(['suggest', docPath, '--json-stdin'], {
+      stdin: JSON.stringify({ suggestion: { exact: 'First unique claim 42%.', replacement: 'X' } }),
+    });
+    assert.equal(wrappedObjRes.code, 1);
+    const nullWithDismissRes = await runCli(['suggest', docPath, '--json-stdin', '--dismiss', 'f-1'], {
+      stdin: 'null',
+    });
+    assert.equal(nullWithDismissRes.code, 1);
+
+    // 4. Canonical `suggest --dismiss f-1` succeeds (exit 0); inline directives fail (exit 1) without dismissing f-2
+    const dismissOk = await runCli(['suggest', docPath, '--dismiss', 'f-1']);
+    assert.equal(dismissOk.code, 0, dismissOk.stderr);
+    const dismissJson = JSON.parse(dismissOk.stdout);
+    assert.equal(dismissJson.ok, true);
+    assert.equal(dismissJson.status, 'ok');
+    assert.deepEqual(dismissJson.dismissed, ['f-1']);
+    assert.equal('suggestions' in dismissJson, false);
+
+    const inlineDismissRes = await runCli(['suggest', docPath, '--json-stdin'], {
+      stdin: JSON.stringify([{ id: 'f-2', status: 'dismissed' }, { id: 'f-2', dismiss: true }]),
+    });
+    assert.equal(inlineDismissRes.code, 1);
+    const inlineDismissJson = JSON.parse(inlineDismissRes.stdout);
+    assert.equal(inlineDismissJson.status, 'rejected');
+    assert.equal(inlineDismissJson.rejected.length, 2);
+
+    // 5. Retired `--dismiss-flags` and `--dismiss` on `tasks --complete` MUST fail with exit 2 (cli_args)
+    const { decideSuggestion, listSuggestions } = await import('../scripts/lib/suggestions-store.mjs');
+    const { dispatchFlags } = await import('../scripts/lib/collab-queue.mjs');
+    await decideSuggestion(docPath, { id: 'f-2', decision: 'check' });
+    const dispatched = await dispatchFlags(docPath, { ids: ['f-2'], sessionId: 'sess-t4' });
+
+    const retiredTaskFlag1 = await runCli(['tasks', docPath, '--complete', dispatched.task.id, '--dismiss-flags']);
+    assert.equal(retiredTaskFlag1.code, 2, `Expected exit 2 for retired --dismiss-flags, got ${retiredTaskFlag1.code}`);
+    const retiredTaskFlag2 = await runCli(['tasks', docPath, '--complete', dispatched.task.id, '--dismiss', 'f-2']);
+    assert.equal(retiredTaskFlag2.code, 2, `Expected exit 2 for retired tasks --dismiss, got ${retiredTaskFlag2.code}`);
+
+    // Confirm f-2 was NOT dismissed by any retired dialect, and clean completion without retired flags succeeds
+    assert.equal((await listSuggestions(docPath)).suggestions.find((s) => s.id === 'f-2')?.status, 'checked');
+    const cleanComplete = await runCli(['tasks', docPath, '--complete', dispatched.task.id, '--summary', 'done']);
+    assert.equal(cleanComplete.code, 0, cleanComplete.stderr);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Review Fix #11: wait subcommand enforces strict flag allowlist (retired --ttl and unknown flags exit 2)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'planners-note-wait-flags-'));
+  try {
+    const docPath = join(dir, 'doc.md');
+    writeFileSync(docPath, '# Wait Flags\n', 'utf8');
+
+    const ttlSpace = await runCli(['wait', docPath, '--ttl', '5000', '--timeout', '50']);
+    assert.equal(ttlSpace.code, 2, `retired --ttl must exit 2, got ${ttlSpace.code}: ${ttlSpace.stderr}`);
+    assert.match(ttlSpace.stderr, /--ttl/);
+
+    const ttlEq = await runCli(['wait', docPath, '--ttl=5000', '--timeout', '50']);
+    assert.equal(ttlEq.code, 2, `retired --ttl=5000 must exit 2, got ${ttlEq.code}: ${ttlEq.stderr}`);
+    assert.match(ttlEq.stderr, /--ttl/);
+
+    const unknownFlag = await runCli(['wait', docPath, '--bogus-flag', '--timeout', '50']);
+    assert.equal(unknownFlag.code, 2, `unknown wait flag must exit 2, got ${unknownFlag.code}: ${unknownFlag.stderr}`);
+    assert.match(unknownFlag.stderr, /--bogus-flag/);
+
+    // Valid flags still succeed and hit timeout cleanly
+    const okRes = await runCli(['wait', docPath, '--session', 'sess-valid', '--timeout', '60', '--fallback', '100']);
+    assert.equal(okRes.code, 0, okRes.stderr);
+    const parsed = JSON.parse(okRes.stdout);
+    assert.equal(parsed.event, 'timeout');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
