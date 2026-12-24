@@ -199,7 +199,7 @@ test('workbench design gates: canonical token hash, light/dark parity, no native
   const rootDir = resolve(HERE, '..');
   const readme = readFileSync(join(rootDir, 'README.md'), 'utf8');
   assert.ok(
-    (readme.includes('assets/showcase/note-demo.gif') || readme.includes('planners-note-preview-v1.webp'))
+    readme.includes('src="https://demyth.info/skills/media/planners-note-preview-v4.webp"')
       && readme.includes('assets/showcase/note-workbench.png'),
     'README.md must preserve showcase images',
   );
