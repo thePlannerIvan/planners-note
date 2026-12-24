@@ -81,6 +81,14 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
       await page.waitForSelector('.ProseMirror');
 
+      const markGeometry = await page.evaluate(async () => {
+        const icon = document.querySelector('link[rel="icon"]');
+        const svg = new DOMParser().parseFromString(await (await fetch(icon.href)).text(), 'image/svg+xml');
+        return [document.querySelector('header .brand-mark'), svg.documentElement].map(mark =>
+          [mark.getAttribute('viewBox'), mark.querySelector('rect[rx]')?.getAttribute('rx')]);
+      });
+      assert.deepEqual(markGeometry, [['0 0 24 24', '1.25'], ['0 0 24 24', '1.25']]);
+
       // Deterministic Icon-First & Zero-Decoration-Bar UI Audit
       const uiAudit = await page.evaluate(() => {
         const paper = document.querySelector('#blocks');

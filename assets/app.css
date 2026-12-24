@@ -20,7 +20,7 @@ body {
   --hover: var(--wb-hover);
   --accent: var(--wb-accent);
   --danger: var(--wb-danger);
-  --logics-accent: var(--wb-brand-seal);
+  --spot: var(--wb-brand-seal);
   --paper-w: 760px;
   --paper-pad: 52px;
   --paper-radius: var(--wb-radius-lg);

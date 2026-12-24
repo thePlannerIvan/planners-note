@@ -1,4 +1,4 @@
-# Planners-note
+# <img src="assets/planners-note.svg" width="32" height="32" alt="" /> Planners-note
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-2563eb)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%3E%3D20-339933)](https://nodejs.org)
@@ -6,7 +6,7 @@
 
 **给 AI 改稿加上“所见即所得 + 点选式红绿修订”的纯净 Markdown 编辑器：你的原文件保持 100% 干净不塞任何标记，改哪里、留哪里全由你点绿采纳或点红保留，支持划词内联批注与 `Cmd+K` 召唤修改。**
 
-> 作者：阿祖不看 TVC（小红书同名）· [demyth.info](https://demyth.info) · [Lawyif@163.com](mailto:Lawyif@163.com)
+> [Planner’s Desk](https://demyth.info/skills/) · 作者：阿祖不看 TVC（小红书同名）· [demyth.info](https://demyth.info) · [Lawyif@163.com](mailto:Lawyif@163.com)
 
 ---
 
