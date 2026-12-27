@@ -380,6 +380,8 @@ test('SKILL.md, contracts/planners-note.md, CLI --help, and all authored sources
 
 test('README.md, evals/evals.json, GLOSSARY.md, SKILL.md, and contracts/planners-note.md pass v2.0 sync, glossary, and public hygiene gates', () => {
   const readme = readFileSync(README_PATH, 'utf8');
+  assert.match(readme, /\]\(TECHNICAL\.md\)/);
+  const docs = readme + '\n' + readFileSync(join(ROOT, 'TECHNICAL.md'), 'utf8');
   const evalsRaw = readFileSync(EVALS_PATH, 'utf8');
   const evals = JSON.parse(evalsRaw);
   const glossary = readFileSync(GLOSSARY_PATH, 'utf8');
@@ -399,12 +401,12 @@ test('README.md, evals/evals.json, GLOSSARY.md, SKILL.md, and contracts/planners
     '--dismiss',
     '--all',
   ]) {
-    assert.ok(readme.includes(token), `README.md is missing v2.0 token "${token}"`);
+    assert.ok(docs.includes(token), `README.md is missing v2.0 token "${token}"`);
   }
   assert.equal(
-    RETIRED_DOC_SYMBOL_RE.test(readme),
+    RETIRED_DOC_SYMBOL_RE.test(docs),
     false,
-    `README.md contains retired symbol: ${readme.match(RETIRED_DOC_SYMBOL_RE)?.[0]}`,
+    `README.md contains retired symbol: ${docs.match(RETIRED_DOC_SYMBOL_RE)?.[0]}`,
   );
 
   // 2. evals/evals.json is structurally valid, covers v2.0 behaviors, and carries zero retired symbols
@@ -436,7 +438,7 @@ test('README.md, evals/evals.json, GLOSSARY.md, SKILL.md, and contracts/planners
   const docFiles = [
     ['SKILL.md', skill],
     ['contracts/planners-note.md', contract],
-    ['README.md', readme],
+    ['README.md', docs],
     ['GLOSSARY.md', glossary],
     ['evals/evals.json', evalsRaw],
   ];

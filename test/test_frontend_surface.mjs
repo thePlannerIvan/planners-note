@@ -199,11 +199,12 @@ test('workbench design gates: canonical token hash, light/dark parity, no native
   const rootDir = resolve(HERE, '..');
   const readme = readFileSync(join(rootDir, 'README.md'), 'utf8');
   assert.ok(
-    readme.includes('src="https://demyth.info/skills/media/planners-note-preview-v4.webp"')
-      && readme.includes('assets/showcase/note-workbench.png'),
+    readme.includes('](https://demyth.info/skills/media/desk/planners-note.webp)](https://demyth.info/skills/#planners-note)')
+      && !readme.includes('planners-note-preview-v4.webp')
+      && readFileSync(join(rootDir, 'TECHNICAL.md'), 'utf8').includes('assets/showcase/note-workbench.png'),
     'README.md must preserve showcase images',
   );
-  for (const rel of ['README.md', 'SKILL.md', 'contracts/planners-note.md', 'scripts/planners-note.mjs']) {
+  for (const rel of ['README.md', 'TECHNICAL.md', 'SKILL.md', 'contracts/planners-note.md', 'scripts/planners-note.mjs']) {
     const txt = readFileSync(join(rootDir, rel), 'utf8');
     assert.equal(
       /(?:红字删除线|红色删除线|Storyline 工作台|核查工作台|3\.37 MB|闸门|护栏|防线|工作稿|(?<!DSH )Review Dock)/.test(txt),
