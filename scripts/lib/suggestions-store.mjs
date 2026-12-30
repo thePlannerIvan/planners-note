@@ -9,8 +9,12 @@
  */
 import { join } from 'node:path';
 import { assertWrittenArtifact, sha256, stateDirFor, withDocLock } from './doc-io.mjs';
+import { activeFlagTasks, isReviewable, overlappingIds } from './review-scope.mjs';
+import { linkRevision, recordFlagResult } from './flag-results.mjs';
+import { readLeaseUnlocked } from './lease.mjs';
+import { readQueueStore } from './queue-store.mjs';
 import { parseDocument } from './markdown.mjs';
-import { captureAnchor, resolveAnchor } from './sidecar-anchor.mjs';
+import { captureExactAnchor, resolveExactAnchor } from './sidecar-anchor.mjs';
 import {
   assertPureDiskDocUnchanged,
   commitDiskMutationUnlocked,
@@ -36,10 +40,10 @@ const CANDIDATE_MATCH_PREVIEW_MAX = 60;
 const VALID_KINDS = new Set(['replace', 'flag']);
 const VALID_SEVERITIES = new Set(['high', 'medium', 'low', null]);
 const VALID_SUGGESTION_OP_STATUSES = new Set(['accepted', 'rejected', 'pending', 'checked', 'dismissed']);
-const ALLOWED_TOP_KEYS = new Set(['suggestions', 'dismiss']);
+const ALLOWED_TOP_KEYS = new Set(['suggestions', 'dismiss', 'unresolved']);
 const ALLOWED_ITEM_KEYS = new Set([
   'exact', 'replacement', 'kind', 'reason', 'detail', 'source', 'severity',
-  'nth', 'prefix', 'suffix', 'headingPath', 'id', 'task_id', 'from', 'to',
+  'nth', 'prefix', 'suffix', 'headingPath', 'id', 'task_id', 'flag_id', 'from', 'to',
 ]);
 const NON_PRINTABLE_SOURCE_RE = /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u;
 
@@ -362,6 +366,7 @@ function makeRejectedItem(index, rawItem, failure) {
     index,
     id,
     code: failure.code,
+    ...(typeof rawItem?.flag_id === 'string' ? { flag_id: rawItem.flag_id, task_id: rawItem.task_id } : {}),
     ...(exact !== undefined ? { exact } : {}),
     ...(failure.nth !== undefined ? { nth: failure.nth } : {}),
     ...(failure.match_count !== undefined ? { match_count: failure.match_count } : {}),
@@ -499,7 +504,7 @@ function validateAndBuildSuggestion(rawDoc, parsedDoc, lineStarts, rawItem, inde
     return { ok: false, rejected: makeRejectedItem(index, rawItem, posRes) };
   }
 
-  const anchor = captureAnchor(rawDoc, posRes.from, posRes.to, parsedDoc);
+  const anchor = captureExactAnchor(rawDoc, posRes.from, posRes.to, parsedDoc);
   const record = {
     id: explicitId ?? genId('s'),
     kind,
@@ -528,9 +533,10 @@ function validateAndBuildSuggestion(rawDoc, parsedDoc, lineStarts, rawItem, inde
   };
 }
 
+
 function buildKernelConflictRecord(rawDoc, parsedDoc, conflict, nowIso) {
   const anchor = normalizeAnchorInput(rawDoc, parsedDoc, conflict.anchor, conflict.from ?? null, conflict.to ?? null);
-  const resolved = resolveAnchor(rawDoc, anchor, parsedDoc);
+  const resolved = resolveExactAnchor(rawDoc, anchor, parsedDoc);
   return {
     id: typeof conflict.id === 'string' && conflict.id.trim() ? conflict.id.trim() : genId('s'),
     kind: 'replace',
@@ -550,7 +556,7 @@ function buildKernelConflictRecord(rawDoc, parsedDoc, conflict, nowIso) {
 export function resolveSuggestionsList(rawDoc, parsedDoc, suggestions) {
   return suggestions.map((s) => {
     const active = s.status === 'pending' || s.status === 'checked' || s.status === 'stale';
-    const resolved = active ? resolveAnchor(rawDoc, s.anchor, parsedDoc) : { status: s.status, from: null, to: null, tier: 0, confidence: 0 };
+    const resolved = active ? resolveExactAnchor(rawDoc, s.anchor, parsedDoc) : { status: s.status, from: null, to: null, tier: 0, confidence: 0 };
     const effectiveStatus = (s.status === 'pending' || s.status === 'stale')
       ? (resolved.status === 'resolved' ? 'pending' : 'stale')
       : (s.status === 'checked' && resolved.status === 'stale' ? 'stale' : s.status);
@@ -593,14 +599,24 @@ export function normalizeSuggestionOps(suggestionOps) {
     if (!VALID_SUGGESTION_OP_STATUSES.has(op.status)) {
       fail('suggest_decision', `Invalid suggestion_ops status: ${JSON.stringify(op.status)}`);
     }
-    return { id: op.id.trim(), status: op.status };
+    return { id: op.id.trim(), status: op.status, expected_updated_at: op.expected_updated_at };
   });
 }
 
-export function validateSuggestionOps(store, normalizedOps) {
+function requireUnlockedFlag(active, id) {
+  if (active.has(id)) fail('flag_locked', '该存疑已交给对话跟进，请先撤回或结束任务');
+}
+
+export function validateSuggestionOps(store, normalizedOps, file) {
+  let active;
   for (const op of normalizedOps) {
     const target = store.suggestions.find((s) => s.id === op.id);
     if (!target) continue;
+    if (target.kind === 'flag' && op.status !== target.status) {
+      active ??= activeFlagTasks(readQueueStore(file).tasks);
+      requireUnlockedFlag(active, target.id);
+      if (target.status === 'dismissed') fail('review_changed', '该存疑已清除，请刷新后重试');
+    }
     if (op.status === 'accepted' && target.kind !== 'replace') {
       fail('suggest_kind', 'Only replace suggestions can be accepted as text edits');
     }
@@ -629,7 +645,7 @@ export function applySuggestionOpsUnlocked(store, normalizedOps, mergedRaw, fina
     if (!target) continue;
     let nextStatus = op.status;
     if (op.status === 'pending') {
-      const res = resolveAnchor(mergedRaw, target.anchor, finalParsed);
+      const res = resolveExactAnchor(mergedRaw, target.anchor, finalParsed);
       nextStatus = res.status === 'resolved' ? 'pending' : 'stale';
     }
     if (target.status !== nextStatus) {
@@ -647,16 +663,16 @@ function normalizeTopLevelPayload(input) {
     return { items: input, dismissList: [] };
   }
   if (!isPlainObject(input)) {
-    fail('suggest_shape', 'Invalid suggestions payload; expected array [...] or { suggestions?: [...], dismiss?: [...] }');
+    fail('suggest_shape', 'Invalid suggestions payload; expected array [...] or { suggestions?: [...], dismiss?: [...], unresolved?: [...] }');
   }
   const keys = Object.keys(input).filter((k) => input[k] !== undefined);
   for (const key of keys) {
     if (!ALLOWED_TOP_KEYS.has(key)) {
-      fail('suggest_shape', `Unsupported top-level key "${key}"; expected array [...] or { suggestions?: [...], dismiss?: [...] }`);
+      fail('suggest_shape', `Unsupported top-level key "${key}"; expected array [...] or { suggestions?: [...], dismiss?: [...], unresolved?: [...] }`);
     }
   }
-  if (!('suggestions' in input) && !('dismiss' in input)) {
-    fail('suggest_shape', 'Payload must be an array [...] or { suggestions?: [...], dismiss?: [...] }');
+  if (!('suggestions' in input) && !('dismiss' in input) && !('unresolved' in input)) {
+    fail('suggest_shape', 'Payload must be an array [...] or { suggestions?: [...], dismiss?: [...], unresolved?: [...] }');
   }
   if (input.suggestions !== undefined && !Array.isArray(input.suggestions)) {
     fail('suggest_shape', 'suggestions must be an array');
@@ -664,14 +680,18 @@ function normalizeTopLevelPayload(input) {
   if (input.dismiss !== undefined && !Array.isArray(input.dismiss)) {
     fail('suggest_shape', 'dismiss must be an array of flag ids');
   }
+  if (input.unresolved !== undefined && !Array.isArray(input.unresolved)) {
+    fail('suggest_shape', 'unresolved must be an array');
+  }
   return {
+    unresolved: input.unresolved ?? [],
     items: input.suggestions ?? [],
     dismissList: input.dismiss ?? [],
   };
 }
 
 export async function pushSuggestions(docPath, input) {
-  const { items, dismissList } = normalizeTopLevelPayload(input);
+  const { items, dismissList, unresolved = [] } = normalizeTopLevelPayload(input);
 
   return withDocLock(docPath, () => {
     const { file, raw, sha256: beforeSha } = readDiskDoc(docPath);
@@ -683,6 +703,14 @@ export async function pushSuggestions(docPath, input) {
 
     const added = [];
     const dismissed = [];
+    const flagResults = [];
+    let queue, lease, active;
+    const context = {
+      raw, parsed, suggestions: store.suggestions, newRevisions: new Set(),
+      linkedRequests: new Set(items.map(item => item?.flag_id).filter(Boolean)),
+      get tasks() { return (queue ??= readQueueStore(file)).tasks; },
+      get lease() { return lease ??= readLeaseUnlocked(file); },
+    };
     const rejected = [];
 
     for (let i = 0; i < items.length; i += 1) {
@@ -693,10 +721,31 @@ export async function pushSuggestions(docPath, input) {
         continue;
       }
       const { explicitId, record, resolved } = res;
+      if (rawItem.flag_id !== undefined) {
+        const link = linkRevision(context, rawItem.flag_id, res);
+        if (link?.code) {
+          rejected.push(makeRejectedItem(i, rawItem, link));
+          continue;
+        }
+        if (link?.existing) {
+          if (!added.some(s => s.id === link.existing.id)) added.push(link.existing);
+          continue;
+        }
+      }
       if (explicitId) {
         const existingIdx = store.suggestions.findIndex((s) => s.id === record.id);
         if (existingIdx !== -1) {
-          record.created_at = store.suggestions[existingIdx].created_at ?? record.created_at;
+          const existing = store.suggestions[existingIdx];
+          if (existing.kind === 'flag' && (active ??= activeFlagTasks(context.tasks)).has(existing.id)) {
+            rejected.push(makeRejectedItem(i, rawItem, { code: 'flag_locked', message: '该存疑已交给对话跟进，请先撤回或结束任务' }));
+            continue;
+          }
+          if (existing.flag_id || existing.flag_results || store.suggestions.some(s => s.flag_id === record.id)) {
+            rejected.push(makeRejectedItem(i, rawItem, { code: 'flag_conflict', message: 'Cannot overwrite a linked flag or revision' }));
+            continue;
+          }
+          record.created_at = existing.created_at ?? record.created_at;
+          record.updated_at = new Date(Math.max(Date.now(), (Date.parse(existing.updated_at) || 0) + 1)).toISOString();
           store.suggestions[existingIdx] = record;
         } else {
           store.suggestions.push(record);
@@ -711,8 +760,22 @@ export async function pushSuggestions(docPath, input) {
       }
     }
 
+    const saveResult = (target, entry, index) => {
+      const result = recordFlagResult(context, entry, target, nowIso);
+      if (result.code) {
+        rejected.push({ target, index, id: entry?.flag_id, ...result });
+        return;
+      }
+      if (!flagResults.includes(result)) flagResults.push(result);
+      if (target === 'dismiss' && !dismissed.includes(result.flag_id)) dismissed.push(result.flag_id);
+    };
+    unresolved.forEach((entry, index) => saveResult('unresolved', entry, index));
     for (let j = 0; j < dismissList.length; j += 1) {
       const rawId = dismissList[j];
+      if (isPlainObject(rawId)) {
+        saveResult('dismiss', rawId, j);
+        continue;
+      }
       if (typeof rawId !== 'string' || !rawId.trim()) {
         rejected.push({
           target: 'dismiss',
@@ -756,13 +819,18 @@ export async function pushSuggestions(docPath, input) {
           });
           continue;
         }
+        if (context.linkedRequests.has(id)) {
+          rejected.push({ target: 'dismiss', index: j, id, code: 'flag_revision', message: 'Wait for the revision receipt before dismissing this flag' });
+          continue;
+        }
+        delete target.dismissed_from;
         target.status = 'dismissed';
         target.updated_at = nowIso;
         if (!dismissed.includes(id)) dismissed.push(id);
       }
     }
 
-    const committedCount = added.length + dismissed.length;
+    const committedCount = added.length + dismissed.length + flagResults.length;
     if (committedCount > 0) {
       writeStore(suggestionsFile, store);
       // Internally enforce post-write JSON integrity and pure disk `.md` invariance
@@ -777,6 +845,7 @@ export async function pushSuggestions(docPath, input) {
         partial: false,
         added,
         dismissed,
+        ...(flagResults.length ? { flag_results: flagResults } : {}),
         rejected: [],
       };
     }
@@ -787,6 +856,7 @@ export async function pushSuggestions(docPath, input) {
         partial: true,
         added,
         dismissed,
+        ...(flagResults.length ? { flag_results: flagResults } : {}),
         rejected,
       };
     }
@@ -835,19 +905,34 @@ export async function listSuggestions(docPath) {
   };
 }
 
-export async function decideSuggestion(docPath, { id, decision, apply = true } = {}) {
+export async function decideSuggestion(docPath, { id, decision, apply = true, expected_updated_at } = {}, checkLease = null) {
   if (!id || typeof id !== 'string') fail('suggest_request', 'Suggestion id is required');
   if (!['accept', 'reject', 'check', 'reopen', 'dismiss'].includes(decision)) {
     fail('suggest_decision', `Invalid decision: ${JSON.stringify(decision)}`);
   }
 
   return withDocLock(docPath, () => {
+    checkLease?.();
     const { file, raw: diskRaw } = readDiskDoc(docPath);
     const parsed = parseDocument(diskRaw);
     const store = readStore(suggestionsPathFor(file), SUGGESTIONS_CONTRACT, file, 'suggestions');
     const target = store.suggestions.find((s) => s.id === id);
     if (!target) fail('suggest_missing', `Suggestion not found: ${id}`);
 
+    const undoClear = target.kind === 'flag' && target.status === 'dismissed' && decision === 'reopen';
+    if (expected_updated_at !== undefined && (expected_updated_at !== target.updated_at
+        || (decision === 'reopen' && !undoClear))) {
+      fail('review_changed', target.kind === 'replace' ? '修订已更新，请查看最新内容' : '存疑状态已变化，请查看最新标记');
+    }
+    if (target.kind === 'flag') {
+      requireUnlockedFlag(activeFlagTasks(readQueueStore(file).tasks), id);
+      if (target.status === 'dismissed' && (!undoClear || !expected_updated_at || !target.dismissed_from)) {
+        fail('review_changed', '存疑状态已变化，请查看最新标记');
+      }
+      if (undoClear && Date.now() - Date.parse(target.updated_at) >= 5000) {
+        fail('undo_expired', '清除已超过 5 秒，无法撤销');
+      }
+    }
     let nextRaw = diskRaw;
     let appliedEdit = false;
 
@@ -855,8 +940,9 @@ export async function decideSuggestion(docPath, { id, decision, apply = true } =
       if (target.kind !== 'replace') {
         fail('suggest_kind', 'Only replace suggestions can be accepted as text edits');
       }
+      if (!['pending', 'stale'].includes(target.status)) fail('suggest_decision', 'Suggestion already decided');
       if (apply) {
-        const res = resolveAnchor(diskRaw, target.anchor, parsed);
+        const res = resolveExactAnchor(diskRaw, target.anchor, parsed);
         if (res.status !== 'resolved') {
           target.status = 'stale';
           target.updated_at = new Date().toISOString();
@@ -877,13 +963,17 @@ export async function decideSuggestion(docPath, { id, decision, apply = true } =
       target.status = 'checked';
     } else if (decision === 'dismiss') {
       if (target.kind !== 'flag') fail('suggest_kind', 'Only flag suggestions can be dismissed');
+      if (expected_updated_at && ['pending', 'checked'].includes(target.status)) target.dismissed_from = target.status;
       target.status = 'dismissed';
     } else if (decision === 'reopen') {
-      const res = resolveAnchor(diskRaw, target.anchor, parsed);
-      target.status = res.status === 'resolved' ? 'pending' : 'stale';
+      const res = resolveExactAnchor(diskRaw, target.anchor, parsed);
+      if (undoClear && res.status !== 'resolved') fail('suggestion_stale', '原文已变动，无法恢复存疑');
+      target.status = undoClear ? target.dismissed_from : res.status === 'resolved' ? 'pending' : 'stale';
+      delete target.dismissed_from;
     }
 
-    target.updated_at = new Date().toISOString();
+    // Consecutive writes can share a clock tick. Never reuse an undo version.
+    target.updated_at = new Date(Math.max(Date.now(), (Date.parse(target.updated_at) || 0) + 1)).toISOString();
     writeStore(suggestionsPathFor(file), store);
     const finalParsed = parseDocument(nextRaw);
     return {
@@ -897,80 +987,45 @@ export async function decideSuggestion(docPath, { id, decision, apply = true } =
   });
 }
 
-export async function acceptAllSuggestions(docPath, { ids = null, apply = true } = {}) {
-  const idFilter = Array.isArray(ids) ? new Set(ids) : null;
+export async function acceptAllSuggestions(docPath, { ids = null, apply = true } = {}, checkLease = null) {
+  if (ids !== null && !Array.isArray(ids)) fail('suggest_request', 'ids must be an array');
   return withDocLock(docPath, () => {
+    checkLease?.();
     const { file, raw: diskRaw } = readDiskDoc(docPath);
     const parsed = parseDocument(diskRaw);
     const store = readStore(suggestionsPathFor(file), SUGGESTIONS_CONTRACT, file, 'suggestions');
-
-    const candidates = [];
-    for (const s of store.suggestions) {
-      if (s.kind !== 'replace' || s.status !== 'pending') continue;
-      if (idFilter && !idFilter.has(s.id)) continue;
-      if (!apply) {
-        s.status = 'accepted';
-        s.updated_at = new Date().toISOString();
-        candidates.push({ suggestion: s, from: 0, to: 0 });
-        continue;
-      }
-      const res = resolveAnchor(diskRaw, s.anchor, parsed);
-      if (res.status !== 'resolved') {
-        s.status = 'stale';
-        s.updated_at = new Date().toISOString();
-        continue;
-      }
-      candidates.push({ suggestion: s, from: res.from, to: res.to });
-    }
-
-    if (!apply) {
-      writeStore(suggestionsPathFor(file), store);
-      return {
-        ok: true,
-        applied: candidates.length,
-        applied_ids: candidates.map((c) => c.suggestion.id),
-        skipped_ids: [],
-        content: diskRaw,
-        sha256: sha256(diskRaw),
-        suggestions: resolveSuggestionsList(diskRaw, parsed, store.suggestions),
-      };
-    }
-
-    // Apply from end of document backwards so earlier offsets remain valid
-    candidates.sort((a, b) => b.from - a.from || b.to - a.to);
-
+    const pending = store.suggestions.filter((s) => s.kind === 'replace' && ['pending', 'stale'].includes(s.status));
+    const requested = new Set(ids ?? pending.map((s) => s.id));
+    const ranges = resolveSuggestionsList(diskRaw, parsed, pending)
+      .filter((s) => s.resolved.status === 'resolved')
+      .map((s) => ({ id: s.id, from: s.resolved.from, to: s.resolved.to, suggestion: s }));
+    const overlaps = overlappingIds(ranges);
+    const applied = new Set();
     let nextRaw = diskRaw;
-    let lowestAppliedFrom = Infinity;
-    const appliedIds = [];
-    const skippedIds = [];
-    const nowIso = new Date().toISOString();
-
-    for (const item of candidates) {
-      if (item.to > lowestAppliedFrom) {
-        skippedIds.push(item.suggestion.id);
-        continue;
+    // Work backwards so earlier offsets remain valid.
+    for (const { id, suggestion, from, to } of ranges.reverse()) {
+      if (!requested.has(id) || overlaps.has(id) || !isReviewable(suggestion)) continue;
+      if (apply) nextRaw = nextRaw.slice(0, from) + suggestion.replacement + nextRaw.slice(to);
+      applied.add(id);
+    }
+    if (applied.size > 0) {
+      const nowIso = new Date().toISOString();
+      for (const s of pending) {
+        if (applied.has(s.id)) Object.assign(s, { status: 'accepted', updated_at: nowIso });
       }
-      nextRaw = nextRaw.slice(0, item.from) + item.suggestion.replacement + nextRaw.slice(item.to);
-      lowestAppliedFrom = item.from;
-      item.suggestion.status = 'accepted';
-      item.suggestion.updated_at = nowIso;
-      appliedIds.push(item.suggestion.id);
+      if (nextRaw !== diskRaw) {
+        commitDiskMutationUnlocked(file, { prevRaw: diskRaw, nextRaw, operation: 'suggest_accept_all' });
+      }
+      writeStore(suggestionsPathFor(file), store);
     }
-
-    if (appliedIds.length > 0 && nextRaw !== diskRaw) {
-      commitDiskMutationUnlocked(file, { prevRaw: diskRaw, nextRaw, operation: 'suggest_accept_all' });
-    }
-    writeStore(suggestionsPathFor(file), store);
-
-    const finalParsed = parseDocument(nextRaw);
     return {
       ok: true,
-      applied: appliedIds.length,
-      applied_ids: appliedIds,
-      skipped_ids: skippedIds,
+      applied: applied.size,
+      applied_ids: [...applied],
+      skipped_ids: [...requested].filter((id) => !applied.has(id)),
       content: nextRaw,
       sha256: sha256(nextRaw),
-      suggestions: resolveSuggestionsList(nextRaw, finalParsed, store.suggestions),
+      suggestions: resolveSuggestionsList(nextRaw, parseDocument(nextRaw), store.suggestions),
     };
   });
 }

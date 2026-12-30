@@ -68,7 +68,7 @@ function extractPlainTextFromPmJson(jsonNode, { includeImageAlt = false } = {}) 
     if (cur.type === 'text') return push(cur.text ?? '');
     if (cur.type === 'hardBreak') return push('\n');
     if (cur.type === 'frontmatter') return push(String(cur.attrs?.raw ?? ''));
-    if (cur.type === 'docImage') return includeImageAlt ? push(String(cur.attrs?.alt ?? '').trim()) : undefined;
+    if (cur.type === 'docImage' || cur.type === 'inlineImage') return includeImageAlt ? push(String(cur.attrs?.alt ?? '').trim()) : undefined;
     if (cur.type === 'horizontalRule' || cur.type === 'linkRefDef') return;
 
     let firstBlock = true;
@@ -1061,10 +1061,21 @@ export function resolveAnchorInPm(pmDoc, item, opts = {}) {
   let best = null;
   for (const cand of candidates) {
     const needle = cand.text;
+    // Markdown offsets can be far away from their plain-text offsets (e.g.
+    // after long link URLs). A repeated quote must map one-to-one in order.
+    const ordinal = item?.resolved?.nth;
+    let requiredHit = null;
+    if (Number.isInteger(ordinal)) {
+      const hits = [];
+      for (let at = fullText.indexOf(needle); at !== -1; at = fullText.indexOf(needle, at + 1)) hits.push(at);
+      if (hits.length !== item.resolved.occurrences || hits[ordinal] === undefined) continue;
+      requiredHit = hits[ordinal];
+    }
     for (let searchFrom = 0; searchFrom <= fullText.length - needle.length;) {
       const hit = fullText.indexOf(needle, searchFrom);
       if (hit === -1) break;
       searchFrom = hit + 1;
+      if (requiredHit !== null && hit !== requiredHit) continue;
 
       const hitEnd = hit + needle.length;
       let firstReal = hit;

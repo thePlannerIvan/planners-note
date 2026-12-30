@@ -8,9 +8,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const LAYOUT_WIDE = 1316;
-  const LAYOUT_MEDIUM = 952;
-  const LAYOUT_COMPACT = 640;
+  const LAYOUT_WIDE = 1200;
   const SCROLL_THRESHOLD = 8;
 
   function preserveScrollAnchor(host, fn) {
@@ -46,7 +44,7 @@
 
   const FONT_SIZE_MIN = 14;
   const FONT_SIZE_MAX = 22;
-  const FONT_SIZE_DEFAULT = 16;
+  const FONT_SIZE_DEFAULT = 17;
   const FONT_SIZE_STEP = 1;
   const FONT_SIZE_KEY = 'planners-note-font-size';
   const PREFS_KEY = 'planners-note-view-prefs';
@@ -62,7 +60,6 @@
     const v = Number(width);
     if (!Number.isFinite(v) || v <= 0) return 'wide';
     if (v >= LAYOUT_WIDE) return 'wide';
-    if (v >= LAYOUT_MEDIUM) return 'medium';
     return 'narrow';
   }
 
@@ -197,11 +194,12 @@
       notesAutoOpen: false,
       notesTransientOpen: false,
       scrolled: false,
+      solo: false,
     };
 
-    const isTocOverlay = () => state.width > 0 && state.width < LAYOUT_COMPACT;
+    const isTocOverlay = () => state.mode === 'narrow';
     const tocOpen = () => (isTocOverlay() ? state.tocCompactOpen : !state.tocCollapsed);
-    const notesOpen = () => state.notesIntent ?? (state.notesTransientOpen || (state.notesAutoOpen && state.mode !== 'narrow'));
+    const notesOpen = () => isTocOverlay() ? state.notesTransientOpen : (state.notesIntent ?? state.notesAutoOpen);
     let notesHome = null;
     let tocHome = null;
 
@@ -257,10 +255,18 @@
         root.classList.toggle('is-notes-open', notesOpen());
         root.classList.toggle('is-notes-collapsed', !notesOpen());
         root.classList.toggle('is-scrolled', state.scrolled);
+        root.classList.toggle('is-solo', state.solo);
         if (root.dataset) root.dataset.layout = state.mode;
       }
       placeToc();
       placeNotes();
+      for (const [id, open] of [['tocPanel', tocOpen()], ['notesPanel', notesOpen()]]) {
+        const panel = host?.getElementById?.(id);
+        if (panel) {
+          panel.inert = !open || Boolean(root?.classList?.contains?.('is-previewing'));
+          panel.setAttribute('aria-hidden', String(panel.inert));
+        }
+      }
       for (const btn of host?.querySelectorAll?.('[data-collapse]') ?? []) {
         const panel = btn.dataset.collapse;
         const open = panel === 'toc' ? tocOpen() : notesOpen();
@@ -276,18 +282,37 @@
       return state;
     }
 
+    function setSolo(on) {
+      if (state.solo === on) return;
+      state.solo = on;
+      state.tocCompactOpen = state.notesTransientOpen = false;
+      const btn = host?.getElementById?.('soloToggle');
+      if (btn) {
+        btn.setAttribute('aria-pressed', String(on));
+        btn.querySelector('span').textContent = on ? '退出专注' : '专注写作';
+      }
+      apply();
+    }
+
     function measure(width) {
       const numeric = Number(width);
       state.width = Number.isFinite(numeric) && numeric > 0 ? numeric : LAYOUT_WIDE;
-      state.mode = layoutMode(width);
+      const mode = layoutMode(width);
+      if (mode !== state.mode) {
+        state.tocCompactOpen = false;
+        state.notesTransientOpen = false;
+      }
+      state.mode = mode;
       return apply();
     }
 
     function toggle(panel) {
       return preserveScrollAnchor(host, () => {
-        if (panel === 'toc') {
-          if (isTocOverlay()) state.tocCompactOpen = !state.tocCompactOpen;
-          else state.tocCollapsed = !state.tocCollapsed;
+        if (isTocOverlay()) {
+          state.tocCompactOpen = panel === 'toc' && !tocOpen();
+          state.notesTransientOpen = panel === 'notes' && !notesOpen();
+        } else if (panel === 'toc') {
+          state.tocCollapsed = !state.tocCollapsed;
         } else if (panel === 'notes') {
           state.notesIntent = !notesOpen();
           state.notesTransientOpen = false;
@@ -303,10 +328,14 @@
     }
 
     function openAuto(panel) {
+      setSolo(false);
       if (panel !== 'notes') return apply();
       if (state.notesIntent === false) state.notesIntent = null;
       state.notesAutoOpen = true;
-      if (state.mode === 'narrow') state.notesTransientOpen = true;
+      if (isTocOverlay()) {
+        state.tocCompactOpen = false;
+        state.notesTransientOpen = true;
+      }
       return apply();
     }
 
@@ -321,9 +350,27 @@
       if (!host) return () => {};
       const onClick = (event) => {
         const btn = event?.target?.closest?.('[data-collapse]');
-        if (!btn) return;
+        if (!btn) {
+          if (!isTocOverlay()) return;
+          if (event.target.closest?.('.toc-heading, #sourceModeToggle')) {
+            toggle('toc');
+            return;
+          }
+          // A submission may replace its own button before this click bubbles.
+          if (event.composedPath().some(el => el.id === 'tocPanel' || el.id === 'notesPanel')) return;
+          const open = tocOpen() ? 'toc' : notesOpen() ? 'notes' : null;
+          if (open) {
+            toggle(open);
+            if (host.activeElement === root) host.getElementById(open + 'Collapse')?.focus();
+          }
+          return;
+        }
         event.preventDefault?.();
         toggle(btn.dataset.collapse);
+        if (isTocOverlay() && !event.detail && btn.getAttribute('aria-expanded') === 'true') {
+          const panel = host.getElementById(btn.getAttribute('aria-controls'));
+          panel?.querySelector('button:not(:disabled)')?.focus({ preventScroll: true });
+        }
       };
       host.addEventListener?.('click', onClick);
 
@@ -351,7 +398,7 @@
       };
     }
 
-    return { state, apply, bind, measure, toggle, setAutoNotes, openAuto, tocOpen, notesOpen, isTocOverlay };
+    return { state, apply, bind, measure, toggle, setSolo, setAutoNotes, openAuto, tocOpen, notesOpen, isTocOverlay };
   }
 
   return { clampFontSize, createFontSize, createViewPrefs, createLayout, layoutMode };

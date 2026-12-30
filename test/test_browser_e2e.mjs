@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { createRequire } from 'node:module';
+import { dragText, loadPlaywright, makeTempDoc } from './lib/browser.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -15,35 +15,8 @@ import { addNote, completeTask, listNotes, listTasks, takeNextTask } from '../sc
 import { startServer } from '../scripts/lib/server.mjs';
 import { waitForTask } from '../scripts/lib/wait.mjs';
 
-function loadPlaywright() {
-  const req = createRequire(import.meta.url);
-  if (process.env.PLAYWRIGHT_MODULE_PATH) {
-    return req(process.env.PLAYWRIGHT_MODULE_PATH);
-  }
-  try {
-    return req('playwright');
-  } catch {
-    try {
-      const cleanEnv = { ...process.env };
-      delete cleanEnv.npm_config_prefix;
-      delete cleanEnv.NPM_CONFIG_PREFIX;
-      const globalRoot = execFileSync('npm', ['root', '-g'], { encoding: 'utf8', env: cleanEnv }).trim();
-      return req(join(globalRoot, 'playwright'));
-    } catch {
-      return null;
-    }
-  }
-}
-
 const VALID_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 const VALID_PNG = Buffer.from(VALID_PNG_BASE64, 'base64');
-
-function makeTempDoc(content) {
-  const dir = mkdtempSync(join(tmpdir(), 'planners-note-e2e-'));
-  const docPath = join(dir, 'doc.md');
-  writeFileSync(docPath, content, 'utf8');
-  return { dir, docPath };
-}
 
 test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
   const pw = loadPlaywright();
@@ -94,8 +67,8 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
         const paper = document.querySelector('#blocks');
         const tocPanel = document.querySelector('#tocPanel');
         const topbar = document.querySelector('.topbar');
-        const topLeftFirst = document.querySelector('.top-left')?.firstElementChild;
-        const topRightChildren = [...document.querySelectorAll('.top-actions > *')];
+        const topLeftFirst = topbar.firstElementChild;
+        const topbarChildren = [...topbar.children];
         const tocCurrent = document.querySelector('.toc-heading.is-current') ?? document.querySelector('.toc-heading');
         const tocBefore = tocCurrent ? getComputedStyle(tocCurrent, '::before').content : 'none';
         const callout = document.querySelector('.pm-callout');
@@ -105,15 +78,15 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
         return {
           paperWidth: Math.round(paper.getBoundingClientRect().width),
           topbarHeight: Math.round(topbar.getBoundingClientRect().height),
-          logoFlushLeft: Boolean(topLeftFirst?.classList?.contains('brand')),
+          tocAtLeft: topLeftFirst.id === 'tocCollapse',
           bodyBg: getComputedStyle(document.body).backgroundColor,
           railBg: getComputedStyle(tocPanel).backgroundColor,
           symmetricalHeaders: Boolean(
             document.querySelector('.toc-head .rail-label') && document.querySelector('.notes-head .rail-label'),
           ),
-          topRightCount: topRightChildren.length,
-          topRightMirroredToggles: Boolean(
-            document.querySelector('.top-actions #tocCollapse') && document.querySelector('.top-actions #notesCollapse'),
+          topbarCount: topbarChildren.length,
+          documentBetweenToggles: Boolean(
+            document.querySelector('#docMenuToggle .brand-mark') && topbar.lastElementChild.id === 'notesCollapse',
           ),
           hasAcceptAllInTopbar: Boolean(document.querySelector('.topbar #acceptAllBtn')),
           hasVerifyInTopbar: Boolean(document.querySelector('.topbar #verifyFlagsBtn')),
@@ -124,19 +97,19 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
           hasRetiredReviewDock: Boolean(document.querySelector('#reviewDock, .review-dock')),
           tocBeforeNone: tocBefore === 'none' || tocBefore === '' || tocBefore === 'normal',
           calloutUniformBorder: calloutStyle ? calloutStyle.borderLeftWidth === calloutStyle.borderTopWidth : true,
-          allHaveTooltips: iconBtns.every((b) => Boolean(b.getAttribute('title')) && Boolean(b.getAttribute('aria-label'))),
+          allHaveTooltips: iconBtns.every((b) => Boolean(b.getAttribute('title')) && Boolean(b.getAttribute('aria-label') || b.textContent.trim())),
           wordCount: document.querySelector('#wordCount')?.textContent,
         };
       });
 
-      assert.equal(uiAudit.paperWidth, 760);
+      assert.equal(uiAudit.paperWidth, 680);
       assert.equal(uiAudit.topbarHeight, 48);
-      assert.equal(uiAudit.logoFlushLeft, true);
+      assert.equal(uiAudit.tocAtLeft, true);
       assert.equal(uiAudit.bodyBg, 'rgb(255, 255, 255)');
       assert.equal(uiAudit.railBg, 'rgb(250, 250, 251)');
       assert.equal(uiAudit.symmetricalHeaders, true);
-      assert.equal(uiAudit.topRightCount, 4);
-      assert.equal(uiAudit.topRightMirroredToggles, true);
+      assert.equal(uiAudit.topbarCount, 3);
+      assert.equal(uiAudit.documentBetweenToggles, true);
       assert.equal(uiAudit.hasAcceptAllInTopbar, false);
       assert.equal(uiAudit.hasVerifyInTopbar, false);
       assert.equal(uiAudit.hasGutterNotes, 0);
@@ -161,9 +134,9 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       // Doc menu: font size stepper + wide paper + serif font + focus mode
       await page.click('#docMenuToggle');
       await page.click('#fontLarger');
-      assert.equal(await page.textContent('#fontSizeValue'), '17px');
+      assert.equal(await page.textContent('#fontSizeValue'), '18px');
       await page.click('#prefWidthToggle');
-      await page.waitForFunction(() => Math.round(document.querySelector('#blocks').getBoundingClientRect().width) === 920);
+      await page.waitForFunction(() => Math.round(document.querySelector('#blocks').getBoundingClientRect().width) === 804);
       await page.click('#prefFontToggle');
       assert.equal(await page.evaluate(() => document.body.classList.contains('is-serif-font')), true);
       await page.click('#prefFocusToggle');
@@ -521,16 +494,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
 
       // 1. Unified Cmd+K opens right drawer comment draft (NO #cmdkSlot!) + selection toolbar has only 1 comment button
-      await page.evaluate(() => {
-        const ed = window.__plannersNoteApp.editor.pmEditor;
-        let from = 0;
-        ed.state.doc.descendants((node, pos) => {
-          if (node.isText && node.text.includes('keep old phrase')) {
-            from = pos + node.text.indexOf('keep old phrase');
-          }
-        });
-        ed.chain().focus().setTextSelection({ from, to: from + 'keep old phrase'.length }).run();
-      });
+      await dragText(page, 'keep old phrase');
       await page.waitForSelector('.inline-toolbar:not([hidden])');
       assert.equal(await page.evaluate(() => document.querySelectorAll('.inline-toolbar .sel-annot-btn').length), 1);
 
@@ -1132,7 +1096,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
         }, needle);
       };
 
-      await selectPlainRange('64.27%');
+      await dragText(page, '64.27%');
       await page.waitForSelector('.inline-toolbar:not([hidden]) .sel-annot-btn');
       await page.click('.inline-toolbar .sel-annot-btn');
       await page.waitForSelector('#notesList .note-draft-text');
@@ -2360,7 +2324,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.goto(srv.baseUrl, { waitUntil: 'domcontentloaded' });
       await page.waitForFunction(() => Boolean(window.__plannersNoteApp?.editor));
 
-      await pushSuggestions(docPath, [
+      const initialReview = await pushSuggestions(docPath, [
         { id: 's_at_inline', kind: 'replace', source: 'agent', exact: 'teh', replacement: 'the', reason: 'typo' },
         { id: 's_at_rej_inline', kind: 'replace', source: 'agent', exact: 'weak', replacement: 'strong', reason: 'tone' },
         {
@@ -2405,7 +2369,9 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       const decideCalls1 = apiLog.filter((r) => r.pathname === '/api/suggest/decide');
       assert.equal(decideCalls1.length, 0, 'Green accept must NOT send a second /api/suggest/decide call');
       assert.equal(syncCalls1.length, 1, `Expected exactly 1 atomic /api/sync call, got ${syncCalls1.length}`);
-      assert.deepEqual(syncCalls1[0].body?.suggestion_ops, [{ id: 's_at_inline', status: 'accepted' }]);
+      assert.deepEqual(syncCalls1[0].body?.suggestion_ops, [{
+        id: 's_at_inline', status: 'accepted', expected_updated_at: initialReview.added[0].updated_at,
+      }]);
       assert.ok(readFileSync(docPath, 'utf8').includes('Sentence with the typo'));
       assert.equal((await listSuggestions(docPath)).suggestions.find((s) => s.id === 's_at_inline')?.status, 'accepted');
 
@@ -2871,7 +2837,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       ]);
 
       await page.waitForSelector('.cm-pmd-replace[data-suggestion-id="s_ce8_code"]');
-      await page.waitForSelector('.cm-pmd-replace[data-suggestion-id="s_ce2_first"]');
+      await page.waitForSelector('#suggestionsDrawer [data-suggestion-id="s_ce2_first"]');
       await page.waitForSelector('.pm-pmd-stack-ins[data-suggestion-id="s_domser_rich"]');
       await page.waitForSelector('#suggestionsDrawer:not([hidden]) .unmapped-row[data-suggestion-id="s_ce2_overlap"]');
 
@@ -3730,7 +3696,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       assert.equal(drawerCopy.detailMeta, '需确认口径来源 · 对照最新季报附注');
       assert.equal(drawerCopy.emptyMeta, '待跟进');
       assert.equal(drawerCopy.drawerText.includes('核查方向'), false);
-      assert.equal(drawerCopy.badgeTitle, '已标记，点击勾选回流跟进');
+      assert.equal(drawerCopy.badgeTitle, '选中存疑 · 区域样本量达到 1200 例 · 待跟进');
 
       // 2. Submit both notes and claim the task -> both rows become locked ("处理中") with quiet hover-only recovery control
       await page.click('#notesSubmit');

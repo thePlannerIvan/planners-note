@@ -214,7 +214,7 @@ function readCurrentPair(docPath, { cached = false } = {}) {
   };
 }
 
-function verifyLeaseUnlocked(docPath, {
+export function verifyLeaseUnlocked(docPath, {
   sessionId = null,
   bindToken = null,
   allowUnbound = true,

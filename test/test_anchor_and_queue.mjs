@@ -674,7 +674,7 @@ test('Ticket #04 Slice 1: open source tags (external reserved), neutral detail m
   }
 });
 
-test('Ticket #04 Slice 2: canonical suggest shape, strict write-time resolution (zero stale on push), disambiguation, and post-edit Tier-3/stale preservation', async () => {
+test('Ticket #04 Slice 2: canonical suggest shape, strict write-time resolution (zero stale on push), disambiguation, and stale flag preservation', async () => {
   const docLines = [
     '# Report',
     '',
@@ -822,17 +822,16 @@ test('Ticket #04 Slice 2: canonical suggest shape, strict write-time resolution 
     assert.equal(insItem.resolved.from, insItem.resolved.to);
     assert.equal(initial.slice(insItem.resolved.from, insItem.resolved.from + 1), '.');
 
-    // 4. Subsequent human edit still triggers read-time Tier-3 fuzzy resolution & eventual stale degradation
+    // 4. A near match is insufficient to dispatch a flag against a changed claim
     const slightEdit = initial.replace(
       'Our conversion rate reached 18.4% in Q3 across tier-one cities, outperforming baseline.',
       'Overall conversion hit 18.4% in Q3 across tier-1 cities, beating forecasts.',
     );
     writeFileSync(docPath, slightEdit, 'utf8');
-    const afterTier3 = (await listSuggestions(docPath)).suggestions.find((s) => s.id === 's-drift');
-    assert.equal(afterTier3.status, 'pending');
-    assert.equal(afterTier3.resolved.status, 'resolved');
-    assert.equal(afterTier3.resolved.tier, 3);
-    assert.ok(slightEdit.slice(afterTier3.resolved.from, afterTier3.resolved.to).includes('18.4%'));
+    const changed = (await listSuggestions(docPath)).suggestions.find((s) => s.id === 's-drift');
+    assert.equal(changed.status, 'stale');
+    assert.equal(changed.resolved.status, 'stale');
+    assert.equal(changed.resolved.from, null);
 
     writeFileSync(docPath, '# Report\n\n## Section A\n\nCompletely rewritten section.\n', 'utf8');
     const afterStale = (await listSuggestions(docPath)).suggestions.find((s) => s.id === 's-drift');

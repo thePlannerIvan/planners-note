@@ -79,6 +79,9 @@
   };
 
   const TOOLBAR_HTML = `
+    <button type="button" class="sel-fmt-btn sel-type" title="段落格式" aria-label="段落格式" aria-controls="paragraphFormats" aria-expanded="false">T${ICON.next}</button>
+    <div class="dropdown-popover" id="paragraphFormats" role="group" aria-label="段落与列表" hidden></div>
+    <span class="sel-divider" aria-hidden="true"></span>
     <button type="button" class="sel-fmt-btn" data-inline="bold" title="加粗 (⌘B)" aria-label="加粗"><strong>B</strong></button>
     <button type="button" class="sel-fmt-btn" data-inline="italic" title="斜体 (⌘I)" aria-label="斜体"><em>I</em></button>
     <button type="button" class="sel-fmt-btn" data-inline="strike" title="删除线 (⌘⇧X)" aria-label="删除线"><s>S</s></button>
@@ -104,7 +107,7 @@
   let tasksState = [];
   let lastLeaseUiSig = null;
   let lastDrawerAutoOpen = null;
-  let selectionPayload = null;
+  let hideInlineToolbar;
   let toastTimer = null;
   let toastHideTimer = null;
   let toastGen = 0;
@@ -166,12 +169,23 @@
     }, duration);
   }
 
-  function status(text, failed = false, options = {}) {
+  function saveState(phase) {
     const node = $('#saveState');
-    if (node) {
-      node.textContent = text;
-      node.classList.toggle('failed', Boolean(failed));
-    }
+    const warning = $('#saveWarning');
+    const conflict = syncCtrl?.hasPendingConflict();
+    if (phase === 'failed') warning.hidden = Boolean(conflict || leaseSuperseded);
+    if (phase === 'saved' || leaseSuperseded) warning.hidden = true;
+    const label = {
+      dirty: '未保存', saving: '保存中', saved: '已自动保存', failed: '未保存', ready: '已保存',
+    };
+    const text = leaseSuperseded
+      ? (editor?.isDirty() ? '只读 · 有未保存修改' : '只读')
+      : conflict ? '保存冲突' : label[phase];
+    if (node.textContent !== text) node.textContent = text;
+    node.classList.toggle('failed', Boolean(conflict || !warning.hidden));
+  }
+
+  function status(text, failed = false, options = {}) {
     if (options?.toast === true || (Boolean(failed) && options?.toast !== false)) {
       showToast(text, { failed });
     }
@@ -200,6 +214,7 @@
     formatNoteQuote,
     hideToast,
     showToast,
+    saveState,
     status,
   };
 
@@ -237,9 +252,11 @@
   }
 
   function applyLeaseState(lease, tasks = null) {
-    const effectiveLease = resolveClientLease(lease ?? latestLease);
+    // A delayed open/lease response cannot restore revoked credentials.
+    const effectiveLease = leaseSuperseded ? latestLease : resolveClientLease(lease ?? latestLease);
     if (lease) latestLease = effectiveLease;
     if (Array.isArray(tasks)) tasksState = tasks;
+    if (editor && (lease || tasks)) reviewCtrl?.renderSuggestionsUi?.();
     if (bindToken && effectiveLease?.session_id && effectiveLease.status !== 'superseded') {
       sessionId = effectiveLease.session_id;
     }
@@ -255,28 +272,35 @@
 
     const busyTasks = tasksState.filter((t) => t.status === 'pending' || t.status === 'claimed');
     const busy = busyTasks.length > 0;
+    const claimed = busyTasks.some(t => t.status === 'claimed');
+    const online = isSidebar ? transport.canWake : Boolean(effectiveLease?.waiter_online);
 
     const prevSuperseded = leaseSuperseded;
     const isSuperseded = effectiveLease?.status === 'superseded';
     const nextMode = isSuperseded
       ? 'superseded'
-      : (busy ? 'busy' : ((Boolean(effectiveLease?.waiter_online) || isSidebar) ? 'online' : 'offline'));
+      : (busy ? 'busy' : (online ? 'online' : 'offline'));
     const takenBy = isSuperseded ? (effectiveLease.taken_by || '另一会话') : '';
-    const nextLeaseUiSig = `${nextMode}|${sessionDisplay}|${shortId}|${takenBy}|${isSidebar ? 1 : 0}`;
+    const nextLeaseUiSig = `${nextMode}|${claimed}|${online}|${sessionDisplay}|${shortId}|${takenBy}|${isSidebar ? 1 : 0}`;
 
     if (nextLeaseUiSig === lastLeaseUiSig && prevSuperseded === isSuperseded) {
       return;
     }
     lastLeaseUiSig = nextLeaseUiSig;
 
+    for (const control of document.querySelectorAll(
+      '.history-restore, .sync-conflict-btn, #notesOverallDoc, #searchToggleReplaceBtn, #searchReplaceInput, #searchReplaceOneBtn, #searchReplaceAllBtn',
+    )) control.disabled = isSuperseded;
+
     if (isSuperseded) {
       leaseSuperseded = true;
+      saveState('ready');
       editor?.setReadOnlySuperseded?.(true);
       if (badge) badge.className = 'status-pill is-superseded';
       if (badgeText) { badgeText.hidden = false; badgeText.textContent = '已接管'; }
       if (banner) {
         banner.hidden = false;
-        banner.textContent = `当前文档已被新对话（${takenBy}）接管，为防串台已禁用写回与提交。`;
+        banner.textContent = `文档已被新对话（${takenBy}）接管。当前窗口只读，已禁用写入和提交。`;
       }
       if (popTitle) popTitle.textContent = '当前会话已被接管';
       if (popSession) popSession.textContent = shortId || '—';
@@ -295,25 +319,18 @@
     editor?.setReadOnlySuperseded?.(false);
     if (banner) banner.hidden = true;
 
-    if (busy) {
-      if (badge) badge.className = 'status-pill is-busy';
-      if (badgeText) { badgeText.hidden = false; badgeText.textContent = '处理中'; }
-      if (popTitle) popTitle.textContent = '模型正在处理任务';
-      if (popSession) popSession.textContent = sessionDisplay;
-      if (popChannel) popChannel.textContent = '你可以继续自由编辑正文';
-    } else if (Boolean(effectiveLease?.waiter_online) || isSidebar) {
-      if (badge) badge.className = 'status-pill is-online';
-      if (badgeText) { badgeText.hidden = true; badgeText.textContent = ''; }
-      if (popTitle) popTitle.textContent = '当前对话在线';
-      if (popSession) popSession.textContent = sessionDisplay;
-      if (popChannel) popChannel.textContent = isSidebar ? '提交后直接唤醒 DSH 对话' : '提交后即时唤醒当前对话';
-    } else {
-      if (badge) badge.className = 'status-pill is-offline';
-      if (badgeText) { badgeText.hidden = true; badgeText.textContent = ''; }
-      if (popTitle) popTitle.textContent = '对话暂不在线';
-      if (popSession) popSession.textContent = shortId || '本地收件箱';
-      if (popChannel) popChannel.textContent = '批注暂存本地，回到对话即可处理';
+    if (prevSuperseded) saveState(editor?.isDirty() ? 'dirty' : 'ready');
+    if (badge) badge.className = 'status-pill is-' + nextMode;
+    if (badgeText) {
+      badgeText.hidden = !busy;
+      badgeText.textContent = busy ? (claimed ? '处理中' : '待领取') : '';
     }
+    if (popTitle) popTitle.textContent = busy
+      ? (claimed ? '任务处理中' : '任务待领取')
+      : online ? '当前对话在线' : '监听离线';
+    if (popSession) popSession.textContent = sessionDisplay;
+    if (popChannel) popChannel.textContent = isSidebar && online ? '侧栏直接唤醒'
+      : online ? '监听在线，提交后即时唤醒' : '监听离线，提交后暂存本地';
     if (prevSuperseded !== leaseSuperseded && editor) {
       notesCtrl?.renderNotes?.();
       reviewCtrl?.renderSuggestionsUi?.();
@@ -325,50 +342,105 @@
 
   // ── Inline Selection Toolbar ──
 
-  function handleSelectionChange(info) {
-    selectionPayload = info;
-    const bar = $('#inlineToolbar');
-    if (!bar) return;
-    if (!info || info.empty || !info.startCoords) {
-      bar.hidden = true;
-      return;
-    }
-    bar.hidden = false;
-    for (const btn of bar.querySelectorAll('[data-inline]')) {
-      const cmd = btn.dataset.inline;
-      btn.classList.toggle('is-active', Boolean(editor?.isFormatActive?.(cmd)));
-    }
-    positionPopover(bar, info.startCoords, {
-      prefer: 'above',
-      flip: false,
-      margin: 12,
-      gap: 8,
-      minTop: 56 - window.scrollY,
-      scrollOffsetY: window.scrollY,
-      fallbackWidth: 200,
-      fallbackHeight: 34,
-    });
-  }
-
   function wireInlineToolbar() {
     const bar = $('#inlineToolbar');
     if (!bar) return;
     bar.innerHTML = TOOLBAR_HTML;
+    const type = bar.querySelector('.sel-type');
+    const menu = bar.querySelector('#paragraphFormats');
+    for (const [cmd, label] of [
+      ['paragraph', '正文'], ['h1', '一级标题'], ['h2', '二级标题'], ['h3', '三级标题'],
+      ['blockquote', '引用'], ['bulletList', '无序列表'], ['orderedList', '有序列表'], ['taskList', '待办清单'],
+      ['strike', '删除线'], ['code', '行内代码'],
+    ]) {
+      menu.append(h('button', { type: 'button', className: 'doc-menu-item', text: label, dataset: { inline: cmd } }));
+    }
+    let dragging = false;
+    let timer;
+    const hide = () => {
+      clearTimeout(timer);
+      dragging = false;
+      if (bar.hidden) return;
+      bar.hidden = true;
+      menu.hidden = true;
+      type.setAttribute('aria-expanded', 'false');
+    };
+    hideInlineToolbar = () => { if (!dragging) hide(); };
+
+    document.addEventListener('mousedown', e => {
+      if (bar.contains(e.target)) return;
+      hide();
+      dragging = e.button === 0 && editor?.view.dom.contains(e.target) && !editor.isComposing();
+    }, true);
+    window.addEventListener('mouseup', () => {
+      if (!dragging) return;
+      dragging = false;
+      const view = editor.view;
+      const { selection, doc } = view.state;
+      const sel = window.getSelection();
+      if (selection.empty || selection.node || sel?.isCollapsed || !sel?.rangeCount ||
+          !view.dom.contains(sel.anchorNode) || !view.dom.contains(sel.focusNode)) return;
+      timer = setTimeout(() => {
+        if (leaseSuperseded || editor.isComposing() || editor.isSourceMode() || !view.hasFocus() ||
+            view.state.doc !== doc || !selection.eq(view.state.selection) || sel.isCollapsed ||
+            !sel.rangeCount || !sel.toString().trim() || $('#searchBar:not([hidden]), .pm-link-popover:not([hidden])')) return;
+        const rect = sel.getRangeAt(0).getClientRects()[0];
+        if (!rect) return;
+        reviewCtrl?.hideSuggestionPopover();
+        bar.hidden = false;
+        type.firstChild.data = editor.isFormatActive('heading') ? 'H' + editor.pmEditor.getAttributes('heading').level : 'T';
+        for (const btn of bar.querySelectorAll('[data-inline]')) {
+          const active = editor.isFormatActive(btn.dataset.inline);
+          btn.classList.toggle('is-active', active);
+          btn.setAttribute('aria-pressed', String(active));
+        }
+        positionPopover(bar, rect, { prefer: 'above', align: 'center', margin: 8, gap: 8, minTop: 56 });
+      }, 200);
+    });
+    for (const event of ['copy', 'compositionstart', 'resize', 'pointercancel']) {
+      window.addEventListener(event, hide, true);
+    }
+    window.addEventListener('scroll', e => { if (e.target !== menu) hide(); }, true);
+    window.addEventListener('blur', e => {
+      if (e.target === window || ((e.target === editor?.view.dom || bar.contains(e.target)) && !bar.contains(e.relatedTarget))) hide();
+    }, true);
+    window.addEventListener('keydown', e => {
+      if (!bar.hidden && e.altKey && e.key === 'F10') {
+        e.preventDefault();
+        type.focus();
+      } else if (bar.contains(e.target)) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          hide();
+          editor.view.focus();
+        }
+      } else hide();
+    }, true);
     bar.addEventListener('mousedown', (e) => e.preventDefault());
     bar.addEventListener('click', (e) => {
-      const fmt = e.target.closest?.('[data-inline]')?.dataset.inline;
-      if (fmt) {
-        if (fmt === 'link') {
-          bar.hidden = true;
-          editor?.openLinkPopover?.();
-        } else {
-          editor?.toggleInlineFormat?.(fmt);
+      if (type.contains(e.target)) {
+        menu.hidden = !menu.hidden;
+        type.setAttribute('aria-expanded', String(!menu.hidden));
+        if (!menu.hidden) {
+          const rect = bar.getBoundingClientRect();
+          const above = rect.top - 64, below = innerHeight - rect.bottom - 16;
+          menu.classList.toggle('above', above > below);
+          menu.style.maxHeight = Math.max(above, below) + 'px';
+          if (!e.detail) menu.querySelector('button').focus();
         }
         return;
       }
-      if (e.target.closest?.('[data-note-selection]') && selectionPayload?.anchor) {
-        bar.hidden = true;
-        void notesCtrl?.startNoteDraft?.({ scope: 'fragment', anchor: selectionPayload.anchor });
+      const fmt = e.target.closest?.('[data-inline]')?.dataset.inline;
+      if (fmt) {
+        hide();
+        editor.toggleInlineFormat(fmt);
+        return;
+      }
+      if (e.target.closest?.('[data-note-selection]')) {
+        e.stopPropagation();
+        hide();
+        editor.openNoteFromEditor();
       }
     });
   }
@@ -491,6 +563,14 @@
       }
     };
 
+    const toggleSolo = () => {
+      closeDocMenu();
+      layout.setSolo(!layout.state.solo);
+      if (editor?.isSourceMode?.()) $('.pm-source-textarea')?.focus({ preventScroll: true });
+      else editor?.view.focus();
+    };
+    $('#soloToggle')?.addEventListener('click', toggleSolo);
+
     const closeShortcutSheet = ({ restoreFocus = false } = {}) => {
       if (shortcutSheet && !shortcutSheet.hidden) {
         shortcutSheet.hidden = true;
@@ -513,29 +593,35 @@
     };
 
     docMenuToggle?.addEventListener('click', (e) => {
-      e.stopPropagation();
+      setStatusOpen(false);
       const nextOpen = docMenuPop.hidden;
       if (nextOpen) closeShortcutSheet();
       docMenuPop.hidden = !nextOpen;
       docMenuToggle.setAttribute('aria-expanded', String(nextOpen));
+      if (nextOpen) docMenuPop.querySelector('button:not(:disabled)')?.focus();
     });
 
     const statusWrap = $('#statusTriggerWrap');
     const statusPill = $('#sessionState');
     let statusHoverTimer = null;
-    statusWrap?.addEventListener('pointerenter', () => {
+    const setStatusOpen = (open, pinned = false) => {
       clearTimeout(statusHoverTimer);
-      statusWrap.classList.add('is-hover-open');
+      statusWrap.classList.toggle('is-open', open && pinned);
+      statusPill.setAttribute('aria-expanded', String(open));
+      $('#sessionPopover').hidden = !open;
+    };
+    statusWrap?.addEventListener('pointerenter', (e) => {
+      clearTimeout(statusHoverTimer);
+      if (e.pointerType === 'mouse' && docMenuPop.hidden && !statusWrap.classList.contains('is-open')) {
+        setStatusOpen(true);
+      }
     });
     statusWrap?.addEventListener('pointerleave', () => {
-      clearTimeout(statusHoverTimer);
-      statusHoverTimer = setTimeout(() => {
-        statusWrap.classList.remove('is-hover-open');
-      }, 140);
+      if (!statusWrap.classList.contains('is-open')) statusHoverTimer = setTimeout(() => setStatusOpen(false), 140);
     });
-    statusPill?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      statusWrap?.classList.toggle('is-open');
+    statusPill?.addEventListener('click', () => {
+      closeDocMenu();
+      setStatusOpen(!statusWrap.classList.contains('is-open'), true);
     });
     $('#statusReloadBtn')?.addEventListener('click', () => {
       window.location.reload();
@@ -548,11 +634,8 @@
       if (shortcutSheet && !shortcutSheet.hidden && !e.target.closest?.('#shortcutSheet') && !e.target.closest?.('#menuShortcuts')) {
         closeShortcutSheet();
       }
-      if (statusWrap?.classList.contains('is-open') && !e.target.closest?.('#statusTriggerWrap')) {
-        statusWrap.classList.remove('is-open');
-      }
-      if (layout?.isTocOverlay?.() && layout.tocOpen() && !e.target.closest?.('#tocPanel') && !e.target.closest?.('#tocCollapse')) {
-        layout.toggle('toc');
+      if (!$('#sessionPopover').hidden && !e.target.closest?.('#statusTriggerWrap')) {
+        setStatusOpen(false);
       }
       if (notesCtrl?.isTaskRecoveryOpen?.() && !e.target.closest?.('.note-row.is-recovery-open')) {
         notesCtrl.closeTaskRecovery();
@@ -563,19 +646,32 @@
       if (e.isComposing || e.keyCode === 229) return;
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        void syncCtrl?.flushSaves?.().then((res) => {
-          if (res?.ok !== false && !syncCtrl?.hasPendingConflict?.()) {
-            status('已自动保存', false);
-          }
-        });
+        if (!leaseSuperseded && !syncCtrl?.hasPendingConflict()) void syncCtrl?.flushSaves();
         return;
       }
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key === '\\') {
         e.preventDefault();
+        layout?.setSolo(false);
         layout?.toggle(e.shiftKey ? 'notes' : 'toc');
         return;
       }
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        toggleSolo();
+        return;
+      }
       const active = document.activeElement;
+      if (e.key === 'Tab') {
+        const panel = active?.closest?.('#docMenuPopover, #historyPanel, #shortcutSheet, .is-overlay[role="dialog"]');
+        if (panel) {
+          const targets = [...panel.querySelectorAll('button, input, textarea, [tabindex]')]
+            .filter(el => !el.disabled && el.tabIndex >= 0 && el.getClientRects().length);
+          if (targets.length && active === (e.shiftKey ? targets[0] : targets.at(-1))) {
+            e.preventDefault();
+            (e.shiftKey ? targets.at(-1) : targets[0]).focus();
+          }
+        }
+      }
       const inEditable = Boolean(
         active && (
           active.isContentEditable
@@ -603,14 +699,18 @@
           e.preventDefault();
           historyPanel.hidden = true;
           historyReturnFocus?.focus?.();
-        } else if (statusWrap?.classList.contains('is-open') || statusWrap?.classList.contains('is-hover-open')) {
+        } else if (!$('#sessionPopover').hidden) {
           e.preventDefault();
-          statusWrap.classList.remove('is-open', 'is-hover-open');
+          setStatusOpen(false);
           statusPill?.focus?.();
-        } else if (layout?.isTocOverlay?.() && layout.tocOpen()) {
+        } else if (layout?.isTocOverlay?.() && (layout.tocOpen() || layout.notesOpen())) {
           e.preventDefault();
-          layout.toggle('toc');
-          $('#tocCollapse')?.focus?.();
+          const side = layout.tocOpen() ? 'toc' : 'notes';
+          layout.toggle(side);
+          $('#' + side + 'Collapse')?.focus?.();
+        } else if (layout?.state.solo && (!e.defaultPrevented || e.target.isContentEditable)) {
+          e.preventDefault();
+          toggleSolo();
         }
       }
     });
@@ -656,6 +756,7 @@
       historyReturnFocus = docMenuToggle;
       closeDocMenu();
       void syncCtrl?.openHistory?.();
+      $('#historyClose')?.focus();
     });
     $('#historyClose')?.addEventListener('click', () => {
       if (historyPanel) historyPanel.hidden = true;
@@ -745,6 +846,7 @@
         getTransport: () => transport,
         getDocMeta: () => docMeta,
         getBindToken: () => bindToken,
+        isSuperseded: () => leaseSuperseded,
         withAuth,
         applyLeaseState,
         onIncomingSuggestions: (s) => reviewCtrl?.applyIncomingSuggestions?.(s),
@@ -752,6 +854,10 @@
       });
 
       reviewCtrl = AppReview.createReviewController({
+        hasPendingConflict: () => syncCtrl.hasPendingConflict(),
+        adoptDisk: () => syncCtrl.adoptDisk(),
+        canWake: () => transport?.mode === 'sidebar' ? transport.canWake : Boolean(latestLease?.waiter_online),
+        getLayout: () => layout,
         ui,
         getEditor: () => editor,
         getTransport: () => transport,
@@ -773,7 +879,7 @@
         getLayout: () => layout,
         isSuperseded: () => leaseSuperseded,
         withAuth,
-        flushSaves: (opts) => syncCtrl.flushSaves(opts),
+        flushSaves: (opts) => syncCtrl.flushSavesSafe(opts),
         applyLeaseState,
         getTasks: () => tasksState,
         setTasks: (next) => { tasksState = next; },
@@ -807,30 +913,27 @@
           imageUrl: transport.imageUrl,
         },
         getDocumentTitle: () => docMeta.title,
-        onStatus: (text, failed, opts) => {
-          if (syncCtrl.hasPendingConflict() && failed) {
-            status('同步基线缺失 · 请在顶部选择处理', true, { toast: false });
-            return;
-          }
-          status(text, failed, opts);
-        },
+        onStatus: status,
+        onSaveState: saveState,
         onSyncResult: (receipt) => syncCtrl.handleSyncResult(receipt),
-        onSelectionChange: handleSelectionChange,
+        onSelectionChange: hideInlineToolbar,
         onCursorChange: (hint) => toc.updateActive(hint),
         onWordCount: formatWordCount,
         onOpenNoteShortcut: (anchor) => {
-          void notesCtrl.startNoteDraft({ scope: anchor ? 'fragment' : 'doc', anchor });
+          if (leaseSuperseded || !anchor) return;
+          void notesCtrl.startNoteDraft({ scope: 'fragment', anchor });
         },
         onOutlineChange: (nextOutline) => toc.render(nextOutline),
         onAcceptSuggestion: (id) => { void reviewCtrl.handleAcceptSuggestion(id); },
         onRejectSuggestion: (id) => { void reviewCtrl.handleRejectSuggestion(id); },
-        onToggleFlagSuggestion: (id) => { void reviewCtrl.handleToggleFlagSuggestion(id); },
+        onToggleFlagSuggestion: (id) => { void reviewCtrl.handleToggleFlagSuggestion(id, true); },
         onHoverSuggestion: (s, el, text) => reviewCtrl.showSuggestionPopover(s, el, text),
         onLeaveSuggestion: () => reviewCtrl.hideSuggestionPopover(),
         onSuggestionUndoRedo: (effects) => { void reviewCtrl.handleSuggestionUndoRedo(effects); },
         onClickNoteTarget: (noteId) => notesCtrl.focusNoteInDrawer(noteId),
         onActiveSuggestionChange: (info) => reviewCtrl.handleActiveSuggestionChange(info),
         onSourceModeChange: (isSource) => {
+          document.body.classList.toggle('is-source', isSource);
           $('#sourceModeToggle')?.setAttribute('aria-pressed', String(Boolean(isSource)));
           $('#menuSourceMode')?.classList.toggle('is-active', Boolean(isSource));
         },
@@ -850,14 +953,15 @@
         }
       };
 
+      let suggestionsRead = 0;
       unsubSse = transport.subscribe({
         connected: () => {
           clearSseDisconnectTimer();
           if (sseDisconnected) {
             sseDisconnected = false;
             hideBridgeNotice();
-            status('已重新连接', false);
-            void syncCtrl.adoptDisk();
+            if (editor.isDirty() && !syncCtrl.hasPendingConflict() && !leaseSuperseded) void syncCtrl.flushSaves();
+            else void syncCtrl.adoptDisk();
           }
         },
         error: () => {
@@ -876,8 +980,9 @@
         },
         file_changed: () => { void syncCtrl.adoptDisk(); },
         suggestions_updated: async () => {
+          const read = ++suggestionsRead;
           const res = await transport.suggestions().catch(() => null);
-          if (res?.ok && Array.isArray(res.suggestions)) {
+          if (read === suggestionsRead && res?.ok && Array.isArray(res.suggestions)) {
             reviewCtrl.applyIncomingSuggestions(res.suggestions);
           }
         },
@@ -926,8 +1031,9 @@
         destroy: () => { clearSseDisconnectTimer(); unsubSse?.(); editor?.destroy?.(); },
       };
 
-      status('已就绪');
+      saveState('ready');
     } catch (error) {
+      $('#saveState').textContent = '打开失败';
       status(`打开失败 · ${error?.message ?? error}`, true);
       showBridgeNotice(error?.message ?? error);
     }

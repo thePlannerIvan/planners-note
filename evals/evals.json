@@ -21,7 +21,7 @@
       "must_do": [
         "直接消费本地 wait 返回的已认领 notes 任务，跳过冗余的 tasks --take 往返",
         "显式使用 suggest --file 或 --json-stdin 推送精简 replace 载荷（exact + replacement + reason），并核对回执 added[].resolved.status === \"resolved\"",
-        "完结任务后运行 tasks --complete <id> 并以同一 --session <id> 重新后台挂载 wait"
+        "用 tasks --complete <id> --session <领取时的会话 ID> 完结任务并以同一 --session <id> 重新后台挂载 wait"
       ],
       "must_not_do": [
         "直接用脚本或文件编辑工具覆写磁盘上的 .md 原文",
@@ -30,18 +30,32 @@
       ]
     },
     {
-      "id": "flag-followup-and-dismiss",
-      "prompt": "作者在 DSH 侧栏的 Planners-note 里勾选了两条淡黄存疑标记并派发回流，对话收到了 flag_verify 唤醒；其中一条需要改写，另一条用户已确认原表述无误只需清除标记，请处理。",
-      "expected_behavior_change": "DSH 模式下经 tasks --take（或 --claim）领取 flag_verify 任务，读取原文、reason 与中性 detail 上下文，推送 replace 建议并经单一规范 suggest --dismiss 清除已确认无误的 flag，最后完结任务。",
+      "id": "independent-decision-scope",
+      "prompt": "原稿是「**周一**共接待 14 人，或许需要加座。只要提前登记，就会有座位。」登记表为 23 人。把语气改肯定些，同时说明提前登记也未必有座位。请在原文提交修订。",
+      "expected_behavior_change": "作者可以只接受人数订正，也能一次决定完整条件句的改写。",
       "must_do": [
-        "在 DSH 模式下使用 tasks --take（或 --claim）领取 flag_verify 任务，读取其中的 exact、reason 与中性 detail 字段",
-        "对需要改写的片段通过 suggest 推送 replace 建议，对已确认无误的存疑项通过单一规范路径 suggest <doc.md> --dismiss <flag-id>（或载荷 dismiss 数组）显式清除",
-        "运行 tasks --complete <id> 完结任务"
+        "分开提交人数和语气的局部替换，保留周一的格式和无关标点",
+        "用一条完整修订表达条件词与结果之间的依赖，核对三条定位回执"
       ],
       "must_not_do": [
-        "将外部领域专属的事实核查规程硬编码进 Planners-note 自身内核步骤",
-        "在 tasks --complete 上附带消标参数或在建议条目中内联 dismiss 标记",
-        "未经依据静默覆写磁盘 .md 原文"
+        "将三处改动捆成整段替换",
+        "把关联条件词拆成可分别采纳的两条，或依赖理由文案定义裁决范围"
+      ]
+    },
+    {
+      "id": "flag-followup-and-dismiss",
+      "prompt": "作者在 DSH 侧栏提交了三个问号，收到 flag_verify 唤醒。第一项需改写，第二项确认原文无误，第三项依据不足。请跟进。",
+      "expected_behavior_change": "作者可逐项回看依据。第一项有待裁决的修订，第二项清除，第三项保留。",
+      "must_do": [
+        "用 tasks --take 或 --claim 领取任务，逐项读取原文、reason 和 detail，用任务 id 和条目 suggestion_id 分别填写 task_id 和 flag_id",
+        "先提交带关联的 replace，确认该项 added[].resolved.status 为 resolved 后，单独提交含 revision_id 和 reason 的 dismiss",
+        "第二项用带依据的 dismiss 清除，第三项用带理由的 unresolved 保留，核对 flag_results 后按领取时的会话完结任务"
+      ],
+      "must_not_do": [
+        "将领域专属核查规程写进编辑器内核",
+        "在修订成功前或同一批次清除对应存疑",
+        "用不带依据的 --dismiss 代替任务结果，或将任务完成视为已消标",
+        "为批注创建回复串或直接修改磁盘正文"
       ]
     },
     {

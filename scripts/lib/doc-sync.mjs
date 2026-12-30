@@ -7,6 +7,7 @@
  */
 import { atomicWrite, sha256, withDocLock } from './doc-io.mjs';
 import { compareDocuments, mergeDocuments } from './doc-merge.mjs';
+import { resolveExactAnchor } from './sidecar-anchor.mjs';
 import { archiveVersion, readVersion } from './history.mjs';
 import { parseDocument, wordCountOf } from './markdown.mjs';
 import {
@@ -105,6 +106,7 @@ function summarizeVersion(raw) {
 export async function syncDocument(
   docPath,
   { content, base_sha256 = null, base_sha = null, force = false, compare = false, suggestion_ops = null } = {},
+  checkLease = null,
 ) {
   if (typeof content !== 'string') fail('sync_request', 'sync requires string content');
   const normalizedOps = normalizeSuggestionOps(suggestion_ops);
@@ -113,6 +115,7 @@ export async function syncDocument(
   const compareMode = Boolean(compare) && !forceOverwrite;
 
   return withDocLock(docPath, () => {
+    checkLease?.();
     const { file, raw: diskRaw, sha256: diskSha } = readDiskDoc(docPath);
 
     if (compareMode) {
@@ -175,7 +178,27 @@ export async function syncDocument(
 
     // Validate suggestion_ops kind constraints BEFORE mutating .md or suggestions.json (all-or-nothing atomicity)
     if (normalizedOps.length > 0) {
-      validateSuggestionOps(suggestionsStore, normalizedOps);
+      validateSuggestionOps(suggestionsStore, normalizedOps, file);
+      // Rendering a decision and acquiring this lock are separate events.
+      // Never commit the old projection over a new proposal with the same ID.
+      const latest = new Map(suggestionsStore.suggestions.map(s => [s.id, s]));
+      let diskParsed;
+      const changed = normalizedOps.some(op => {
+        const current = latest.get(op.id);
+        const guarded = op.expected_updated_at !== undefined;
+        if (guarded && (baseSha !== diskSha || current?.status !== 'pending'
+            || current.updated_at !== op.expected_updated_at)) return true;
+        if (op.status !== 'accepted' || (!guarded && !current?.anchor?.occurrences)) return false;
+        diskParsed ??= parseDocument(diskRaw);
+        return resolveExactAnchor(diskRaw, current.anchor, diskParsed).status !== 'resolved';
+      });
+      if (changed) {
+        return {
+          ok: false, code: 'review_changed', error: '修订或原文已更新，本次裁决未写入。',
+          disk_content: diskRaw, disk_sha: diskSha, disk_summary: summarizeVersion(diskRaw),
+          editor_summary: summarizeVersion(content),
+        };
+      }
     }
 
     const merged = mergeDocuments({ baseRaw, diskRaw, editorRaw: content });
@@ -240,9 +263,10 @@ export async function syncDocument(
   });
 }
 
-export async function restoreHistoryVersion(docPath, { id } = {}) {
+export async function restoreHistoryVersion(docPath, { id } = {}, checkLease = null) {
   if (!id) fail('history_request', 'restore requires id');
   return withDocLock(docPath, async () => {
+    checkLease?.();
     const { file, raw: diskRaw } = readDiskDoc(docPath);
     const target = readVersion(file, id);
     let archivedMeta = null;

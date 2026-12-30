@@ -2,42 +2,45 @@
 
 /* Shared WYSIWYG Diff Semantic Tokens (Light + Dual-Host Dark Parity) */
 body {
-  --diff-del-bg: rgb(185 28 28 / 6.5%);
+  --diff-del-bg: #FCECEB;
   --diff-del-bg-hover: rgb(185 28 28 / 12%);
   --diff-del-border: rgb(185 28 28 / 16%);
-  --diff-del-ink: #A32620;
+  --diff-del-ink: #992F30;
+  --diff-emphasis: black;
   --diff-del-code-bg: rgb(185 28 28 / 8%);
-  --diff-ins-bg: rgb(21 128 61 / 6.5%);
+  --diff-ins-bg: #E4F4EB;
   --diff-ins-bg-hover: rgb(21 128 61 / 12.5%);
   --diff-ins-border: rgb(21 128 61 / 18%);
-  --diff-ins-ink: #1C663F;
+  --diff-ins-ink: #176343;
   --diff-ins-code-bg: rgb(21 128 61 / 9%);
 }
 
 body[data-ds-dark-theme] {
-  --diff-del-bg: rgb(240 128 118 / 11%);
+  --diff-del-bg: #422729;
   --diff-del-bg-hover: rgb(240 128 118 / 18%);
   --diff-del-border: rgb(240 128 118 / 22%);
-  --diff-del-ink: #F59C95;
+  --diff-del-ink: #FFB8B2;
+  --diff-emphasis: white;
   --diff-del-code-bg: rgb(240 128 118 / 14%);
-  --diff-ins-bg: rgb(110 198 152 / 11%);
+  --diff-ins-bg: #18392C;
   --diff-ins-bg-hover: rgb(110 198 152 / 18%);
   --diff-ins-border: rgb(110 198 152 / 24%);
-  --diff-ins-ink: #9AD7B8;
+  --diff-ins-ink: #99E1B8;
   --diff-ins-code-bg: rgb(110 198 152 / 15%);
 }
 
 @media (prefers-color-scheme: dark) {
   body:not([data-ds-light-theme]) {
-    --diff-del-bg: rgb(240 128 118 / 11%);
+    --diff-del-bg: #422729;
     --diff-del-bg-hover: rgb(240 128 118 / 18%);
     --diff-del-border: rgb(240 128 118 / 22%);
-    --diff-del-ink: #F59C95;
+    --diff-del-ink: #FFB8B2;
+    --diff-emphasis: white;
     --diff-del-code-bg: rgb(240 128 118 / 14%);
-    --diff-ins-bg: rgb(110 198 152 / 11%);
+    --diff-ins-bg: #18392C;
     --diff-ins-bg-hover: rgb(110 198 152 / 18%);
     --diff-ins-border: rgb(110 198 152 / 24%);
-    --diff-ins-ink: #9AD7B8;
+    --diff-ins-ink: #99E1B8;
     --diff-ins-code-bg: rgb(110 198 152 / 15%);
   }
 }
@@ -89,23 +92,11 @@ body[data-ds-dark-theme] .pm-editor-host {
   outline: none;
   color: var(--prose-ink, var(--ink, #27272A));
   font-family: var(--doc-font, var(--font, system-ui, sans-serif));
-  font-size: var(--doc-fs, 16px);
-  line-height: 1.78;
-  letter-spacing: 0.008em;
-  text-wrap: pretty;
+  font-size: var(--doc-fs, 17px);
+  line-height: calc(1em + 15px);
+  overflow-wrap: anywhere;
   caret-color: var(--ink-strong, #111113);
   min-height: 300px;
-}
-
-body[data-ds-dark-theme] .pm-editor-host .ProseMirror {
-  line-height: 1.78;
-  letter-spacing: 0.01em;
-}
-@media (prefers-color-scheme: dark) {
-  body:not([data-ds-light-theme]) .pm-editor-host .ProseMirror {
-    line-height: 1.78;
-    letter-spacing: 0.01em;
-  }
 }
 
 .pm-editor-host .ProseMirror ::selection {
@@ -121,12 +112,11 @@ body[data-ds-dark-theme] .pm-editor-host .ProseMirror {
 }
 
 /* Focus mode: subtly dim non-active top-level blocks */
-body.is-focus-mode .pm-editor-host .ProseMirror > * {
-  opacity: 0.3;
-  transition: opacity .18s ease;
+body.is-focus-mode .pm-editor-host .ProseMirror:focus > p:not(.is-focus-active) {
+  color: var(--muted);
 }
 body.is-focus-mode .pm-editor-host .ProseMirror > .is-focus-active {
-  opacity: 1;
+  color: var(--ink-strong);
 }
 
 /* Headings & Hover Fold Chevron */
@@ -141,8 +131,8 @@ body.is-focus-mode .pm-editor-host .ProseMirror > .is-focus-active {
   text-wrap: balance;
 }
 
-.pm-editor-host .ProseMirror h1 { font-size: 1.72em; font-weight: var(--wb-prose-h1-weight, 600); line-height: 1.3; letter-spacing: -0.02em; margin: 0 0 20px; padding: 4px 0 0; }
-.pm-editor-host .ProseMirror h2 { font-size: 1.28em; font-weight: var(--wb-prose-h2-weight, 580); line-height: 1.38; letter-spacing: -0.015em; margin: 34px 0 12px; padding: 0; }
+.pm-editor-host .ProseMirror h1 { font-size: calc(1em * 32 / 17); font-weight: var(--wb-prose-h1-weight, 600); line-height: 1.25; margin: 0 0 24px; padding: 0; }
+.pm-editor-host .ProseMirror h2 { font-size: calc(1em * 22 / 17); font-weight: var(--wb-prose-h2-weight, 580); line-height: calc(1em * 32 / 22); margin: 40px 0 16px; padding: 0; }
 .pm-editor-host .ProseMirror h3 { font-size: 1.08em; font-weight: var(--wb-prose-h2-weight, 580); line-height: 1.44; letter-spacing: -0.01em; color: var(--ink-strong, #111113); margin: 24px 0 8px; padding: 0; }
 .pm-editor-host .ProseMirror h4,
 .pm-editor-host .ProseMirror h5,
@@ -544,8 +534,8 @@ body[data-ds-dark-theme] .pm-editor-host .ProseMirror a {
   width: 100%;
   border-collapse: collapse;
   margin: 16px 0 20px;
-  font-size: 14px;
-  line-height: 1.6;
+  font-size: inherit;
+  line-height: inherit;
   table-layout: auto;
 }
 .pm-editor-host .ProseMirror th,
@@ -858,6 +848,13 @@ body[data-ds-dark-theme] .pm-editor-host .ProseMirror .selectedCell::after {
 .pm-link-text-input { width: 110px; }
 .pm-link-actions { display: inline-flex; align-items: center; gap: 2px; }
 
+@media (max-width: 480px) {
+  .pm-link-popover { box-sizing: border-box; width: calc(100vw - 24px); }
+  .pm-link-form { flex-wrap: wrap; }
+  .pm-link-input { flex: 1 1 100%; min-width: 0; }
+  .pm-link-actions { margin-inline-start: auto; }
+}
+
 /* Slash Menu */
 .cm-doc-slash-menu {
   position: fixed;
@@ -949,11 +946,19 @@ body[data-ds-dark-theme] .pm-editor-host .ProseMirror .selectedCell::after {
 
 /* Inline Side-by-Side Diff (Zero strikethrough, Zero buttons, Click-to-pick + Drag-copy safe) */
 .cm-pmd-replace {
-  display: inline;
-  margin: 0 1px;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  max-width: 100%;
+  gap: 8px 4px;
   border-radius: 4px;
   user-select: text;
   -webkit-user-select: text;
+}
+.cm-pmd-replace.is-sentence {
+  display: grid;
+  width: fit-content;
+  justify-items: start;
 }
 /* Override ProseMirror's built-in `.ProseMirror [contenteditable=false] { white-space: normal }` inside code blocks so multiline code diffs preserve newlines & indentation */
 .ProseMirror .pm-code-pre .cm-pmd-replace,
@@ -961,81 +966,54 @@ body[data-ds-dark-theme] .pm-editor-host .ProseMirror .selectedCell::after {
 .ProseMirror .pm-code-pre .cm-pmd-ins {
   white-space: pre-wrap;
 }
-.cm-pmd-replace.is-focused {
-  box-shadow: inset 0 -1.5px 0 rgb(24 24 27 / 42%);
-}
 .cm-pmd-del,
 .cm-pmd-ins {
-  display: inline;
-  border: 0;
-  margin: 0;
-  padding: 0.5px 4px;
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  padding: 0 4px;
   font: inherit;
-  line-height: inherit;
+  line-height: max(24px, calc(1em + 7px));
   text-decoration: none;
   cursor: pointer;
   user-select: text;
   -webkit-user-select: text;
-  border-radius: 3px;
-  transition: background var(--wb-dur-fast, 110ms) var(--wb-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  border-radius: 4px;
 }
 .cm-pmd-del {
   background: var(--diff-del-bg);
   color: var(--diff-del-ink);
-  border-radius: 3px 0 0 3px;
 }
-.cm-pmd-del:hover { background: var(--diff-del-bg-hover); }
 .cm-pmd-ins {
   background: var(--diff-ins-bg);
   color: var(--diff-ins-ink);
-  border-radius: 0 3px 3px 0;
 }
-.cm-pmd-ins:hover { background: var(--diff-ins-bg-hover); }
+.pm-pmd-emphasis {
+  font-weight: 600;
+  color: color-mix(in srgb, currentColor 65%, var(--diff-emphasis));
+}
+.cm-pmd-del:hover,
+.cm-pmd-ins:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
 .cm-pmd-del:focus-visible,
 .cm-pmd-ins:focus-visible {
   outline: 2px solid var(--wb-focus-ring, rgb(24 24 27 / 32%));
   outline-offset: 1px;
 }
 
-/* Rich inline formatting inside inline red/green spans */
-.cm-pmd-del strong,
-.cm-pmd-ins strong {
-  font-weight: var(--wb-prose-strong-weight, 580);
+/* Keep inline marks readable without painting a second background or changing the line box. */
+.pm-editor-host .ProseMirror .cm-pmd-replace :is(strong, em, code, a, s) {
   color: inherit;
+  line-height: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
 }
-.cm-pmd-del em,
-.cm-pmd-ins em {
-  font-style: italic;
-  color: inherit;
-}
-.cm-pmd-del code,
-.cm-pmd-ins code {
-  font-family: var(--mono, monospace);
-  font-size: 0.84em;
-  border-radius: 4px;
-  padding: 0.5px 4px;
-  color: inherit;
-}
-.cm-pmd-del code {
-  background: var(--diff-del-code-bg);
-  border: 1px solid var(--diff-del-border);
-}
-.cm-pmd-ins code {
-  background: var(--diff-ins-code-bg);
-  border: 1px solid var(--diff-ins-border);
-}
-.cm-pmd-del a,
-.cm-pmd-ins a {
-  color: inherit;
-  text-decoration: underline;
-  text-decoration-thickness: 1px;
-  text-underline-offset: 2px;
-}
-.cm-pmd-del s,
-.cm-pmd-ins s {
-  color: inherit;
-  opacity: 0.82;
-}
+.pm-editor-host .ProseMirror .cm-pmd-replace s { text-decoration: none; }
 
 /* Stacked WYSIWYG Diff (Original Red In-Place + Green Parsed Preview Below · Uniform 1px hairline, ZERO strikethrough, ZERO left bar) */
 .pm-editor-host .ProseMirror .pm-pmd-stack-del {
@@ -1051,7 +1029,7 @@ body[data-ds-dark-theme] .pm-editor-host .ProseMirror .selectedCell::after {
     box-shadow var(--wb-dur-fast, 110ms) var(--wb-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
 }
 .pm-editor-host .ProseMirror .pm-pmd-stack-del:hover {
-  background: var(--diff-del-bg-hover);
+  text-decoration: underline;
 }
 .pm-editor-host .ProseMirror .pm-pmd-stack-del.is-focused {
   box-shadow: 0 0 0 1.5px var(--diff-del-border);
@@ -1139,11 +1117,12 @@ body[data-ds-dark-theme] .pm-editor-host .ProseMirror .selectedCell::after {
     box-shadow var(--wb-dur-fast, 110ms) var(--wb-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
 }
 .pm-pmd-stack-ins:hover {
-  background: var(--diff-ins-bg-hover);
+  text-decoration: underline;
 }
 .pm-pmd-stack-ins.is-focused {
   box-shadow: 0 0 0 1.5px var(--diff-ins-border);
 }
+.pm-pmd-stack-del:focus-visible,
 .pm-pmd-stack-ins:focus-visible {
   outline: 2px solid var(--wb-focus-ring, rgb(24 24 27 / 32%));
   outline-offset: 2px;
@@ -1245,12 +1224,35 @@ body[data-ds-dark-theme] .pm-editor-host .ProseMirror .selectedCell::after {
 }
 .cm-pmd-flag-badge.is-checked { background: #C4820E; border-color: #9A6B08; color: #FFFFFF; }
 
-body[data-ds-dark-theme] .cm-pmd-replace.is-focused { box-shadow: inset 0 -1.5px 0 rgb(244 244 246 / 50%); }
 body[data-ds-dark-theme] .cm-pmd-flag-badge { color: #E9C36B; border-color: rgb(233 195 107 / 38%); }
 body[data-ds-dark-theme] .cm-pmd-flag-badge.is-checked { background: #D99100; color: #141416; }
 
 @media (prefers-color-scheme: dark) {
-  body:not([data-ds-light-theme]) .cm-pmd-replace.is-focused { box-shadow: inset 0 -1.5px 0 rgb(244 244 246 / 50%); }
   body:not([data-ds-light-theme]) .cm-pmd-flag-badge { color: #E9C36B; border-color: rgb(233 195 107 / 38%); }
   body:not([data-ds-light-theme]) .cm-pmd-flag-badge.is-checked { background: #D99100; color: #141416; }
+}
+
+.pm-editor-host img[data-inline-image] {
+  max-width: 100%;
+  height: auto;
+  vertical-align: middle;
+}
+
+.pm-editor-host .ProseMirror .pm-mark-delimiter {
+  color: var(--muted, #5C5C63);
+  font: normal 0.85em/1 var(--wb-font-mono, monospace);
+  pointer-events: none;
+  user-select: none;
+}
+
+.pm-editor-host .ProseMirror:not(:focus) .pm-mark-delimiter {
+  display: none;
+}
+
+.pm-editor-host .ProseMirror.pm-composing .pm-mark-delimiter {
+  visibility: hidden;
+}
+
+.pm-mark-delimiter::before {
+  content: attr(data-delimiter);
 }

@@ -9,11 +9,13 @@ import { DOMSerializer, Fragment, Slice } from '@tiptap/pm/model';
 import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
 import { Step, StepResult } from '@tiptap/pm/transform';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
+import { isReviewable, overlappingIds } from '../../scripts/lib/review-scope.mjs';
 import { CALLOUT_FIRST_LINE_RE } from '../../scripts/lib/block-scanner.mjs';
 import {
   parseInlineMarkdownToPmNodes,
   parseMarkdownFragmentToPmNodes,
 } from '../dirty-markdown.js';
+import { paragraphEmphasis, revisionEmphasis } from '../revision-emphasis.js';
 import { buildDocPosMap, resolveAnchorInPm } from '../pm-anchor.js';
 import {
   classifyReplaceSuggestion,
@@ -84,61 +86,67 @@ try { Step.jsonID('pmdSuggestionStatus', SuggestionStatusStep); } catch { /* alr
 
 // ── Bounded Non-Overlapping Resolution (CE-2) ──
 
-function effectiveReplaceRange(pmDoc, suggestion, hit) {
-  const cls = classifyReplaceSuggestion(pmDoc, hit, suggestion?.replacement ?? '');
-  if (cls.layout === 'stacked') {
-    if (hit.listItemRange) {
-      return hit.listItemRange.coversWholeList
-        ? { from: hit.listItemRange.listPmFrom, to: hit.listItemRange.listPmTo }
-        : { from: hit.listItemRange.pmFrom, to: hit.listItemRange.pmTo };
-    }
-    if (hit.coversFullTopBlocks) return { from: hit.topBlockPmFrom, to: hit.topBlockPmTo };
-  }
-  return { from: hit.pmFrom, to: hit.pmTo };
+function batchReplaces(suggestions) {
+  return suggestions.filter((s) => isReviewable(s) && s.pmResolved)
+    .sort((a, b) => a.pmResolved.pmFrom - b.pmResolved.pmFrom);
 }
 
-function rangesOverlapSorted(prev, cur) {
-  if (prev.from === prev.to && cur.from === cur.to) return cur.from === prev.from;
-  return prev.from < prev.to && cur.from < prev.to;
-}
-
-function resolveSuggestionsInDoc(pmDoc, suggestions) {
+function resolveSuggestionsInDoc(pmDoc, suggestions, inputRange, previous) {
   const list = Array.isArray(suggestions) ? suggestions : [];
   const docSize = pmDoc?.content?.size ?? 0;
   let docMap = null;
 
+  let baselineMap = null;
+  const intersects = (hit, range) => hit && hit.pmFrom <= range.to && hit.pmTo >= range.from;
+  const displayed = inputRange && new Map(previous.filter((s) => s.pmResolved).map((s) => [s.id, s]));
   const resolved = list.map((s) => {
     const active = (s.kind === 'replace' && s.status === 'pending')
       || (s.kind === 'flag' && (s.status === 'pending' || s.status === 'checked'));
-    if (!active) return { ...s, pmResolved: null };
+    if (s.deferred) return s;
+    if (!active || s.resolved?.status === 'stale') return { ...s, pmResolved: null };
     docMap = docMap ?? buildDocPosMap(pmDoc);
     const hit = resolveAnchorInPm(pmDoc, s, { docMap });
     const valid = hit && Number.isInteger(hit.pmFrom) && Number.isInteger(hit.pmTo)
       && hit.pmFrom >= 0 && hit.pmTo <= docSize && hit.pmFrom <= hit.pmTo;
+    // The IME preedit may already have split the quote, or left a duplicate
+    // elsewhere. Check the selection before the first input as well.
+    const baseline = inputRange?.baseline;
+    let originalHit;
+    if (baseline && baseline.doc !== pmDoc && !intersects(hit, inputRange)) {
+      baselineMap ??= buildDocPosMap(baseline.doc);
+      originalHit = resolveAnchorInPm(baseline.doc, s, { docMap: baselineMap });
+    }
+    if (inputRange && (intersects(hit, inputRange) || intersects(originalHit, baseline))) {
+      // Keep unchanged marks already on screen. Only incoming changes wait.
+      const old = displayed.get(s.id);
+      if (!old || old.anchor.exact !== s.anchor.exact || old.replacement !== s.replacement || old.status !== s.status) {
+        return { ...s, deferred: true, pmResolved: null };
+      }
+    }
     return { ...s, pmResolved: valid ? hit : null };
   });
 
-  // Sort resolved pending `replace` ranges and drop overlapping later ranges (CE-2 -> right drawer fallback)
-  const replaceEntries = [];
-  resolved.forEach((item, idx) => {
-    if (item.kind !== 'replace' || item.status !== 'pending' || !item.pmResolved) return;
-    const eff = effectiveReplaceRange(pmDoc, item, item.pmResolved);
-    if (eff.from < 0 || eff.to > docSize || eff.from > eff.to) {
-      resolved[idx] = { ...item, pmResolved: null };
-    } else {
-      replaceEntries.push({ idx, from: eff.from, to: eff.to });
+  // A list split may replace its whole container; inline cleanup may
+  // narrow the actual edit. Protect both the original and the edit range.
+  const sourceRanges = [];
+  const editRanges = [];
+  for (const item of resolved) {
+    if (item.kind !== 'replace' || item.status !== 'pending') continue;
+    if (item.resolved?.status === 'resolved') {
+      sourceRanges.push({ id: item.id, from: item.resolved.from, to: item.resolved.to });
     }
-  });
-
-  replaceEntries.sort((a, b) => a.from - b.from || a.to - b.to || a.idx - b.idx);
-  let lastKept = null;
-  for (const entry of replaceEntries) {
-    if (lastKept && rangesOverlapSorted(lastKept, entry)) {
-      resolved[entry.idx] = { ...resolved[entry.idx], pmResolved: null };
-    } else {
-      lastKept = entry;
+    const hit = item.pmResolved;
+    if (!hit) continue;
+    const action = computePmReplaceAction(pmDoc, item, hit);
+    if (!action || action.pmFrom < 0 || action.pmTo > docSize || action.pmFrom > action.pmTo) {
+      item.pmResolved = null;
+      continue;
     }
+    editRanges.push({ id: item.id, from: Math.min(hit.pmFrom, action.pmFrom), to: Math.max(hit.pmTo, action.pmTo) });
   }
+  const blocked = overlappingIds(sourceRanges);
+  for (const id of overlappingIds(editRanges)) blocked.add(id);
+  for (const item of resolved) if (blocked.has(item.id)) item.pmResolved = null;
   return resolved;
 }
 
@@ -174,7 +182,7 @@ function makeEl(tag, attrs, ...children) {
   return el;
 }
 
-function postProcessPreviewDom(frag, ownerDoc, isBlock) {
+function postProcessPreviewDom(frag, ownerDoc, { isBlock, reading = false }) {
   for (const a of frag.querySelectorAll('a[href]')) {
     const raw = (a.getAttribute('href') ?? '').trim();
     if (raw && SAFE_LINK_HREF_RE.test(raw)) {
@@ -240,6 +248,7 @@ function postProcessPreviewDom(frag, ownerDoc, isBlock) {
       box.prepend(head);
     }
   }
+  if (reading) return;
   for (const img of [...frag.querySelectorAll('img')]) {
     const p = ownerDoc.createElement('p');
     p.textContent = `[图片：${img.getAttribute('alt') || img.getAttribute('src') || '图片'}]`;
@@ -267,8 +276,31 @@ export function renderPmJsonToDom(schema, jsonNodes, ownerDoc = document, { isBl
     domSerializerCache.set(schema, ser);
   }
   const frag = ser.serializeFragment(Fragment.fromArray(pmNodes), { document: ownerDoc });
-  postProcessPreviewDom(frag, ownerDoc, isBlock);
+  postProcessPreviewDom(frag, ownerDoc, { isBlock });
   return frag;
+}
+
+// Wrap only text inside the existing serialized marks and action targets.
+function emphasizeText(content, ranges) {
+  const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  let offset = 0, index = 0;
+  for (const node of nodes) {
+    const end = offset + node.length;
+    let rest = node;
+    while (index < ranges.length && ranges[index][0] < end) {
+      const [from, to] = ranges[index];
+      if (from > offset) rest = rest.splitText(from - offset);
+      const tail = to < end ? rest.splitText(to - Math.max(offset, from)) : null;
+      rest.replaceWith(makeEl('span', { className: 'pm-pmd-emphasis', textContent: rest.data }));
+      if (to > end) break;
+      index++;
+      rest = tail;
+      offset = to;
+    }
+    offset = end;
+  }
 }
 
 // ── Decorations Builder ──
@@ -307,7 +339,10 @@ function pushRangeNodeDecos(decos, container, startPos, fromIdx, toIdx, clsPrefi
 
 function addStackedDelDecorations(decos, doc, s, r, isFocused) {
   const focusedCls = isFocused ? ' is-focused' : '';
-  const baseAttrs = { 'data-suggestion-id': s.id, 'data-action': 'reject', 'data-diff-layout': 'stacked' };
+  const baseAttrs = {
+    'data-suggestion-id': s.id, 'data-action': 'reject', 'data-diff-layout': 'stacked',
+    role: 'button', tabindex: '0', 'aria-label': `保留原文 ${r.exact || r.rawExact}`,
+  };
   if (r.listItemRange?.coversWholeList) {
     decos.push(Decoration.node(r.listItemRange.listPmFrom, r.listItemRange.listPmTo, { ...baseAttrs, class: `pm-pmd-stack-del pm-pmd-stack-del-block is-first is-last${focusedCls}` }));
   } else if (r.listItemRange) {
@@ -318,6 +353,39 @@ function addStackedDelDecorations(decos, doc, s, r, isFocused) {
   } else if (r.pmFrom < r.pmTo && r.pmTo <= doc.content.size) {
     decos.push(Decoration.inline(r.pmFrom, r.pmTo, { ...baseAttrs, class: `pm-pmd-stack-del pm-pmd-stack-del-inline${focusedCls}` }));
   }
+}
+
+// Only use direct offsets for whole paragraphs and flat lists of paragraphs.
+// Structural edits, nested blocks and inline atoms keep the full two versions.
+function stackedEmphasis(doc, r, blocks) {
+  if (!blocks.length || (!r.coversFullTopBlocks && !r.listItemRange)) return null;
+  const list = r.listItemRange;
+  let paragraphs = blocks;
+  if (list) {
+    if (blocks.length !== 1 || blocks[0].type !== list.listType || list.listType === 'taskList') return null;
+    if (blocks[0].content.some(item => item.content?.length !== 1)) return null;
+    paragraphs = blocks[0].content.map(item => item.content[0]);
+  }
+  const after = [];
+  let index = 0;
+  for (const p of paragraphs) {
+    if (p.type !== 'paragraph' || !p.content?.every(n => n.type === 'text')) return null;
+    const segment = p.content.map(n => n.text).join('');
+    after.push({ nodes: p.content, index, segment });
+    index += segment.length;
+  }
+  const before = [];
+  let valid = true;
+  doc.nodesBetween(r.pmFrom, r.pmTo, (node, pos, parent) => {
+    if (node.type.name === 'paragraph') {
+      if (parent.type.name !== (list ? 'listItem' : 'doc') || !node.textContent) valid = false;
+      before.push({ nodes: node.content.toJSON(), index: pos + 1, segment: node.textContent });
+      return false;
+    }
+    if (!list || (node.type.name !== list.listType && node.type.name !== 'listItem')) valid = false;
+    return valid;
+  });
+  return valid && before.length ? paragraphEmphasis(before, after) : null;
 }
 
 function resolveStackedWidgetPlacement(doc, r) {
@@ -364,7 +432,7 @@ function buildSuggestionsDecorations(state, pluginState) {
     blockHunks.get(key).push({ id: s.id, from: rawDiff.hunkCharFrom, to: rawDiff.hunkCharTo });
   }
 
-  const focusedId = pendingReplaces[pluginState.activeIndex]?.id ?? null;
+  const focusedId = batchReplaces(pendingReplaces)[pluginState.activeIndex]?.id ?? null;
 
   for (const { s, r, cls } of classified) {
     const isFocused = s.id === focusedId;
@@ -377,20 +445,31 @@ function buildSuggestionsDecorations(state, pluginState) {
       blockClaimed.get(bKey).push({ id: s.id, from: diff.charFrom, to: diff.charTo });
       const keySig = `${JSON.stringify([diff.delNodes, diff.insNodes])}-${hashString(s.reason ?? '')}`;
 
-      const createInlineWidget = () => makeEl('span', {
-        className: `cm-pmd-replace${isFocused ? ' is-focused' : ''}${diff.rich ? ' is-rich' : ''}`,
-        contentEditable: 'false',
-        'data-suggestion-id': s.id,
-        'data-diff-layout': 'inline',
-        role: 'group',
-        'aria-label': '修订建议',
-      },
-      makeEl('span', {
-        className: 'cm-pmd-del', role: 'button', 'data-action': 'reject', 'data-suggestion-id': s.id, 'data-diff-layout': 'inline', 'aria-label': '保留原文',
-      }, renderPmJsonToDom(schema, diff.delNodes, document)),
-      makeEl('span', {
-        className: 'cm-pmd-ins', role: 'button', 'data-action': 'accept', 'data-suggestion-id': s.id, 'data-diff-layout': 'inline', 'aria-label': '采纳建议',
-      }, renderPmJsonToDom(schema, diff.insNodes, document)));
+      const createSide = (action, nodes, ranges) => {
+        const accept = action === 'accept';
+        const content = renderPmJsonToDom(schema, nodes, document);
+        if (ranges?.length) emphasizeText(content, ranges);
+        const label = accept ? '采纳建议' : '保留原文';
+        const empty = !content.textContent.trim();
+        if (empty) content.textContent = accept ? '删除' : '不添加';
+        const described = empty ? (accept ? r.exact : s.replacement) : '';
+        return makeEl('span', {
+          className: accept ? 'cm-pmd-ins' : 'cm-pmd-del', role: 'button', tabindex: '0',
+          'data-action': action, 'data-suggestion-id': s.id, 'data-diff-layout': 'inline',
+          'aria-label': `${label} ${content.textContent} ${described}`.trim(),
+        }, content);
+      };
+      const createInlineWidget = () => {
+        const changes = diff.sentence && revisionEmphasis(diff.delNodes, diff.insNodes);
+        return makeEl('span', {
+          className: `cm-pmd-replace${diff.sentence ? ' is-sentence' : ''}${isFocused ? ' is-focused' : ''}${diff.rich ? ' is-rich' : ''}`,
+          contentEditable: 'false',
+          'data-suggestion-id': s.id,
+          'data-diff-layout': 'inline',
+          role: 'group',
+          'aria-label': '修订建议',
+        }, createSide('reject', diff.delNodes, changes?.[0]), createSide('accept', diff.insNodes, changes?.[1]));
+      };
 
       if (diff.pmFrom < diff.pmTo && diff.pmTo <= docSize) {
         const hiddenCls = coversEntireCodeSpan(doc, diff.pmFrom, diff.pmTo) ? 'pm-pmd-replaced-hidden pm-pmd-replaced-hidden-code' : 'pm-pmd-replaced-hidden';
@@ -408,6 +487,15 @@ function buildSuggestionsDecorations(state, pluginState) {
     const isEmptyDelete = normalizedRepl.trim() === '';
     const blockNodes = isEmptyDelete ? [] : parseStackedFragmentCached(normalizedRepl);
 
+    const changes = stackedEmphasis(doc, r, blockNodes);
+    for (const [from, to] of changes?.[0] ?? []) {
+      decos.push(Decoration.inline(from, to, { class: 'pm-pmd-emphasis' }));
+    }
+    const preview = () => {
+      const content = renderPmJsonToDom(schema, blockNodes, document, { isBlock: true });
+      if (changes?.[1].length) emphasizeText(content, changes[1]);
+      return content;
+    };
     const createStackedWidget = () => makeEl(inList ? 'li' : 'div', {
       className: `pm-pmd-stack-ins${inList ? ' pm-pmd-stack-ins-in-list' : ''}${isFocused ? ' is-focused' : ''}${isEmptyDelete ? ' is-empty-delete' : ''}`,
       contentEditable: 'false',
@@ -415,13 +503,14 @@ function buildSuggestionsDecorations(state, pluginState) {
       'data-action': 'accept',
       'data-diff-layout': 'stacked',
       role: 'button',
-      'aria-label': isEmptyDelete ? '采纳删除建议' : '采纳建议',
+      tabindex: '0',
+      'aria-label': isEmptyDelete ? `采纳删除建议 ${r.exact || r.rawExact}` : `采纳建议 ${normalizedRepl}`,
     }, isEmptyDelete
       ? makeEl('span', { className: 'pm-pmd-empty-delete-label', textContent: '删除上述内容' })
-      : renderPmJsonToDom(schema, blockNodes, document, { isBlock: true }));
+      : preview());
 
     if (widgetPos >= 0 && widgetPos <= docSize) {
-      const contentHash = hashString(`${normalizedRepl}\0${s.reason ?? ''}`);
+      const contentHash = hashString(`${normalizedRepl}\0${s.reason ?? ''}\0${JSON.stringify(changes?.[1])}`);
       decos.push(Decoration.widget(widgetPos, createStackedWidget, {
         side: -1,
         ignoreSelection: true,
@@ -526,7 +615,7 @@ function tryIncrementalMapSuggestions(prev, tr, oldDoc, newDoc) {
   if (!oldDoc || !newDoc || oldDoc.childCount !== newDoc.childCount) return null;
   let hasActive = false;
   for (const s of prev.suggestions) {
-    if (!isActiveSuggestion(s)) continue;
+    if (!isActiveSuggestion(s) || s.deferred) continue;
     hasActive = true;
     if (!s.pmResolved) return null;
     const startIdx = s.pmResolved.startBlockIndex;
@@ -620,6 +709,26 @@ export function createAiSuggestionsPlugin(callbacks = {}) {
         if (pickEl && !pickEl.classList.contains('pm-pmd-stack-del')) event.stopPropagation();
       };
 
+      const pick = (el) => {
+        const s = findS(el.dataset.suggestionId);
+        if (!s) return;
+        callbacks.onLeaveSuggestion?.(s);
+        if (el.dataset.action === 'accept') callbacks.onAcceptSuggestion?.(s.id);
+        else if (el.dataset.action === 'reject') callbacks.onRejectSuggestion?.(s.id);
+        if (!currentView.isDestroyed) currentView.focus();
+      };
+
+      // Intercept before ProseMirror treats Enter, Space or Tab as document edits.
+      const onKeyDown = (event) => {
+        if (!event.target?.matches?.('[data-suggestion-id][data-action]') ||
+            event.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey) return;
+        if (event.key === 'Tab') { event.stopPropagation(); return; }
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) pick(event.target);
+      };
+
       const onClick = (event) => {
         const flagBadge = event.target?.closest?.('.cm-pmd-flag-badge[data-suggestion-id]');
         if (flagBadge) { event.preventDefault(); event.stopPropagation(); callbacks.onToggleFlag?.(flagBadge.dataset.suggestionId); return; }
@@ -632,21 +741,16 @@ export function createAiSuggestionsPlugin(callbacks = {}) {
           const blocked = isDragOrTextSelection(pointerDown, event, isWidget ? true : currentView.state.selection.empty);
           pointerDown = null;
           if (blocked) { if (isWidget) event.stopPropagation(); return; }
-          const id = pickEl.dataset.suggestionId;
-          const s = findS(id);
-          if (!s) return;
           event.preventDefault();
           if (isWidget) event.stopPropagation();
-          callbacks.onLeaveSuggestion?.(s);
-          if (pickEl.dataset.action === 'accept') callbacks.onAcceptSuggestion?.(id);
-          else if (pickEl.dataset.action === 'reject') callbacks.onRejectSuggestion?.(id);
-          if (!currentView.isDestroyed) currentView.focus();
+          pick(pickEl);
           return;
         }
         const noteEl = event.target?.closest?.('.pm-note-target[data-note-id]');
         if (noteEl) callbacks.onClickNoteTarget?.(noteEl.dataset.noteId);
       };
 
+      dom?.addEventListener?.('keydown', onKeyDown, true);
       dom?.addEventListener?.('mouseover', onMouseOver);
       dom?.addEventListener?.('mouseout', onMouseOut);
       dom?.addEventListener?.('mousedown', onMouseDown);
@@ -655,6 +759,7 @@ export function createAiSuggestionsPlugin(callbacks = {}) {
       return {
         update(nextView) { currentView = nextView; },
         destroy() {
+          dom?.removeEventListener?.('keydown', onKeyDown, true);
           dom?.removeEventListener?.('mouseover', onMouseOver);
           dom?.removeEventListener?.('mouseout', onMouseOut);
           dom?.removeEventListener?.('mousedown', onMouseDown);
@@ -705,7 +810,7 @@ export function createAiSuggestionsPlugin(callbacks = {}) {
           needResolveSuggestions = true;
         }
 
-        if (needResolveSuggestions) suggestions = resolveSuggestionsInDoc(newState.doc, suggestions);
+        if (needResolveSuggestions) suggestions = resolveSuggestionsInDoc(newState.doc, suggestions, meta?.inputRange, prev.suggestions);
         if (needResolveNotes && meta?.rawNotes === undefined && meta?.notesTargets === undefined) {
           notesTargets = notesTargets.map((nt) => ({ id: nt.id, pmFrom: tr.mapping.map(nt.pmFrom, 1), pmTo: tr.mapping.map(nt.pmTo, -1) })).filter((nt) => nt.pmTo > nt.pmFrom);
         }
@@ -715,7 +820,7 @@ export function createAiSuggestionsPlugin(callbacks = {}) {
           flashRange = t > f ? { pmFrom: f, pmTo: t } : null;
         }
 
-        const pendingCount = suggestions.filter((s) => s.kind === 'replace' && s.status === 'pending' && s.pmResolved).length;
+        const pendingCount = batchReplaces(suggestions).length;
         activeIndex = pendingCount === 0 ? 0 : ((activeIndex % pendingCount) + pendingCount) % pendingCount;
         const nextState = { suggestions, activeIndex, notesTargets, flashRange };
         const hasAnyDecoInput = suggestions.some(isActiveSuggestion) || notesTargets.length > 0 || Boolean(flashRange);
@@ -745,20 +850,20 @@ export function createAiSuggestionsPlugin(callbacks = {}) {
 export function getPendingReplaceList(state) {
   const st = suggestionsPluginKey.getState(state);
   if (!st) return { list: [], activeIndex: 0 };
-  const list = st.suggestions.filter((s) => s.kind === 'replace' && s.status === 'pending' && s.pmResolved);
+  const list = batchReplaces(st.suggestions);
   return { list, activeIndex: Math.min(st.activeIndex, Math.max(0, list.length - 1)) };
 }
 
 export function getSuggestionResolutionSummary(state) {
   const list = suggestionsPluginKey.getState(state)?.suggestions ?? [];
-  const resolvedReplaceIds = [];
+  const resolvedReplaceIds = batchReplaces(list).map((s) => s.id);
   const unmappedReplaceIds = [];
   const resolvedFlagIds = [];
   const unmappedFlagIds = [];
 
   for (const s of list) {
-    if (!s || s.status === 'stale' || s.resolved?.status === 'stale') continue;
-    if (s.kind === 'replace' && s.status === 'pending') (s.pmResolved ? resolvedReplaceIds : unmappedReplaceIds).push(s.id);
+    if (!s || s.deferred || s.status === 'stale' || s.resolved?.status === 'stale') continue;
+    if (s.kind === 'replace' && s.status === 'pending' && !s.pmResolved) unmappedReplaceIds.push(s.id);
     else if (s.kind === 'flag' && (s.status === 'pending' || s.status === 'checked')) (s.pmResolved ? resolvedFlagIds : unmappedFlagIds).push(s.id);
   }
   return {
@@ -891,7 +996,7 @@ function applyPmReplaceAction(tr, schema, action) {
 export function dispatchAcceptPmSuggestion(view, id) {
   const { state } = view;
   const s = suggestionsPluginKey.getState(state)?.suggestions?.find((i) => i.id === id && i.kind === 'replace' && i.status === 'pending');
-  const resolved = s ? (s.pmResolved ?? resolveAnchorInPm(state.doc, s)) : null;
+  const resolved = s?.pmResolved;
   const action = resolved ? computePmReplaceAction(state.doc, s, resolved) : null;
   if (!action) return false;
 
@@ -911,20 +1016,18 @@ export function dispatchRejectPmSuggestion(view, id) {
   return true;
 }
 
-export function dispatchAcceptAllPmSuggestions(view, ids = null) {
-  const { state } = view;
+function projectBatch(state, ids) {
   const st = suggestionsPluginKey.getState(state);
-  if (!st) return [];
+  if (!st) return null;
   const idFilter = Array.isArray(ids) ? new Set(ids) : null;
-  const candidates = st.suggestions
-    .filter((s) => s.kind === 'replace' && s.status === 'pending' && (!idFilter || idFilter.has(s.id)) && s.pmResolved)
+  const candidates = batchReplaces(st.suggestions)
+    .filter((s) => !idFilter || idFilter.has(s.id))
     .map((s) => ({ s, action: computePmReplaceAction(state.doc, s, s.pmResolved) }))
     .filter((c) => Boolean(c.action))
     .sort((a, b) => b.action.pmFrom - a.action.pmFrom || b.action.pmTo - a.action.pmTo);
-  if (candidates.length === 0) return [];
+  if (candidates.length === 0) return null;
 
-  view.dispatch(closeHistory(view.state.tr));
-  const tr = view.state.tr;
+  const tr = state.tr;
   const acceptedIds = [];
   let lowestFrom = Infinity;
   let lastZeroInsertPos = -1;
@@ -932,15 +1035,53 @@ export function dispatchAcceptAllPmSuggestions(view, ids = null) {
   for (const { s, action } of candidates) {
     if (action.pmTo > lowestFrom) continue;
     if (action.pmFrom === action.pmTo && action.pmFrom === lastZeroInsertPos) continue;
-    applyPmReplaceAction(tr, view.state.schema, action);
+    applyPmReplaceAction(tr, state.schema, action);
     tr.step(new SuggestionStatusStep(s.id, 'accepted', 'pending'));
     acceptedIds.push(s.id);
     lowestFrom = action.pmFrom;
     if (action.pmFrom === action.pmTo) lastZeroInsertPos = action.pmFrom;
   }
-  if (acceptedIds.length === 0) return [];
-  view.dispatch(closeHistory(tr));
-  return acceptedIds;
+  if (acceptedIds.length === 0) return null;
+  return { tr, acceptedIds };
+}
+
+// A projected transaction stays detached from the view and its history.
+export function renderBatchPreview(state, ids, anchorPos) {
+  const batch = projectBatch(state, ids);
+  if (!batch) return null;
+  const { doc, mapping } = batch.tr;
+  const fragment = DOMSerializer.fromSchema(state.schema).serializeFragment(doc.content);
+  // Follow the same character through replacements above it, including
+  // paragraphs merged into one block and edits inside a table cell.
+  const pos = doc.resolve(mapping.map(anchorPos));
+  const block = fragment.childNodes[pos.index(0)];
+  let anchor = () => block;
+  if (block && pos.depth) {
+    let offset = doc.textBetween(pos.start(1), pos.pos, '', '').length;
+    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const text = walker.currentNode;
+      if (offset <= text.length) {
+        anchor = () => {
+          const range = document.createRange();
+          range.setStart(text, offset);
+          range.collapse(true);
+          return range;
+        };
+        break;
+      }
+      offset -= text.length;
+    }
+  }
+  postProcessPreviewDom(fragment, document, { isBlock: true, reading: true });
+  return { fragment, anchor };
+}
+
+export function dispatchAcceptAllPmSuggestions(view, ids = null) {
+  const batch = projectBatch(view.state, ids);
+  if (!batch) return [];
+  view.dispatch(closeHistory(batch.tr));
+  return batch.acceptedIds;
 }
 
 export function dispatchStepPmSuggestion(view, delta, { scrollIntoView = true } = {}) {

@@ -531,3 +531,51 @@ export function resolveAnchor(docRaw, anchor, parsedDoc = null) {
 
   return { status: 'stale', from: null, to: null, tier: 0, confidence: 0 };
 }
+
+// An ordinal may only distinguish copies on the author's original snapshot.
+// Record whether other evidence independently located the selected copy.
+export function captureExactAnchor(raw, from, to, parsed) {
+  const anchor = captureAnchor(raw, from, to, parsed);
+  const hits = findAllIndices(raw, anchor.exact);
+  if (hits.length <= 1) return anchor;
+  const uniqueContext = findAllIndices(raw, anchor.prefix + anchor.exact + anchor.suffix).length === 1;
+  const snapshotOnly = !uniqueContext && resolveExactAnchor(raw, anchor, parsed).from !== from;
+  return {
+    ...anchor, occurrences: hits.length, originalFrom: from, originalSha: docShaOf(raw, parsed),
+    uniqueContext, snapshotOnly,
+  };
+}
+
+// Fuzzy matching can help locate a comment, but never authorize replacing
+// different bytes. Repeated quotes require a unique context, block or heading.
+export function resolveExactAnchor(raw, anchor, parsed = parseDocument(raw)) {
+  const stale = { status: 'stale', from: null, to: null, tier: 0, confidence: 0 };
+  if (typeof anchor?.exact !== 'string') return stale;
+  const { exact, prefix = '', suffix = '' } = anchor;
+  const blockAt = (pos) => parsed.blocks.find((b) => pos >= b.from && pos < b.to);
+  const sameBlock = (pos) => Boolean(anchor.blockHash) && blockAt(pos)?.blockHash === anchor.blockHash;
+  const hits = findAllIndices(raw, exact);
+  const resolved = (from) => ({
+    ...(hits.length > 1 ? { nth: hits.indexOf(from), occurrences: hits.length } : {}),
+    status: 'resolved', from, to: from + exact.length, tier: sameBlock(from) ? 1 : 2, confidence: 1,
+  });
+  // An ordinal is authoritative only on the snapshot that supplied it.
+  if (anchor.originalSha && anchor.originalSha === docShaOf(raw, parsed) && hits.includes(anchor.originalFrom)) {
+    return resolved(anchor.originalFrom);
+  }
+  if (anchor.snapshotOnly) return stale;
+  if (hits.length === 1 && !anchor.occurrences) return resolved(hits[0]);
+  if (exact && !hits.length) return stale;
+  const contextual = findAllIndices(raw, prefix + exact + suffix).map((pos) => pos + prefix.length);
+  if (contextual.length === 1 && (!anchor.occurrences || anchor.uniqueContext)) return resolved(contextual[0]);
+  // If one duplicate disappeared, the last remaining occurrence is not
+  // necessarily the one originally selected by nth or an explicit offset.
+  if (!exact || hits.length < anchor.occurrences) return stale;
+  const candidates = contextual.length ? contextual : hits;
+  const matchingBlocks = candidates.filter(sameBlock);
+  if (matchingBlocks.length === 1) return resolved(matchingBlocks[0]);
+  if (!anchor.headingPath?.length) return stale;
+  const matchingHeadings = (matchingBlocks.length ? matchingBlocks : candidates)
+    .filter((pos) => headingPathsEqual(blockAt(pos)?.headingPath, anchor.headingPath));
+  return matchingHeadings.length === 1 ? resolved(matchingHeadings[0]) : stale;
+}

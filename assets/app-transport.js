@@ -104,12 +104,23 @@
       subscribe: (handlers = {}) => {
         if (typeof EventSource === 'undefined') return () => {};
         const es = new EventSource('/api/events');
+        let connectedOnce = false;
         const names = ['connected', 'file_changed', 'suggestions_updated', 'tasks_updated', 'lease_updated', 'notes_updated'];
         for (const ev of names) {
           es.addEventListener(ev, (msg) => {
             let data = {};
             try { data = msg.data ? JSON.parse(msg.data) : {}; } catch { data = {}; }
             handlers[ev]?.(data);
+            // SSE has no replay log. Re-read sidecars even when Markdown did not change.
+            if (ev === 'connected') {
+              if (connectedOnce) {
+                handlers.lease_updated?.({});
+                handlers.tasks_updated?.({});
+                handlers.notes_updated?.({});
+                handlers.suggestions_updated?.({});
+              }
+              connectedOnce = true;
+            }
           });
         }
         es.onerror = () => { handlers.error?.(); };
@@ -145,6 +156,7 @@
 
     return {
       mode: 'sidebar',
+      canWake: typeof review.wake === 'function',
       send,
       open: (body) => send('open', body),
       sync: (body) => send('sync', body),

@@ -335,3 +335,45 @@ export function createDocImageExtension({
     },
   });
 }
+
+// A mixed paragraph needs an inline atom so ordinary text escaping never
+// turns image syntax into literal brackets after an adjacent edit.
+export function createInlineImageExtension(resolveImageUrl) {
+  return Node.create({
+    name: 'inlineImage',
+    inline: true,
+    group: 'inline',
+    atom: true,
+    priority: 110,
+    addAttributes() {
+      return { src: { default: '' }, alt: { default: '' }, title: { default: '' } };
+    },
+    parseHTML() {
+      return [{
+        tag: 'img[data-inline-image]',
+        getAttrs: el => ({ src: el.getAttribute('data-src') || el.getAttribute('src') || '' }),
+      }];
+    },
+    renderHTML({ node }) {
+      const { src, alt, title } = node.attrs;
+      return ['img', { 'data-inline-image': '', 'data-src': src, alt, title }];
+    },
+    addNodeView() {
+      return ({ node }) => {
+        const img = document.createElement('img');
+        const { src, alt, title } = node.attrs;
+        img.alt = alt;
+        img.title = title;
+        img.loading = 'lazy';
+        img.dataset.inlineImage = '';
+        if (/^(?:https?:|data:|blob:)/i.test(src)) img.src = src;
+        else if (src && resolveImageUrl) {
+          Promise.resolve(resolveImageUrl(src)).then(url => {
+            if (url) img.src = url;
+          }).catch(() => { /* Leave alt text visible for unavailable assets. */ });
+        }
+        return { dom: img };
+      };
+    },
+  });
+}

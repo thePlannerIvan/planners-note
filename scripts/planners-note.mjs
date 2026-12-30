@@ -88,7 +88,7 @@ Requires at least one of --file <json>, --json-stdin, or --dismiss <flag-id> (fa
 Write-time resolution is strict and deterministic (zero stale written on push): valid items commit atomically with inline resolved status (omitting historical suggestions[]), while rejected items return candidate diagnostics (line, nth, context).
 Exit codes: 0 (all ok), 3 (partial commit), 1 (total reject or invalid payload), 2 (CLI argument error).
 
-Expected canonical JSON shape (top-level array [...] or { "suggestions"?: [...], "dismiss"?: ["flag-id"] }):
+Expected canonical JSON shape (top-level array [...] or { "suggestions"?: [...], "dismiss"?: [...], "unresolved"?: [...] }):
   {
     "suggestions": [
       {
@@ -115,10 +115,18 @@ Expected canonical JSON shape (top-level array [...] or { "suggestions"?: [...],
     ],
     "dismiss": ["flag-id"]
   }
+
+For a claimed flag_verify task, use the task id and each item's suggestion_id as flag_id:
+  Verified: { "dismiss": [{ "task_id": "t", "flag_id": "a", "reason": "Evidence" }] }
+  Unresolved: { "unresolved": [{ "task_id": "t", "flag_id": "b", "reason": "Missing data" }] }
+  Revision: submit { "task_id": "t", "flag_id": "c", "exact": "old", "replacement": "new" } in suggestions.
+  Once that item's added[].resolved.status is resolved, send a separate dismiss entry with its revision_id set to added[].id.
+  Retry the same revision to reuse its id. Check flag_results before completing the task.
 `,
   tasks: `Usage: planners-note tasks <doc.md|review-surface.json> [--all] [--status <pending|claimed|completed|cancelled>] [--take [--session <id>]] [--claim <id>] [--release <id>] [--cancel <id>] [--complete <id>] [--summary <text>]
 
 List active (pending/claimed) tasks by default (use --all for completed/cancelled history or --status <status> for a single status), atomically claim (--take [--session <id>] or --claim <id>), release/cancel stuck tasks (--release <id> / --cancel <id>), or finish (--complete <id>) tasks in unified sidecar queue.json (notes / flag_verify).
+--complete <id> --session <id> checks the current owner so a late result cannot complete a reassigned task.
 --take automatically adopts offline unbound tasks (session_id: null) for the active session and locks linked notes (note_locked) until --complete transitions them to handled.
 --release <id> unlocks a claimed task back to pending (clearing claimed_at) for editing or re-pickup; --cancel <id> cancels a pending/claimed task and reverts linked submitted notes back to draft.
 To dismiss flag items, use the single canonical path: planners-note suggest <doc.md> --dismiss <flag-id>.
@@ -344,6 +352,7 @@ async function cmdTasks(args) {
   else if (opts.complete) {
     out = await completeTask(docPath, {
       task_id: opts.complete,
+      session_id: opts.session || null,
       summary: opts.summary ?? null,
     });
   } else out = await listTasks(docPath, { status: opts.status ?? null, includeAll: Boolean(opts.all) });

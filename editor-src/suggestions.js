@@ -36,6 +36,18 @@ function sugLruSet(map, key, val, max = SUGGESTION_LRU_MAX) {
   return val;
 }
 
+// PM offsets count UTF-16 units. Only trim shared text at boundaries
+// which are also valid grapheme boundaries on both sides.
+function wholeGraphemeEdges(a, b, prefix, suffix) {
+  if (!graphemes) return { prefix: 0, suffix: 0 };
+  const left = graphemes.segment(a);
+  const right = graphemes.segment(b);
+  const splits = (segments, offset) => (segments.containing(offset)?.index ?? offset) !== offset;
+  while (prefix && (splits(left, prefix) || splits(right, prefix))) prefix--;
+  while (suffix && (splits(left, a.length - suffix) || splits(right, b.length - suffix))) suffix--;
+  return { prefix, suffix };
+}
+
 export function spanHunk(before, after) {
   const a = String(before ?? '');
   const b = String(after ?? '');
@@ -51,6 +63,7 @@ export function spanHunk(before, after) {
   ) {
     suffix += 1;
   }
+  ({ prefix, suffix } = wholeGraphemeEdges(a, b, prefix, suffix));
   return {
     prefix,
     del: a.slice(prefix, a.length - suffix),
@@ -65,6 +78,13 @@ function overlapsAny(start, end, otherRanges) {
     if (r.from === r.to) return r.from > start && r.from < end;
     return start < r.to && r.from < end;
   });
+}
+
+// Only borrow a single code unit when it is also a complete grapheme.
+// Otherwise leave the neighbouring text untouched and use the action label.
+const graphemes = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+function canBorrowChar(text, index) {
+  return text[index] !== '\n' && graphemes?.segment(text).containing(index)?.segment.length === 1;
 }
 
 /**
@@ -98,7 +118,7 @@ export function computeSuggestionDisplay(docText, rangeFrom, rangeTo, replacemen
   const isPureSpaceDel = del.length > 0 && ins.length === 0 && del.trim() === '';
   const candidates = [];
 
-  if (isPureSpaceDel && hunkFrom > 0 && hunkTo < doc.length && doc[hunkFrom - 1] !== '\n' && doc[hunkTo] !== '\n') {
+  if (isPureSpaceDel && hunkFrom > 0 && hunkTo < doc.length && canBorrowChar(doc, hunkFrom - 1) && canBorrowChar(doc, hunkTo)) {
     candidates.push({
       from: hunkFrom - 1,
       to: hunkTo + 1,
@@ -106,7 +126,7 @@ export function computeSuggestionDisplay(docText, rangeFrom, rangeTo, replacemen
       insText: doc[hunkFrom - 1] + doc[hunkTo],
     });
   }
-  if (hunkFrom > 0 && doc[hunkFrom - 1] !== '\n') {
+  if (hunkFrom > 0 && canBorrowChar(doc, hunkFrom - 1)) {
     candidates.push({
       from: hunkFrom - 1,
       to: hunkTo,
@@ -114,7 +134,7 @@ export function computeSuggestionDisplay(docText, rangeFrom, rangeTo, replacemen
       insText: doc[hunkFrom - 1] + ins,
     });
   }
-  if (hunkTo < doc.length && doc[hunkTo] !== '\n') {
+  if (hunkTo < doc.length && canBorrowChar(doc, hunkTo)) {
     candidates.push({
       from: hunkFrom,
       to: hunkTo + 1,
@@ -123,6 +143,9 @@ export function computeSuggestionDisplay(docText, rangeFrom, rangeTo, replacemen
     });
   }
 
+  // Prefer a character the author actually submitted over an unrelated neighbour.
+  const outside = c => Number(c.from < safeFrom || c.to > safeTo);
+  candidates.sort((a, b) => outside(a) - outside(b));
   for (const cand of candidates) {
     if (!overlapsAny(cand.from, cand.to, otherRanges)) {
       return {
@@ -428,7 +451,7 @@ function normalizeMarkJson(mark) {
   return attrs ? { type, attrs } : { type };
 }
 
-function canonicalMarksKey(marks) {
+export function canonicalMarksKey(marks) {
   if (!Array.isArray(marks) || marks.length === 0) return '';
   return marks
     .map((m) => {
@@ -504,6 +527,18 @@ function atomsEqual(a, b) {
   return Boolean(a && b && a.type === b.type && a.ch === b.ch && a.marksKey === b.marksKey);
 }
 
+function hasSeparateMarkChanges(before, after) {
+  const a = pmInlineJsonToAtoms(before);
+  const b = pmInlineJsonToAtoms(after);
+  let seen = false, gap = false;
+  for (let i = 0; i < a.length; i++) {
+    if (atomsEqual(a[i], b[i])) gap = seen;
+    else if (gap) return true;
+    else seen = true;
+  }
+  return false;
+}
+
 function atomAtomicMarkKey(atom) {
   if (!atom?.marks?.length) return '';
   const parts = [];
@@ -559,6 +594,40 @@ function extractSingleCharAtom(pmDoc, pmResolved, charIdx) {
  */
 export function computeRichInlineDiff(pmDoc, pmResolved, classification, siblings = []) {
   const r = pmResolved;
+  // Compare whole sentences vertically without turning an inline edit into a block edit.
+  const sentence = /\S(?:[。！？]|[.!?](?=\s|$|[”’"')]))/u.test(r.exact);
+  // A text-only alignment would silently discard inline image destinations.
+  // Present both source fragments without loading unaccepted image URLs.
+  const { inlineRawExact: before, inlineReplacement: after } = classification ?? {};
+  if (!classification?.isCodeContext && [before, after].some(value =>
+    value?.includes('![') && parseInlineMarkdownToPmNodes(value).some(n => n.type === 'inlineImage')
+  )) {
+    return {
+      pmFrom: r.pmFrom, pmTo: r.pmTo,
+      charFrom: r.charFrom, charTo: r.charTo,
+      hunkCharFrom: r.charFrom, hunkCharTo: r.charTo,
+      delNodes: before ? [{ type: 'text', text: before }] : [],
+      insNodes: after ? [{ type: 'text', text: after }] : [],
+      borrowed: false, rich: false, sentence,
+    };
+  }
+  if (sentence && !classification?.isCodeContext && classification?.inlineReplacement) {
+    const insNodes = parseInlineMarkdownToPmNodes(classification.inlineReplacement);
+    // Preserve local narrowing for one changed mark. Separated changes
+    // need the full sentence so the unchanged words between stay legible.
+    const sameText = insNodes.map(node => node.text).join('') === r.exact;
+    const delNodes = pmDoc ? atomsToPmInlineJson(extractPmRangeAtoms(pmDoc, r.pmFrom, r.pmTo))
+      : parseInlineMarkdownToPmNodes(classification.inlineRawExact);
+    if (!sameText || hasSeparateMarkChanges(delNodes, insNodes)) {
+      return {
+        pmFrom: r.pmFrom, pmTo: r.pmTo,
+        charFrom: r.charFrom, charTo: r.charTo,
+        hunkCharFrom: r.charFrom, hunkCharTo: r.charTo,
+        delNodes, insNodes,
+        borrowed: false, rich: classification.hasRichSyntax, sentence: true,
+      };
+    }
+  }
   if (!classification?.hasRichSyntax || classification?.isCodeContext) {
     const disp = computeSuggestionDisplay(
       r.blockText,
@@ -624,6 +693,9 @@ export function computeRichInlineDiff(pmDoc, pmResolved, classification, sibling
     suffix -= 1;
   }
 
+  ({ prefix, suffix } = wholeGraphemeEdges(
+    origAtoms.map(a => a.ch).join(''), replAtoms.map(a => a.ch).join(''), prefix, suffix,
+  ));
   let delAtoms = origAtoms.slice(prefix, origAtoms.length - suffix);
   let insAtoms = replAtoms.slice(prefix, replAtoms.length - suffix);
   const hunkCharFrom = r.charFrom + prefix;
@@ -652,7 +724,7 @@ export function computeRichInlineDiff(pmDoc, pmResolved, classification, sibling
   // Borrow adjacent character for pure formatted deletion or pure formatted insertion
   if (delAtoms.length === 0 || insAtoms.length === 0) {
     const candidates = [];
-    if (hunkCharFrom > 0 && r.blockText[hunkCharFrom - 1] !== '\n') {
+    if (hunkCharFrom > 0 && canBorrowChar(r.blockText, hunkCharFrom - 1)) {
       const leftAtom = extractSingleCharAtom(pmDoc, r, hunkCharFrom - 1);
       if (leftAtom) {
         candidates.push({
@@ -663,7 +735,7 @@ export function computeRichInlineDiff(pmDoc, pmResolved, classification, sibling
         });
       }
     }
-    if (hunkCharTo < r.blockText.length && r.blockText[hunkCharTo] !== '\n') {
+    if (hunkCharTo < r.blockText.length && canBorrowChar(r.blockText, hunkCharTo)) {
       const rightAtom = extractSingleCharAtom(pmDoc, r, hunkCharTo);
       if (rightAtom) {
         candidates.push({

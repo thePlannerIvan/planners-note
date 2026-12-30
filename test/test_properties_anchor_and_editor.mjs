@@ -594,7 +594,7 @@ test('property (CE-2 / P13): arbitrary overlapping suggestion sets maintain stri
 
       const accepted = dispatchAcceptAllPmSuggestions(h.view);
       assert.equal(accepted.length, summary.resolvedReplaceIds.length);
-      assert.equal(h.undoOnce(), true);
+      assert.equal(h.undoOnce(), accepted.length > 0);
       assert.equal(h.serialize(), md);
     },
     { name: 'CE2-P13-overlap-and-partition', runs: 50 },

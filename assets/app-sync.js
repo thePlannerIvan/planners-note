@@ -16,6 +16,7 @@
     getTransport,
     getDocMeta,
     getBindToken,
+    isSuperseded,
     withAuth,
     applyLeaseState,
     onIncomingSuggestions,
@@ -81,6 +82,7 @@
 
     function hideBaselineConflictBanner() {
       pendingBaselineConflict = null;
+      ui.saveState?.('saved');
       const banner = $('#syncConflictBanner');
       if (!banner) return;
       banner.hidden = true;
@@ -100,13 +102,15 @@
 
     function showBaselineConflictBanner(receipt) {
       pendingBaselineConflict = receipt;
+      ui.saveState?.('failed');
       const banner = $('#syncConflictBanner');
       if (!banner) return;
+      const changed = receipt.code === 'review_changed';
       const editorSummaryText = formatConflictSummaryPart('当前编辑', receipt?.editor_summary, getEditor?.()?.getContent?.() ?? '');
       const diskSummaryText = formatConflictSummaryPart('磁盘版本', receipt?.disk_summary, receipt?.disk_content ?? '');
       banner.replaceChildren(
         h('div', { className: 'sync-conflict-copy' },
-          h('span', { text: '外部文档已发生较大变更，未找到同步基线；为防误覆盖已暂停自动写入。' }),
+          h('span', { text: changed ? receipt.error : '外部文档已发生较大变更，未找到同步基线；为防误覆盖已暂停自动写入。' }),
           h('span', { className: 'sync-conflict-summary', text: `${editorSummaryText} · ${diskSummaryText}` }),
         ),
         h('div', { className: 'sync-conflict-actions' },
@@ -118,7 +122,7 @@
             type: 'button', id: 'conflictReloadBtn', className: 'bridge-reload sync-conflict-btn',
             text: '重新加载磁盘', onClick: () => { void resolveBaselineConflict('reload'); },
           }),
-          h('button', {
+          !changed && h('button', {
             type: 'button', id: 'conflictOverwriteBtn', className: 'bridge-reload sync-conflict-btn is-danger',
             text: '覆盖磁盘', onClick: () => { void resolveBaselineConflict('overwrite'); },
           }),
@@ -130,7 +134,7 @@
     async function resolveBaselineConflict(action) {
       const editor = getEditor?.();
       const transport = getTransport?.();
-      if (!pendingBaselineConflict || resolvingBaselineConflict || !editor || !transport) return false;
+      if (isSuperseded?.() || !pendingBaselineConflict || resolvingBaselineConflict || !editor || !transport) return false;
       resolvingBaselineConflict = true;
       const conflict = pendingBaselineConflict;
       const overwriteBtn = $('#conflictOverwriteBtn');
@@ -222,15 +226,17 @@
         return false;
       } finally {
         resolvingBaselineConflict = false;
-        if (overwriteBtn) overwriteBtn.disabled = false;
-        if (reloadBtn) reloadBtn.disabled = false;
-        if (compareBtn) compareBtn.disabled = false;
+        if (overwriteBtn) overwriteBtn.disabled = Boolean(isSuperseded?.());
+        if (reloadBtn) reloadBtn.disabled = Boolean(isSuperseded?.());
+        if (compareBtn) compareBtn.disabled = Boolean(isSuperseded?.());
       }
     }
 
     async function syncViaTransport(body) {
       const receipt = await getTransport().sync(withAuth(body));
-      if (!receipt?.ok && receipt?.code === 'baseline_missing') {
+      if (receipt?.code === 'session_superseded') {
+        applyLeaseState({ status: 'superseded', taken_by: receipt.details?.taken_by });
+      } else if (!receipt?.ok && ['baseline_missing', 'review_changed'].includes(receipt?.code)) {
         showBaselineConflictBanner(receipt);
       } else if (receipt?.ok && pendingBaselineConflict) {
         hideBaselineConflictBanner();
@@ -269,17 +275,23 @@
         const restoreBtn = h('button', {
           type: 'button',
           className: 'history-restore',
-          text: '恢复此版本',
+          text: '恢复此版本', disabled: Boolean(isSuperseded?.()),
           onClick: async () => {
             restoreBtn.disabled = true;
-            await flushSaves();
-            const r = await getTransport().restore(withAuth({ id: v.id }));
+            const saved = await flushSavesSafe();
+            if (isSuperseded?.() || !saved.ok || saved.deferred || hasPendingConflict()) {
+              restoreBtn.disabled = Boolean(isSuperseded?.());
+              if (!restoreBtn.disabled) status('当前修改尚未保存，暂时无法恢复旧版本', true);
+              return;
+            }
+            const r = await getTransport().restore(withAuth({ id: v.id })).catch(() => null);
             if (r?.ok) {
               getEditor?.()?.applyRemoteContent(r.content, r.sha256);
               panel.hidden = true;
               status('已恢复旧版本', false, { toast: true });
             } else {
-              restoreBtn.disabled = false;
+              if (r?.code === 'session_superseded') applyLeaseState({ status: 'superseded', taken_by: r.details?.taken_by });
+              restoreBtn.disabled = Boolean(isSuperseded?.());
               status(`恢复失败 · ${r?.error ?? '未知错误'}`, true);
             }
           },

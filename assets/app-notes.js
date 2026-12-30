@@ -30,6 +30,7 @@
     let lastNotesTargetsSig = null;
     let pendingDraft = null;
     let savingDraftPromise = null;
+    let submitting = false;
     let editingNote = null;
     let committingEditPromise = null;
     let isRenderingNotes = false;
@@ -68,7 +69,7 @@
       const count = drafts.length + (pendingDraft?.text?.trim() ? 1 : 0);
       foot.hidden = count === 0;
       submitBtn.hidden = count === 0;
-      submitBtn.disabled = superseded || count === 0;
+      submitBtn.disabled = superseded || submitting || count === 0;
       submitBtn.textContent = count > 0 ? `提交模型 (${count})` : '提交模型';
     }
 
@@ -279,14 +280,16 @@
         return { ok: true, changed: false };
       }
       committingEditPromise = (async () => {
-        await flushSaves();
-        const res = await getTransport().noteUpdate(withAuth({ id: note.id, text: nextText }));
+        const saved = await flushSaves();
+        const res = saved?.ok === false ? saved : await getTransport().noteUpdate(withAuth({ id: note.id, text: nextText }))
+          .catch(err => ({ ok: false, error: err.message }));
         if (!res?.ok) {
           if (res?.code === 'session_superseded') {
             applyLeaseState({ status: 'superseded', taken_by: res.details?.taken_by });
           } else if (res?.code === 'note_locked') {
             await refreshTasksStateAfterLock();
           }
+          if (!editingNote && isNoteEditable(note)) editingNote = current;
           status(`更新批注失败 · ${res?.error ?? '未知错误'}`, true);
           renderNotes();
           return { ok: false, code: res?.code, error: res?.error ?? '未知错误' };
@@ -526,6 +529,19 @@
       }, head, bodyEl, recoveryBar);
     }
 
+    function cancelDraft() {
+      const scope = pendingDraft?.scope;
+      pendingDraft = null;
+      renderNotes();
+      const layout = getLayout?.();
+      if (scope === 'doc' && layout?.notesOpen()) {
+        $('#notesOverallDoc')?.focus();
+        return;
+      }
+      if (layout?.isTocOverlay() && layout.notesOpen()) layout.toggle('notes');
+      getEditor()?.focusWritingArea();
+    }
+
     function renderNotes() {
       const list = $('#notesList');
       if (!list) return;
@@ -542,7 +558,7 @@
 
       const nextNotesSig = JSON.stringify([
         superseded ? 1 : 0,
-        pendingDraft ? [pendingDraft.scope, pendingDraft.anchor?.exact ?? ''] : null,
+        pendingDraft ? [pendingDraft.scope, pendingDraft.anchor?.exact ?? '', Boolean(savingDraftPromise)] : null,
         editingNote ? editingNote.id : null,
         recoveryOpenNoteId,
         [...recoveringTaskIds].sort(),
@@ -574,6 +590,7 @@
                 rows: 1,
                 placeholder: '写下批注（⌘↵ 提交）…',
                 value: pendingDraft.text || '',
+                readOnly: superseded || Boolean(savingDraftPromise),
                 onInput: () => {
                   pendingDraft.text = ta.value;
                   autoGrowTextarea(ta);
@@ -583,15 +600,14 @@
                   if (!isRenderingNotes && (pendingDraft?.text || '').trim()) void savePendingDraft();
                 },
                 onKeydown: (e) => {
-                  if (e.isComposing || e.keyCode === 229) return;
+                  if (e.isComposing || e.keyCode === 229 || savingDraftPromise) return;
                   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                     e.preventDefault();
                     void submitNotes();
                   } else if (e.key === 'Escape' && !(ta.value || '').trim()) {
                     e.preventDefault();
-                    pendingDraft = null;
-                    renderNotes();
-                    getEditor?.()?.view?.focus?.();
+                    e.stopPropagation();
+                    cancelDraft();
                   }
                 },
               });
@@ -609,7 +625,8 @@
                       type: 'button', className: 'pm-icon-btn is-danger note-discard-btn', title: '取消批注', 'aria-label': '取消批注',
                       html: ICON.cross,
                       onMousedown: (e) => { e.preventDefault(); },
-                      onClick: () => { pendingDraft = null; renderNotes(); getEditor?.()?.view?.focus?.(); },
+                      disabled: Boolean(savingDraftPromise),
+                      onClick: cancelDraft,
                     }),
                   ),
                 ),
@@ -687,43 +704,47 @@
 
     async function savePendingDraft() {
       if (savingDraftPromise) return savingDraftPromise;
-      if (!pendingDraft) return;
-      const text = (pendingDraft.text || '').trim();
+      if (!pendingDraft) return true;
       const draft = pendingDraft;
-      pendingDraft = null;
+      const text = draft.text.trim();
       if (!text) {
+        pendingDraft = null;
         renderNotes();
-        return;
+        return true;
       }
       savingDraftPromise = (async () => {
-        await flushSaves();
-        const res = await getTransport().addNote(withAuth({
+        const saved = await flushSaves();
+        const res = saved?.ok === false ? saved : await getTransport().addNote(withAuth({
           text,
           scope: draft.scope,
+          draft_key: draft.key,
           ...(draft.anchor ? { anchor: draft.anchor } : {}),
-        }));
-        if (res?.ok) {
-          notesState = res.notes ?? notesState;
-        } else {
+        })).catch(err => ({ ok: false, error: err.message }));
+        if (!res?.ok) {
+          if (res?.code === 'session_superseded') applyLeaseState({ status: 'superseded', taken_by: res.details?.taken_by });
           status(`批注保存失败 · ${res?.error ?? '未知错误'}`, true);
+          return false;
         }
-        renderNotes();
+        pendingDraft = null;
+        notesState = res.notes ?? notesState;
+        return true;
       })();
       try {
-        await savingDraftPromise;
+        renderNotes();
+        return await savingDraftPromise;
       } finally {
         savingDraftPromise = null;
+        renderNotes();
       }
     }
 
     async function startNoteDraft({ scope = 'fragment', anchor = null } = {}) {
-      if (editingNote) {
-        await commitEditingNote();
-      }
-      if (pendingDraft) {
-        await savePendingDraft();
-      }
-      pendingDraft = { scope, anchor, text: '' };
+      if (isSuperseded?.()) return;
+      if (editingNote && !(await commitEditingNote()).ok) return;
+      if (pendingDraft && !await savePendingDraft()) return;
+      // Keep the same key if the write succeeded but its receipt was lost.
+      const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+      pendingDraft = { scope, anchor, text: '', key };
       const layout = getLayout?.();
       if (layout) {
         if (typeof layout.openAuto === 'function') layout.openAuto('notes');
@@ -926,24 +947,37 @@
         status('当前会话已被接管，已禁止提交', true);
         return;
       }
-      await flushPendingNoteDeletes();
-      await commitEditingNote();
-      await savePendingDraft();
-      await flushSaves();
-      const res = await getTransport().submitNotes(withAuth());
-      if (!res?.ok) {
-        if (res?.code === 'session_superseded') applyLeaseState({ status: 'superseded', taken_by: res.details?.taken_by });
-        status(`提交失败 · ${res?.error ?? '未知错误'}`, true);
-        return;
+      if (submitting) return;
+      submitting = true;
+      renderSubmitState();
+      try {
+        await flushPendingNoteDeletes();
+        if (!(await commitEditingNote()).ok || !await savePendingDraft()) return;
+        const saved = await flushSaves();
+        if (saved?.ok === false || isSuperseded?.()) {
+          status('正文尚未保存，批注未提交', true);
+          return;
+        }
+        const res = await getTransport().submitNotes(withAuth());
+        if (!res?.ok) {
+          if (res?.code === 'session_superseded') applyLeaseState({ status: 'superseded', taken_by: res.details?.taken_by });
+          status(`提交失败 · ${res?.error ?? '未知错误'}`, true);
+          return;
+        }
+        notesState = res.notes ?? notesState;
+        if (res.task) {
+          const nextTasks = [...(getTasks?.() ?? []).filter((t) => t.id !== res.task.id), res.task];
+          setTasks?.(nextTasks);
+          applyLeaseState(null, nextTasks);
+        }
+        renderNotes();
+        status('已派发批注给当前对话', false, { toast: true });
+      } catch (err) {
+        status(`提交失败 · ${err.message}`, true);
+      } finally {
+        submitting = false;
+        renderSubmitState();
       }
-      notesState = res.notes ?? notesState;
-      if (res.task) {
-        const nextTasks = [...(getTasks?.() ?? []).filter((t) => t.id !== res.task.id), res.task];
-        setTasks?.(nextTasks);
-        applyLeaseState(null, nextTasks);
-      }
-      renderNotes();
-      status('已派发批注给当前对话', false, { toast: true });
     }
 
     return {

@@ -318,10 +318,11 @@ function parseInlineTokens(children) {
       const idx = markStack.map((m) => m.type).lastIndexOf('link');
       if (idx !== -1) markStack.splice(idx, 1);
     } else if (tok.type === 'image') {
-      const src = formatMarkdownDestination(tok.attrGet('src') ?? '');
-      const title = formatMarkdownTitle(tok.attrGet('title'));
-      const alt = (tok.content || tok.children?.map((c) => c.content).join('') || '').replace(/\]/g, '\\]');
-      pushTextNode(out, `![${alt}](${src}${title})`, markStack);
+      out.push({
+        type: 'inlineImage',
+        attrs: { src: tok.attrGet('src') ?? '', alt: tok.content ?? '', title: tok.attrGet('title') ?? '' },
+        ...(markStack.length ? { marks: [...markStack] } : {}),
+      });
     } else if (tok.content) {
       pushTextNode(out, tok.content, markStack);
     }
@@ -914,6 +915,10 @@ function closeWrapMark(mark) {
 
 const WRAP_MARK_ORDER = { link: 0, bold: 1, italic: 2, strike: 3 };
 
+function isInlineContent(node) {
+  return node.type === 'text' || node.type === 'inlineImage';
+}
+
 function serializeInline(nodes = []) {
   if (!Array.isArray(nodes) || nodes.length === 0) return '';
   let out = '';
@@ -926,7 +931,7 @@ function serializeInline(nodes = []) {
   };
 
   const getWrapMarks = (node) => {
-    if (!node || node.type !== 'text') return [];
+    if (!node || !isInlineContent(node)) return [];
     return (node.marks ?? []).filter((m) => m.type in WRAP_MARK_ORDER);
   };
 
@@ -934,7 +939,7 @@ function serializeInline(nodes = []) {
     let run = 0;
     for (let j = startIdx; j < nodes.length; j += 1) {
       const n = nodes[j];
-      if (n.type !== 'text') break;
+      if (!isInlineContent(n)) break;
       if ((n.marks ?? []).some((m) => wrapMarkKey(m) === markKey)) run += 1;
       else break;
     }
@@ -948,7 +953,7 @@ function serializeInline(nodes = []) {
       out += '  \n';
       continue;
     }
-    if (node.type !== 'text') continue;
+    if (!isInlineContent(node)) continue;
 
     const wrapMarks = getWrapMarks(node);
     const nextKeys = new Set(wrapMarks.map(wrapMarkKey));
@@ -979,6 +984,10 @@ function serializeInline(nodes = []) {
       openStack.push(m);
     }
 
+    if (node.type === 'inlineImage') {
+      out += serializeNodeToMarkdown(node);
+      continue;
+    }
     let chunk = node.text ?? '';
     const hasCode = (node.marks ?? []).some((m) => m.type === 'code');
     if (hasCode) {
@@ -1110,6 +1119,7 @@ export function serializeNodeToMarkdown(node) {
       return serializeCodeBlockNode(node);
     case 'table':
       return serializeTableNode(node);
+    case 'inlineImage':
     case 'docImage': {
       const alt = String(node.attrs?.alt ?? '').replace(/\]/g, '\\]');
       const src = formatMarkdownDestination(node.attrs?.src ?? '');
@@ -1187,10 +1197,15 @@ export function serializePmDocDirty(pmDocOrJson, snapshotStore = null) {
       }
     }
 
+    // A single edited block can still own its original blank lines. A
+    // one-line boundary (e.g. heading to paragraph) may no longer be safe.
+    const sameBlock = snap?.memberUids?.length === 1 && !claimedGroups.has(groupUid);
+    if (sameBlock) claimedGroups.add(groupUid);
     emitted.push({
       raw: serializeNodeToMarkdown(fromPm ? node.toJSON() : node),
-      origIndex: null,
-      sepAfter: null,
+      origIndex: sameBlock ? snap.origIndex : null,
+      sepAfter: sameBlock ? snap.sepAfter : null,
+      edited: true,
     });
     idx += 1;
   }
@@ -1202,7 +1217,8 @@ export function serializePmDocDirty(pmDocOrJson, snapshotStore = null) {
     out += cur.raw;
     if (i + 1 < emitted.length) {
       const next = emitted[i + 1];
-      if (cur.origIndex !== null && next.origIndex === cur.origIndex + 1 && cur.sepAfter) {
+      if (cur.origIndex !== null && next.origIndex === cur.origIndex + 1 && cur.sepAfter
+        && ((!cur.edited && !next.edited) || /\n[ \t]*\r?\n/.test(cur.sepAfter))) {
         out += cur.sepAfter;
       } else {
         out += '\n\n';

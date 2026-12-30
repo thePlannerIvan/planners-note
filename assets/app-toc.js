@@ -191,7 +191,7 @@
       }
 
       if (gap.destBlockIdx >= savedDrag.srcIdx && gap.destBlockIdx <= savedDrag.endIdx + 1) return;
-      ed.moveHeadingSubtree(savedDrag.srcIdx, savedDrag.endIdx, gap.destBlockIdx);
+      if (!ed.moveHeadingSubtree(savedDrag.srcIdx, savedDrag.endIdx, gap.destBlockIdx)) return;
       onStatus?.('已调整章节顺序', false, { toast: true });
     };
 

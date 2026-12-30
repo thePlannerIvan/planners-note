@@ -11,7 +11,7 @@
  */
 import { readMermaidBundlePayload, saveUploadedAsset } from './assets.mjs';
 import { listVersions } from './history.mjs';
-import { readPublicLeaseCached, verifyLease } from './lease.mjs';
+import { readPublicLeaseCached, verifyLease, verifyLeaseUnlocked } from './lease.mjs';
 import {
   openDocumentSnapshot,
   restoreHistoryVersion,
@@ -112,8 +112,8 @@ export const ROUTES = Object.freeze({
     http: Object.freeze({ method: 'POST', path: '/api/sync' }),
     mutating: true,
     requireLease: true,
-    handler: async ({ docPath, body, auth, emit }) => {
-      const out = await syncDocument(docPath, body);
+    handler: async ({ docPath, body, checkLease, auth, emit }) => {
+      const out = await syncDocument(docPath, body, checkLease);
       if (!out.ok) {
         return { ...out, lease: readPublicLeaseCached(docPath, auth) };
       }
@@ -145,7 +145,7 @@ export const ROUTES = Object.freeze({
     modelOnly: true,
     handler: async ({ docPath, body, emit }) => {
       const out = await pushSuggestions(docPath, body);
-      const committed = (out.added?.length ?? 0) + (out.dismissed?.length ?? 0);
+      const committed = (out.added?.length ?? 0) + (out.dismissed?.length ?? 0) + (out.flag_results?.length ?? 0);
       if (committed > 0) {
         emit?.('suggestions_updated', {
           added: out.added?.length ?? 0,
@@ -160,8 +160,8 @@ export const ROUTES = Object.freeze({
     http: Object.freeze({ method: 'POST', path: '/api/suggest/decide' }),
     mutating: true,
     requireLease: true,
-    handler: async ({ docPath, body, emit }) => {
-      const out = await decideSuggestion(docPath, body);
+    handler: async ({ docPath, body, checkLease, emit }) => {
+      const out = await decideSuggestion(docPath, body, checkLease);
       if (out.applied) {
         emit?.('doc_sha', { sha256: out.sha256 });
         emit?.('file_changed', { sha256: out.sha256 });
@@ -175,8 +175,8 @@ export const ROUTES = Object.freeze({
     http: Object.freeze({ method: 'POST', path: '/api/suggest/accept-all' }),
     mutating: true,
     requireLease: true,
-    handler: async ({ docPath, body, emit }) => {
-      const out = await acceptAllSuggestions(docPath, body);
+    handler: async ({ docPath, body, checkLease, emit }) => {
+      const out = await acceptAllSuggestions(docPath, body, checkLease);
       if (out.applied > 0) {
         emit?.('doc_sha', { sha256: out.sha256 });
         emit?.('file_changed', { sha256: out.sha256 });
@@ -190,11 +190,11 @@ export const ROUTES = Object.freeze({
     http: Object.freeze({ method: 'POST', path: '/api/flags/verify' }),
     mutating: true,
     requireLease: true,
-    handler: async ({ docPath, body, auth, activeSessionId, verifiedLease, deliverTask, emit }) => {
+    handler: async ({ docPath, body, auth, verifiedLease, deliverTask, emit }) => {
       const out = await dispatchFlags(docPath, {
-        ...body,
-        sessionId: resolveTaskSessionId(verifiedLease, auth, activeSessionId),
+        ids: body.ids, ...auth, allowUnbound: !verifiedLease.bound,
       });
+      if (!out.created) return { ...out, dispatch: defaultDeliverTask(out.task) };
       const dispatch = await (deliverTask ?? defaultDeliverTask)(out.task);
       emit?.('tasks_updated', { task_id: out.task.id, kind: 'flag_verify' });
       return { ...out, dispatch };
@@ -212,9 +212,9 @@ export const ROUTES = Object.freeze({
     http: Object.freeze({ method: 'POST', path: '/api/note' }),
     mutating: true,
     requireLease: true,
-    handler: async ({ docPath, body, emit }) => {
-      const out = await addNote(docPath, body);
-      if (out?.ok) emit?.('notes_updated', { id: out.note.id, action: 'add' });
+    handler: async ({ docPath, body, checkLease, emit }) => {
+      const out = await addNote(docPath, body, checkLease);
+      if (out?.ok && !out.replayed) emit?.('notes_updated', { id: out.note.id, action: 'add' });
       return out;
     },
   }),
@@ -223,8 +223,8 @@ export const ROUTES = Object.freeze({
     http: Object.freeze({ method: 'POST', path: '/api/note/update' }),
     mutating: true,
     requireLease: true,
-    handler: async ({ docPath, body, emit }) => {
-      const out = await updateNote(docPath, body);
+    handler: async ({ docPath, body, checkLease, emit }) => {
+      const out = await updateNote(docPath, body, checkLease);
       if (out?.ok) {
         emit?.('notes_updated', { id: out.note.id, action: 'update' });
         if (out.task_updated) {
@@ -239,8 +239,8 @@ export const ROUTES = Object.freeze({
     http: Object.freeze({ method: 'POST', path: '/api/note/delete' }),
     mutating: true,
     requireLease: true,
-    handler: async ({ docPath, body, emit }) => {
-      const out = await deleteNote(docPath, body);
+    handler: async ({ docPath, body, checkLease, emit }) => {
+      const out = await deleteNote(docPath, body, checkLease);
       if (out?.ok) {
         emit?.('notes_updated', { id: out.deleted.id, action: 'delete' });
         if (out.task_updated) {
@@ -255,8 +255,8 @@ export const ROUTES = Object.freeze({
     http: Object.freeze({ method: 'POST', path: '/api/note/reopen' }),
     mutating: true,
     requireLease: true,
-    handler: async ({ docPath, body, emit }) => {
-      const out = await reopenNote(docPath, body);
+    handler: async ({ docPath, body, checkLease, emit }) => {
+      const out = await reopenNote(docPath, body, checkLease);
       if (out?.ok) {
         emit?.('notes_updated', { id: out.note.id, action: 'reopen' });
         if (out.task_updated) {
@@ -271,10 +271,10 @@ export const ROUTES = Object.freeze({
     http: Object.freeze({ method: 'POST', path: '/api/note/submit' }),
     mutating: true,
     requireLease: true,
-    handler: async ({ docPath, auth, activeSessionId, verifiedLease, deliverTask, emit }) => {
+    handler: async ({ docPath, auth, activeSessionId, verifiedLease, deliverTask, checkLease, emit }) => {
       const out = await submitNotes(docPath, {
         sessionId: resolveTaskSessionId(verifiedLease, auth, activeSessionId),
-      });
+      }, checkLease);
       const dispatch = await (deliverTask ?? defaultDeliverTask)(out.task);
       emit?.('notes_updated', { task_id: out.task.id, action: 'submit' });
       emit?.('tasks_updated', { task_id: out.task.id, kind: 'notes' });
@@ -303,8 +303,8 @@ export const ROUTES = Object.freeze({
     http: Object.freeze({ method: 'POST', path: '/api/task/release' }),
     mutating: true,
     requireLease: true,
-    handler: async ({ docPath, body, emit }) => {
-      const out = await releaseTask(docPath, body);
+    handler: async ({ docPath, body, checkLease, emit }) => {
+      const out = await releaseTask(docPath, body, checkLease);
       emit?.('tasks_updated', { task_id: out.task.id, status: out.task.status, action: 'release' });
       if (out.task?.kind === 'notes') {
         emit?.('notes_updated', { task_id: out.task.id, action: 'release' });
@@ -317,9 +317,9 @@ export const ROUTES = Object.freeze({
     http: Object.freeze({ method: 'POST', path: '/api/task/cancel' }),
     mutating: true,
     requireLease: true,
-    handler: async ({ docPath, body, emit }) => {
-      const out = await cancelTask(docPath, body);
-      emit?.('tasks_updated', { task_id: out.task.id, status: out.task.status, action: 'cancel' });
+    handler: async ({ docPath, body, checkLease, emit }) => {
+      const out = await cancelTask(docPath, body, checkLease);
+      emit?.('tasks_updated', { task_id: out.task.id, status: out.task.status, action: out.task.status === 'pending' ? 'update' : 'cancel' });
       if (out.task?.kind === 'notes' || (out.reverted_note_ids?.length ?? 0) > 0) {
         emit?.('notes_updated', { task_id: out.task.id, action: 'cancel' });
       }
@@ -361,8 +361,8 @@ export const ROUTES = Object.freeze({
     http: Object.freeze({ method: 'POST', path: '/api/history/restore' }),
     mutating: true,
     requireLease: true,
-    handler: async ({ docPath, body, emit }) => {
-      const out = await restoreHistoryVersion(docPath, body);
+    handler: async ({ docPath, body, checkLease, emit }) => {
+      const out = await restoreHistoryVersion(docPath, body, checkLease);
       emit?.('doc_sha', { sha256: out.sha256 });
       emit?.('file_changed', { sha256: out.sha256 });
       return out;
@@ -445,6 +445,7 @@ export async function dispatchRoute(route, body = {}, ctx = {}) {
     auth,
     activeSessionId: ctx.activeSessionId ?? null,
     verifiedLease,
+    checkLease: () => verifyLeaseUnlocked(ctx.docPath, { ...auth, allowUnbound: ctx.allowUnbound ?? true }),
     deliverTask: ctx.deliverTask ?? null,
     emit: ctx.emit ?? null,
   });

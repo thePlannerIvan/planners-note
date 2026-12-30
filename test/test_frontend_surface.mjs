@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 import { buildSurface } from '../scripts/planners-note.mjs';
 import { startServer } from '../scripts/lib/server.mjs';
+import { activeFlagTasks } from '../scripts/lib/review-scope.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ASSETS_DIR = resolve(HERE, '../assets');
@@ -219,6 +220,7 @@ test('Review Fix #10: handleToggleFlagSuggestion rolls back on error/non-ok/supe
   const mod = { exports: {} };
   vm.runInNewContext(readFileSync(join(ASSETS_DIR, 'app-review.js'), 'utf8'), {
     module: mod,
+    DocMdEditor: { activeFlagTasks },
     exports: mod.exports,
   });
   const { createReviewController } = mod.exports;

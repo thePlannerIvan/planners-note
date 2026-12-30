@@ -26,7 +26,10 @@
     getTransport,
     isSuperseded,
     withAuth,
-    flushSaves,
+    canWake,
+    hasPendingConflict,
+    adoptDisk,
+    getLayout,
     flushSavesSafe,
     applyLeaseState,
     getTasks,
@@ -42,6 +45,47 @@
     let lastSuggestionsDrawerSig = null;
     let lastUnmappedReplaceSig = '';
     const applyingUnmappedIds = new Set();
+    let dispatching = false;
+    let resultsOpen = false;
+    let selectionWrites = Promise.resolve();
+
+    function flagTasks() {
+      return globalThis.DocMdEditor.activeFlagTasks(getTasks?.() ?? []);
+    }
+
+    function taskLabel(task) {
+      if (!task) return '';
+      return task.status === 'claimed' ? '跟进中' : (canWake?.() ? '待领取' : '已排队');
+    }
+
+    function flagSubmitButton(count, drawer = false) {
+      return h('button', {
+        type: 'button',
+        id: drawer ? 'drawerVerifyFlagsBtn' : 'verifyFlagsBtn',
+        className: 'review-micro-bar-verify',
+        'aria-label': `提交存疑 (${count})`,
+        disabled: isSuperseded?.() || dispatching,
+        text: `${canWake?.() ? '交给 Agent' : '排队跟进'} · ${count}`,
+        onClick: () => { void verifySelectedFlags(); },
+      });
+    }
+
+    // Update existing widgets without rebuilding the editor tree on a task event.
+    function syncFlagBadges(flags, owners) {
+      const byId = new Map(flags.map(f => [f.id, f]));
+      for (const badge of $('#editor-root')?.querySelectorAll('.cm-pmd-flag-badge') ?? []) {
+        const flag = byId.get(badge.dataset.suggestionId);
+        if (!flag) continue;
+        const job = taskLabel(owners.get(flag.id));
+        const checked = flag.status === 'checked';
+        const label = `${job || (checked ? '取消选择' : '选中存疑')} · ${flag.anchor.exact} · ${formatFlagMeta(flag)}`;
+        badge.title = label;
+        badge.setAttribute('aria-label', label);
+        badge.setAttribute('aria-disabled', String(Boolean(job || dispatching || isSuperseded?.())));
+        const glyph = job ? '…' : checked ? '✓' : '?';
+        if (badge.textContent !== glyph) badge.textContent = glyph;
+      }
+    }
 
     function applyInFlightStatuses(list) {
       const pendingOps = getEditor?.()?.getPendingSuggestionOps?.();
@@ -85,30 +129,124 @@
       const activeFlags = suggestionsState.filter(
         (s) => s.kind === 'flag' && (s.status === 'pending' || s.status === 'checked'),
       );
-      const checkedFlags = activeFlags.filter((s) => s.status === 'checked');
+      const owners = flagTasks();
+      const unmappedFlags = new Set(summary?.unmappedFlagIds);
+      const checkedFlags = activeFlags.filter(s => s.status === 'checked' && !owners.has(s.id) && !unmappedFlags.has(s.id));
       const staleItems = suggestionsState.filter((s) => s.status === 'stale');
       return {
         mappedTotal: resolvedReplaceIds.length,
         resolvedReplaceIds,
         unmappedReplaces,
         activeFlags,
-        checkedFlags,
+        checkedFlags, owners, unmappedFlags,
         staleItems,
       };
     }
 
     function hasDrawerItems() {
-      const { unmappedReplaces, activeFlags, staleItems } = getSuggestionResolutionBuckets();
-      return unmappedReplaces.length > 0 || activeFlags.length > 0 || staleItems.length > 0;
+      const { unmappedReplaces, activeFlags, staleItems, owners } = getSuggestionResolutionBuckets();
+      return owners.size > 0 || unmappedReplaces.length > 0 || activeFlags.length > 0 || staleItems.length > 0;
     }
 
     function formatUnmappedPreview(raw) {
+      if (raw?.includes('![')) return raw;
       const cleaned = formatNoteQuote(raw);
       if (cleaned) return cleaned;
       return String(raw ?? '').replace(/\s+/g, ' ').trim();
     }
 
+    let closePreview = null;
+    let heldBy = null;
+    let holdTimer = null;
+    let suppressClick = false;
+    function setPreviewMode(active) {
+      document.body.classList.toggle('is-previewing', active);
+      const count = $('.review-micro-bar-count');
+      count?.setAttribute('aria-pressed', String(active));
+      for (const control of document.querySelectorAll('[data-collapse], #docMenuWrap, #statusReloadBtn')) {
+        control.inert = active;
+      }
+      getLayout?.()?.apply();
+    }
+
+    function showPreview(trigger) {
+      if (closePreview || acceptingBatch || isSuperseded?.()) return;
+      closePreview = getEditor()?.showPreview?.(getSuggestionResolutionBuckets().resolvedReplaceIds);
+      if (!closePreview) return;
+      heldBy = trigger;
+      setPreviewMode(true);
+      hideSuggestionPopover();
+    }
+
+    function exitPreview() {
+      clearTimeout(holdTimer);
+      if (!closePreview) return;
+      setPreviewMode(false);
+      closePreview();
+      closePreview = null;
+      heldBy = null;
+      const focused = document.activeElement;
+      renderReviewMicroBar();
+      if (!focused?.isConnected) {
+        const fallback = $('.review-micro-bar-count:not(:disabled)') || $('#editor-root [contenteditable="true"]');
+        fallback?.focus({ preventScroll: true });
+      }
+    }
+
+    function previewPointerDown(e) {
+      if (e.button !== 0 || !e.isPrimary) return;
+      e.preventDefault();
+      suppressClick = false;
+      if (closePreview) return;
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+      clearTimeout(holdTimer);
+      holdTimer = setTimeout(() => {
+        suppressClick = true;
+        showPreview('pointer');
+      }, 320);
+    }
+
+    function endPointerHold() {
+      clearTimeout(holdTimer);
+      if (heldBy === 'pointer') exitPreview();
+    }
+
+    function previewClick(e) {
+      if (suppressClick && e.detail) return;
+      if (closePreview) exitPreview();
+      else showPreview('toggle');
+    }
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('blur', exitPreview);
+      window.addEventListener('keydown', e => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (closePreview) {
+          // Keep native scrolling, copy, links and the toggle keyboard-accessible.
+          // No editor or shell shortcut should act on the hidden manuscript.
+          e.stopPropagation();
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            exitPreview();
+          } else if ((e.metaKey || e.ctrlKey) && /^[skzyp]$/i.test(e.key)
+              || e.altKey && ['Backspace', 'Enter', 'p'].includes(e.key)) {
+            e.preventDefault();
+          }
+          return;
+        }
+        if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.code === 'KeyP') {
+          if (e.target.closest?.('input,textarea,select') || !$('.review-micro-bar-count')?.getClientRects().length) return;
+          if (!e.repeat) showPreview('keyboard');
+          if (closePreview) e.preventDefault();
+        }
+      }, true);
+      window.addEventListener('keyup', e => {
+        if (heldBy === 'keyboard' && (e.code === 'KeyP' || e.key === 'Alt')) exitPreview();
+      });
+    }
+
     function renderReviewMicroBar() {
+      if (closePreview) return;
       const microBar = $('#reviewMicroBar');
       if (!microBar) return;
       const superseded = Boolean(isSuperseded?.());
@@ -118,7 +256,7 @@
           ? Math.min(mappedTotal, activeSuggestionInfo.activeIndex + 1)
           : 1)
         : 0;
-      const nextMicroBarSig = `${mappedTotal}|${curNum}|${checkedFlags.length}|${superseded ? 1 : 0}`;
+      const nextMicroBarSig = `${mappedTotal}|${curNum}|${checkedFlags.length}|${Boolean(checkedFlags.length && canWake?.())}|${dispatching}|${superseded ? 1 : 0}`;
       if (nextMicroBarSig === lastReviewMicroBarSig) return;
       lastReviewMicroBarSig = nextMicroBarSig;
 
@@ -144,7 +282,14 @@
       setChildren(
         microBar,
         ...(mappedTotal > 0 ? [
-          h('span', { className: 'review-micro-bar-count', text: `${curNum} / ${mappedTotal}` }),
+          h('button', {
+            className: 'review-micro-bar-count', text: `${curNum} / ${mappedTotal}`,
+            type: 'button', 'aria-label': `预览修改稿，当前第 ${curNum} 条，共 ${mappedTotal} 条`,
+            'aria-pressed': 'false', 'aria-keyshortcuts': 'Alt+P', disabled: superseded, title: '点击或按住预览修改稿 (⌥P)',
+            onPointerDown: previewPointerDown, onPointerUp: endPointerHold,
+            onPointerCancel: endPointerHold, onLostPointerCapture: endPointerHold,
+            onClick: previewClick,
+          }),
           makeIconBtn(ICON.prev, '上一条 (⌥↑)', 'prev', '', null, () => { getEditor?.()?.stepSuggestion?.(-1); }),
           makeIconBtn(ICON.next, '下一条 (⌥↓)', 'next', '', null, () => { getEditor?.()?.stepSuggestion?.(1); }),
           h('span', { className: 'review-micro-bar-sep' }),
@@ -152,38 +297,204 @@
         ] : []),
         ...(checkedFlags.length > 0 ? [
           mappedTotal > 0 && h('span', { className: 'review-micro-bar-sep' }),
-          h('button', {
-            type: 'button',
-            id: 'verifyFlagsBtn',
-            className: 'review-micro-bar-verify',
-            title: `回流已选标记 (${checkedFlags.length})`,
-            'aria-label': `回流已选标记 (${checkedFlags.length})`,
-            disabled: superseded,
-            html: `${ICON.search}<span>${checkedFlags.length}</span>`,
-            onClick: () => { void verifySelectedFlags(); },
-          }),
+          flagSubmitButton(checkedFlags.length),
         ] : []),
       );
+    }
+
+    function unresolvedReasons(flag) {
+      return (flag.flag_results ?? []).filter(r => r.outcome === 'unresolved' && r.flag_id === flag.id)
+        .map(r => h('span', { className: 'flag-check-meta', text: '待确认 · ' + r.reason }));
+    }
+
+    function handledFlags() {
+      const byId = new Map(suggestionsState.map(s => [s.id, s]));
+      const handled = [];
+      for (const flag of suggestionsState) {
+        if (flag.kind !== 'flag') continue;
+        for (const result of flag.flag_results ?? []) {
+          if (result.flag_id !== flag.id || !result.task_id || !['verified', 'revision'].includes(result.outcome)) continue;
+          const link = byId.get(result.revision_id);
+          const revision = link?.kind === 'replace' && link.flag_id === flag.id && link.task_id === result.task_id ? link : null;
+          const label = result.outcome === 'verified' ? '已查清' : ({
+            pending: '待裁决', accepted: '已采纳', rejected: '已保留原文', stale: '原文已变动',
+          })[revision?.status] ?? '已转修订';
+          handled.push({ flag, result, revision, label });
+        }
+      }
+      return handled;
+    }
+
+    function showResult({ flag, revision }) {
+      let target = revision || flag;
+      if (revision?.status === 'accepted') {
+        target = { anchor: { ...revision.anchor, exact: revision.replacement } };
+      }
+      if (revision?.status === 'stale' || !getEditor()?.revealSuggestionAnchor?.(target)) {
+        showToast('原文已变动，无法定位');
+        return;
+      }
+      const layout = getLayout?.();
+      if (window.innerWidth < 1200 && layout?.notesOpen()) layout.toggle('notes');
+    }
+
+    function renderResults(handled) {
+      const list = h('div', { id: 'flagResults', hidden: !resultsOpen }, handled.map(item => {
+        const { flag, result, revision, label } = item;
+        return h('div', { className: 'flag-check-row' },
+          h('button', { type: 'button', className: 'flag-check-body', onClick: () => showResult(item) },
+            h('span', { className: 'flag-check-quote', text: formatNoteQuote(flag.anchor.exact) }),
+            h('span', { className: 'flag-check-meta', text: formatFlagMeta(flag) }),
+            ...unresolvedReasons(flag),
+            h('span', { className: 'flag-check-meta', text: label + ' · ' + result.reason }),
+            revision && h('span', { className: 'flag-check-meta', text: formatNoteQuote(revision.replacement) || '删除' }),
+          ),
+        );
+      }));
+      const toggle = h('button', {
+        type: 'button', className: 'notes-handled-toggle', 'aria-controls': list.id, 'aria-expanded': String(resultsOpen),
+        onClick: () => {
+          resultsOpen = !resultsOpen;
+          toggle.setAttribute('aria-expanded', String(resultsOpen));
+          list.hidden = !resultsOpen;
+        },
+      }, h('span', { className: 'notes-handled-chevron', 'aria-hidden': 'true', html: ICON.chevronRight }),
+      h('span', { text: `已处理存疑 (${handled.length})` }));
+      return h('section', { 'aria-label': '已处理存疑' }, toggle, list);
+    }
+
+    function flagAction(flag, task) {
+      if (task?.status === 'claimed') return null;
+      if (task) {
+        const label = '仅撤回此条 ' + flag.anchor.exact;
+        return h('button', {
+          type: 'button', className: 'flag-action', title: label, 'aria-label': label, text: '仅撤此条',
+          disabled: dispatching || isSuperseded?.(),
+          onClick: () => { void changeFollowUp(task, 'withdraw', flag.id); },
+        });
+      }
+      const label = '清除存疑 ' + flag.anchor.exact;
+      return h('button', {
+        type: 'button', className: 'pm-icon-btn flag-clear', title: label, 'aria-label': label,
+        disabled: dispatching || isSuperseded?.(), html: ICON.cross,
+        onClick: () => { void changeDismissal(flag); },
+      });
+    }
+
+    async function changeDismissal(flag, undo = false) {
+      if (dispatching || isSuperseded?.()) return;
+      dispatching = true;
+      renderSuggestionsUi();
+      try {
+        await selectionWrites;
+        if (undo) {
+          const saved = await flushSavesSafe();
+          if (!saved?.ok || saved.deferred || getEditor()?.isDirty?.() || hasPendingConflict?.()) {
+            status('正文尚未保存，无法恢复存疑', true);
+            return;
+          }
+        }
+        if (isSuperseded?.()) return;
+        const result = await getTransport().decideSuggestion(withAuth({
+          id: flag.id, decision: undo ? 'reopen' : 'dismiss', expected_updated_at: flag.updated_at,
+        }));
+        if (!result?.ok) {
+          if (result?.code === 'session_superseded') applyLeaseState({ status: 'superseded', taken_by: result.details?.taken_by });
+          else {
+            const latest = await getTransport().suggestions().catch(() => null);
+            if (latest?.ok) applyServerSuggestions(latest.suggestions);
+            status(result?.error || '存疑状态已变化，请重试', true);
+          }
+          return;
+        }
+        applyServerSuggestions(result.suggestions);
+        if (undo) showToast('已恢复存疑');
+        else showToast('已清除存疑', {
+          actionLabel: '撤销清除', duration: 5000,
+          onAction: () => { void changeDismissal(result.suggestion, true); },
+        });
+      } catch {
+        status('无法同步存疑，请检查连接后重试', true);
+      } finally {
+        dispatching = false;
+        renderSuggestionsUi();
+      }
+    }
+
+    function recoveryOptions(task) {
+      const disabled = dispatching || isSuperseded?.();
+      const options = h('div', { className: 'flag-recovery-options', hidden: true },
+        h('span', { text: '操作影响整批存疑 · ' + task.items.map(i => formatNoteQuote(i.anchor.exact)).join('、') }),
+        h('button', { type: 'button', className: 'flag-action', disabled, text: '释放供重新领取',
+          onClick: () => { void changeFollowUp(task, 'release'); } }),
+        h('button', { type: 'button', className: 'flag-action', disabled, text: '取消跟进，保留存疑',
+          onClick: () => { void changeFollowUp(task, 'cancel'); } }),
+      );
+      const toggle = h('button', {
+        type: 'button', className: 'flag-action', disabled, 'aria-expanded': 'false',
+        text: `中断恢复 · ${task.items.length} 条`,
+        onClick: () => {
+          options.hidden = !options.hidden;
+          toggle.setAttribute('aria-expanded', String(!options.hidden));
+        },
+      });
+      return h('div', { className: 'flag-recovery' }, toggle, options);
+    }
+
+    async function changeFollowUp(task, action, id) {
+      if (isSuperseded?.() || dispatching) return;
+      dispatching = true;
+      renderSuggestionsUi();
+      try {
+        const transport = getTransport();
+        const request = withAuth({ task_id: task.id, ...(id ? { flag_ids: [id] } : { expected_claimed_at: task.claimed_at }) });
+        const res = action === 'release' ? await transport.releaseTask(request) : await transport.cancelTask(request);
+        if (res?.code === 'session_superseded') {
+          applyLeaseState({ status: 'superseded', taken_by: res.details?.taken_by });
+          return;
+        }
+        const current = await transport.tasks().catch(() => null);
+        const next = current?.tasks ?? res?.tasks;
+        if (Array.isArray(next)) {
+          setTasks(next);
+          applyLeaseState(null, next);
+        }
+        if (!res?.ok) {
+          status('存疑操作失败，请核对最新任务状态', true);
+          return;
+        }
+        showToast({ withdraw: '已撤回此条存疑', release: '已释放，可重新领取', cancel: '已取消跟进，存疑仍保留' }[action]);
+      } catch {
+        status('存疑操作失败，请检查连接后重试', true);
+      } finally {
+        dispatching = false;
+        renderSuggestionsUi();
+      }
     }
 
     function renderSuggestionsUi() {
       const drawer = $('#suggestionsDrawer');
       const superseded = Boolean(isSuperseded?.());
-      const { unmappedReplaces, activeFlags, staleItems } = getSuggestionResolutionBuckets();
+      const { unmappedReplaces, activeFlags, checkedFlags, owners, unmappedFlags, staleItems } = getSuggestionResolutionBuckets();
+      syncFlagBadges(activeFlags, owners);
       lastUnmappedReplaceSig = unmappedReplaces.map((s) => s.id).join(',');
 
       renderReviewMicroBar();
 
       if (drawer) {
+        const handled = handledFlags();
+        const claimed = [...new Set(owners.values())].filter(task => task.status === 'claimed');
         const nextDrawerSig = JSON.stringify([
-          superseded ? 1 : 0,
+          claimed.map(task => [task.id, task.claimed_at, task.items.map(i => i.suggestion_id)]),
+          handled.map(({ flag, result, label }) => [flag.id, result, label]),
+          superseded, dispatching, canWake?.(),
           unmappedReplaces.map((s) => [s.id, s.anchor?.exact ?? '', s.replacement ?? '', s.reason ?? '']),
-          activeFlags.map((f) => [f.id, f.status, f.anchor?.exact ?? '', f.reason ?? '', f.detail ?? '']),
-          staleItems.map((st) => [st.id, st.anchor?.exact ?? '']),
+          activeFlags.map((f) => [f.id, f.status, f.updated_at, owners.get(f.id)?.id, taskLabel(owners.get(f.id)), unmappedFlags.has(f.id), f.anchor?.exact ?? '', f.reason ?? '', f.detail ?? '', f.flag_results]),
+          staleItems.map((st) => [st.id, st.updated_at, owners.get(st.id)?.id, taskLabel(owners.get(st.id)), st.anchor?.exact ?? '', st.reason, st.flag_results]),
         ]);
         if (nextDrawerSig !== lastSuggestionsDrawerSig) {
           lastSuggestionsDrawerSig = nextDrawerSig;
-          const anyDrawerItems = unmappedReplaces.length > 0 || activeFlags.length > 0 || staleItems.length > 0;
+          const anyDrawerItems = claimed.length > 0 || handled.length > 0 || unmappedReplaces.length > 0 || activeFlags.length > 0 || staleItems.length > 0;
           drawer.hidden = !anyDrawerItems;
           if (!anyDrawerItems) {
             drawer.replaceChildren();
@@ -212,7 +523,6 @@
                       ),
                     ),
                     h('div', { className: 'unmapped-row-repl' },
-                      h('span', { className: 'unmapped-row-arrow', 'aria-hidden': 'true', text: '→' }),
                       h('span', {
                         className: isDelete ? 'unmapped-row-repl-text is-delete' : 'unmapped-row-repl-text',
                         text: isDelete ? '删除' : formatUnmappedPreview(s.replacement),
@@ -226,30 +536,50 @@
                 h('div', { className: 'suggestions-drawer-head', text: `存疑标记 (${activeFlags.length})` }),
                 h('div', { className: 'flag-check-list', id: 'flagChecklist' }, activeFlags.map((f) => {
                   const checked = f.status === 'checked';
+                  const job = taskLabel(owners.get(f.id));
+                  const unmapped = unmappedFlags.has(f.id);
                   return h('div', { className: 'flag-check-row', dataset: { suggestionId: f.id } },
                     h('input', {
-                      type: 'checkbox', checked, disabled: superseded,
-                      title: checked ? '取消勾选' : '勾选待跟进',
-                      'aria-label': checked ? '取消勾选标记' : '勾选标记回流跟进',
+                      type: 'checkbox', checked, disabled: superseded || dispatching || Boolean(job) || unmapped,
+                      title: job || (checked ? '取消勾选' : '勾选待跟进'),
+                      'aria-label': `选择跟进 ${f.anchor.exact}`,
                       onChange: () => { void handleToggleFlagSuggestion(f.id); },
                     }),
-                    h('div', { className: 'flag-check-body', onClick: () => { getEditor?.()?.revealSuggestionAnchor?.(f); } },
+                    h('button', {
+                      type: 'button', className: 'flag-check-body', disabled: unmapped,
+                      onClick: () => {
+                        const layout = getLayout?.();
+                        if (window.innerWidth < 1200 && layout?.notesOpen()) layout.toggle('notes');
+                        getEditor?.()?.revealSuggestionAnchor?.(f);
+                      },
+                    },
                       h('span', { className: 'flag-check-quote', text: formatNoteQuote(f.anchor?.exact) || '标记片段' }),
                       h('span', { className: 'flag-check-meta', text: formatFlagMeta(f) }),
+                      ...unresolvedReasons(f),
+                      (job || unmapped) && h('span', { className: 'flag-progress', text: job || '未能在正文定位' }),
                     ),
+                    flagAction(f, owners.get(f.id)),
                   );
                 })),
+                checkedFlags.length > 0 && flagSubmitButton(checkedFlags.length, true),
               ] : []),
               ...(staleItems.length > 0 ? [
                 h('div', { className: 'stale-list' }, staleItems.map((st) => h('div', { className: 'stale-row' },
-                  h('span', { className: 'stale-row-quote', text: `原文已变动：${formatUnmappedPreview(st.anchor?.exact)}` }),
-                  h('button', {
+                  h('div', { className: 'flag-check-body' },
+                    h('span', { className: 'stale-row-quote', text: `原文已变动：${formatUnmappedPreview(st.anchor?.exact)}` }),
+                    st.reason && h('span', { className: 'flag-check-meta', text: formatFlagMeta(st) }),
+                    ...unresolvedReasons(st),
+                    owners.has(st.id) && h('span', { className: 'flag-progress', text: taskLabel(owners.get(st.id)) }),
+                  ),
+                  st.kind === 'flag' ? flagAction(st, owners.get(st.id)) : h('button', {
                     type: 'button', className: 'pm-icon-btn', title: '忽略', 'aria-label': '忽略失效建议',
                     disabled: superseded, html: ICON.cross,
                     onClick: () => { void handleRejectSuggestion(st.id); },
                   }),
                 ))),
               ] : []),
+              ...claimed.map(recoveryOptions),
+              handled.length > 0 && renderResults(handled),
             );
           }
         }
@@ -294,10 +624,13 @@
         return;
       }
       if (!id || applyingUnmappedIds.has(id)) return;
+      const editor = getEditor();
+      const version = suggestionsState.find(s => s.id === id)?.updated_at;
       applyingUnmappedIds.add(id);
       try {
         const syncRes = await flushSavesSafe();
-        if (!syncRes || syncRes.ok === false) {
+        if (!syncRes?.ok || syncRes.deferred || syncRes.skipped || editor.isDirty() || editor.isComposing()
+            || isSuperseded?.() || hasPendingConflict?.()) {
           if (syncRes?.code === 'session_superseded') {
             applyLeaseState({ status: 'superseded', taken_by: syncRes.details?.taken_by });
           }
@@ -308,24 +641,24 @@
 
         let res;
         try {
-          res = await getTransport().decideSuggestion(withAuth({ id, decision: 'accept', apply: true }));
+          res = await getTransport().decideSuggestion(withAuth({ id, decision: 'accept', apply: true, expected_updated_at: version }));
         } catch (err) {
           status(`直接应用失败 · ${err?.message ?? String(err)}`, true);
           return;
         }
 
         if (res?.ok) {
-          if (typeof res.content === 'string') {
-            getEditor?.()?.applyRemoteContent?.(res.content, res.sha256, { force: true });
-            if (res.sha256) setDocSha?.(res.sha256);
+          // The author can continue typing while the request is outstanding.
+          // Keep the original base for three-way sync and adopt only a fresh,
+          // clean snapshot (an older receipt may already have been superseded).
+          if (editor.isDirty() && !isSuperseded?.() && !hasPendingConflict?.()) {
+            const saved = await flushSavesSafe();
+            if (!saved?.ok || saved.deferred || saved.skipped) {
+              status('原文已应用，当前编辑尚未同步', true);
+              return;
+            }
           }
-          if (Array.isArray(res.suggestions)) {
-            suggestionsState = applyInFlightStatuses(res.suggestions);
-          } else {
-            suggestionsState = suggestionsState.map((s) => (s.id === id ? { ...s, status: 'accepted' } : s));
-          }
-          getEditor?.()?.setSuggestions?.(suggestionsState);
-          renderSuggestionsUi();
+          if (!isSuperseded?.() && !hasPendingConflict?.()) await adoptDisk();
           showToast('已直接应用到原文');
           return;
         }
@@ -409,37 +742,85 @@
       }
     }
 
+    let acceptingBatch = false;
+
     async function acceptAllPendingReplaces() {
-      if (isSuperseded?.()) {
-        status('当前会话已被接管，已禁止操作', true);
-        return;
-      }
-      const ids = getEditor?.()?.acceptAllSuggestions?.() ?? [];
-      if (!ids.length) return;
-      const idSet = new Set(ids);
-      suggestionsState = suggestionsState.map((s) => (idSet.has(s.id) ? { ...s, status: 'accepted' } : s));
-      renderSuggestionsUi();
-      const syncRes = await flushSavesSafe();
-      if (!syncRes || syncRes.ok === false) {
-        if (syncRes?.code === 'session_superseded') {
-          applyLeaseState({ status: 'superseded', taken_by: syncRes.details?.taken_by });
+      if (acceptingBatch || isSuperseded?.()) return;
+      const editor = getEditor();
+      const requested = new Set(getSuggestionResolutionBuckets().resolvedReplaceIds);
+      if (requested.size === 0 || editor.isSourceMode() || editor.isComposing()) return;
+      // Remember the version as well as the ID: an agent can revise an
+      // existing suggestion in place while the author's save is in flight.
+      const versions = new Map(suggestionsState.filter((s) => requested.has(s.id)).map((s) => [s.id, s.updated_at]));
+      acceptingBatch = true;
+      try {
+        const before = await flushSavesSafe();
+        if (!before?.ok || before.deferred) {
+          if (before?.code === 'session_superseded') applyLeaseState({ status: 'superseded', taken_by: before.details?.taken_by });
+          status('保存未完成，无法全部采纳', true);
+          return;
         }
-        if (syncRes?.code !== 'baseline_missing') {
-          status(`全部采纳保存失败 · ${syncRes?.error ?? '同步失败'}`, true);
+        const revision = editor.getChangeCounter();
+        const sha = editor.getDocSha256();
+        const doc = await getTransport().open(withAuth());
+        if (doc?.lease) applyLeaseState(doc.lease);
+        if (isSuperseded?.()) return;
+        if (!doc?.ok || !Array.isArray(doc.suggestions)) {
+          status('无法确认最新修订，请稍后重试', true);
+          return;
         }
-        renderSuggestionsUi();
-        return;
+        if (editor.isDirty() || editor.isComposing() || editor.isSourceMode()
+            || revision !== editor.getChangeCounter() || sha !== editor.getDocSha256()) {
+          showToast(`正文已变动，跳过 ${requested.size} 条修订`);
+          return;
+        }
+        if (sha !== doc.sha256) {
+          editor.applyRemoteContent(doc.content, doc.sha256);
+          setDocSha?.(doc.sha256);
+        }
+        applyServerSuggestions(doc.suggestions);
+        const unchanged = suggestionsState.filter((s) => requested.has(s.id) && versions.get(s.id) === s.updated_at);
+        const ids = editor.acceptAllSuggestions(unchanged.map((s) => s.id));
+        if (ids.length) {
+          const applied = new Set(ids);
+          suggestionsState = suggestionsState.map((s) => (applied.has(s.id) ? { ...s, status: 'accepted' } : s));
+          renderSuggestionsUi();
+          const saved = await flushSavesSafe();
+          if (!saved?.ok || saved.deferred) {
+            if (saved?.code === 'session_superseded') applyLeaseState({ status: 'superseded', taken_by: saved.details?.taken_by });
+            if (saved?.code !== 'baseline_missing') status(`全部采纳保存失败 · ${saved?.error ?? '同步失败'}`, true);
+            renderSuggestionsUi();
+            return;
+          }
+        }
+        const skipped = requested.size - ids.length;
+        showToast(`已采纳 ${ids.length} 处修改${skipped ? `，跳过 ${skipped} 条已变化的修订` : ''}${ids.length ? '（可 ⌘Z 撤销）' : ''}`);
+      } catch (error) {
+        status(`全部采纳失败 · ${error.message ?? error}`, true);
+      } finally {
+        acceptingBatch = false;
       }
-      showToast(`已采纳 ${ids.length} 处修改（可 ⌘Z 撤销）`);
     }
 
-    async function handleToggleFlagSuggestion(id) {
+    function handleToggleFlagSuggestion(id, reveal = false) {
+      if (reveal) {
+        getLayout?.()?.openAuto('notes');
+        const rows = $('#flagChecklist')?.children ?? [];
+        Array.from(rows).find(row => row.dataset.suggestionId === id)?.scrollIntoView({ block: 'nearest' });
+      }
+      if (dispatching) return;
+      selectionWrites = selectionWrites.then(() => toggleFlag(id));
+      return selectionWrites;
+    }
+
+    async function toggleFlag(id) {
       if (isSuperseded?.()) {
         status('当前会话已被接管，已禁止操作', true);
         return;
       }
       const target = suggestionsState.find((s) => s.id === id);
-      if (!target || target.kind !== 'flag') return;
+      if (target?.kind !== 'flag' || !['pending', 'checked'].includes(target.status)
+        || flagTasks().has(id) || getSuggestionResolutionBuckets().unmappedFlags.has(id)) return;
       const prevStatus = target.status;
       const nextStatus = prevStatus === 'checked' ? 'pending' : 'checked';
       const decision = nextStatus === 'checked' ? 'check' : 'reopen';
@@ -473,27 +854,41 @@
     }
 
     async function verifySelectedFlags() {
-      if (isSuperseded?.()) {
-        status('当前会话已被接管，已禁止提交', true);
-        return;
+      if (isSuperseded?.() || dispatching) return;
+      dispatching = true;
+      renderSuggestionsUi();
+      try {
+        await selectionWrites;
+        const ids = getSuggestionResolutionBuckets().checkedFlags.map(f => f.id);
+        if (!ids.length || isSuperseded?.()) return;
+        const saved = await flushSavesSafe();
+        if (saved?.code === 'session_superseded') applyLeaseState({ status: 'superseded', taken_by: saved.details?.taken_by });
+        if (isSuperseded?.()) return;
+        if (!saved?.ok || saved.deferred || saved.skipped || getEditor()?.isDirty?.() || hasPendingConflict?.()) {
+          status('正文尚未保存，存疑未提交，请稍后重试', true);
+          return;
+        }
+        const res = await getTransport().flagsVerify(withAuth({ ids }));
+        if (!res?.ok || !res.task) {
+          if (res?.code === 'session_superseded') applyLeaseState({ status: 'superseded', taken_by: res.details?.taken_by });
+          status(`存疑提交失败 · ${res?.error ?? '请重试'}`, true);
+          return;
+        }
+        const current = await getTransport().tasks().catch(() => null);
+        const next = current?.tasks ?? [...getTasks().filter(t => t.id !== res.task.id), res.task];
+        setTasks(next);
+        applyLeaseState(null, next);
+        if (res.results?.some(item => item.status === 'rejected')) {
+          showToast('部分存疑已变动，请重新确认');
+        } else {
+          showToast(res.created === false ? '已在跟进队列中' : canWake?.() ? '存疑已提交，待领取' : '存疑已排队');
+        }
+      } catch {
+        status('存疑提交失败 · 请检查连接后重试', true);
+      } finally {
+        dispatching = false;
+        renderSuggestionsUi();
       }
-      const checkedIds = suggestionsState
-        .filter((s) => s.kind === 'flag' && s.status === 'checked')
-        .map((s) => s.id);
-      if (!checkedIds.length) return;
-      await flushSaves();
-      const res = await getTransport().flagsVerify(withAuth({ ids: checkedIds }));
-      if (!res?.ok) {
-        if (res?.code === 'session_superseded') applyLeaseState({ status: 'superseded', taken_by: res.details?.taken_by });
-        status(`派发跟进失败 · ${res?.error ?? '未知错误'}`, true);
-        return;
-      }
-      if (res.task) {
-        const nextTasks = [...(getTasks?.() ?? []).filter((t) => t.id !== res.task.id), res.task];
-        setTasks?.(nextTasks);
-        applyLeaseState(null, nextTasks);
-      }
-      status(`已派发 ${checkedIds.length} 条标记回流跟进`, false, { toast: true });
     }
 
     async function handleSuggestionUndoRedo(effects) {

@@ -1543,25 +1543,24 @@ test('structured accept handles indented nested sub-lists, block-type changes, e
 
   // Resolution summary accurately distinguishes mapped vs unmapped/overlap-deferred (CE-2) and excludes stale
   const summary = getSuggestionResolutionSummary(h.view.state);
-  assert.equal(summary.total, 5);
+  assert.equal(summary.total, 4);
   assert.equal(summary.totalPendingReplaces, 7);
-  assert.deepEqual(summary.unmappedReplaceIds, ['s_inline_overlap', 's_unmapped_replace']);
+  assert.deepEqual(summary.unmappedReplaceIds, ['s_inline_typo', 's_inline_overlap', 's_unmapped_replace']);
   assert.deepEqual(summary.resolvedFlagIds, ['f_mapped']);
   assert.deepEqual(summary.unmappedFlagIds, ['f_unmapped']);
-  assert.equal(summary.resolvedIds.includes('s_inline_typo'), true);
+  assert.equal(summary.resolvedIds.includes('s_inline_typo'), false);
   assert.equal(summary.resolvedIds.includes('s_inline_overlap'), false);
   assert.equal(summary.resolvedIds.includes('f_mapped'), true);
   assert.equal(summary.resolvedIds.includes('s_unmapped_replace'), false);
 
   // Mixed Accept All in ONE single transaction: handles inline + stacked + deep indented + para->list + item delete, skipping overlap!
   const acceptedIds = dispatchAcceptAllPmSuggestions(h.view);
-  assert.equal(acceptedIds.length, 5, `Expected 5 non-overlapping accepted suggestions, got ${JSON.stringify(acceptedIds)}`);
+  assert.equal(acceptedIds.length, 4, `Expected 4 non-overlapping accepted suggestions, got ${JSON.stringify(acceptedIds)}`);
   assert.equal(acceptedIds.includes('s_inline_fmt'), true);
   assert.equal(acceptedIds.includes('s_deep_nested'), true);
   assert.equal(acceptedIds.includes('s_para_to_list'), true);
   assert.equal(acceptedIds.includes('s_del_item'), true);
-  // Exactly one of the two overlapping suggestions (`s_inline_typo` vs `s_inline_overlap`) was accepted
-  assert.equal(acceptedIds.includes('s_inline_typo') !== acceptedIds.includes('s_inline_overlap'), true);
+  assert.equal(acceptedIds.includes('s_inline_typo') || acceptedIds.includes('s_inline_overlap'), false);
 
   const out = h.serialize();
   assert.ok(out.includes('**12%** stat.'));
@@ -1572,7 +1571,7 @@ test('structured accept handles indented nested sub-lists, block-type changes, e
   assert.equal(out.includes('Delete me bullet 2'), false);
   assert.ok(out.includes('- Keep bullet 1\n- Keep bullet 3'));
 
-  // ONE single undo reverts ALL 5 mixed accepted suggestions simultaneously!
+  // ONE single undo reverts ALL 4 mixed accepted suggestions simultaneously!
   assert.equal(h.undoOnce(), true);
   assert.equal(h.serialize(), md);
   for (const id of acceptedIds) {

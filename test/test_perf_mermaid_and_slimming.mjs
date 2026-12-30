@@ -1123,10 +1123,10 @@ test('app-layout.js removes runtime-injected @container CSS and app.css defines 
 
   assert.equal(layoutSrc.includes('installContainerCSS'), false, 'app-layout.js must not dynamically inject @container CSS at runtime');
   assert.equal(layoutSrc.includes('@container workbench'), false, 'app-layout.js must not embed @container CSS strings');
-  assert.ok(appCss.includes('@container workbench (min-width: 1316px)'), 'app.css must contain static wide @container rule');
-  assert.ok(appCss.includes('@container workbench (max-width: 1315.98px)'), 'app.css must contain static medium @container rule');
-  assert.ok(appCss.includes('@container workbench (max-width: 951.98px)'), 'app.css must contain static narrow @container rule');
-  assert.ok(appCss.includes('@container workbench (max-width: 639.98px)'), 'app.css must contain static compact @container rule');
+  assert.ok(appCss.includes('@container workbench (min-width: 1200px)'), 'app.css must contain static wide @container rule');
+  assert.ok(appCss.includes('@container workbench (max-width: 1199.98px)'), 'app.css must contain static medium @container rule');
+  assert.ok(appCss.includes('@container workbench (max-width: 839.98px)'), 'app.css must contain static narrow @container rule');
+  assert.ok(appCss.includes('@container workbench (max-width: 599.98px)'), 'app.css must contain static compact @container rule');
 });
 
 test('frontend controller is decomposed into 4 cohesive browser modules with h() builder and state-signature render guards', () => {

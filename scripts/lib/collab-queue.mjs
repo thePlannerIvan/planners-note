@@ -4,11 +4,13 @@
  *   - Unified task pickup, claiming, completion, and waiter consumption
  *   - Checked `flag` verification task dispatch (`flag_verify`)
  */
-import { basename, join, resolve } from 'node:path';
-import { canonicalDocPath, readJsonCached, readJsonSafe, stateDirFor, withDocLock } from './doc-io.mjs';
-import { leasePathFor, readLeaseUnlocked } from './lease.mjs';
+import { isDeepStrictEqual } from 'node:util';
+import { activeFlagTasks } from './review-scope.mjs';
+import { queuePathFor, readQueueStore, readQueueStoreCached } from './queue-store.mjs';
+import { canonicalDocPath, readJsonSafe, withDocLock } from './doc-io.mjs';
+import { leasePathFor, readLeaseUnlocked, verifyLeaseUnlocked } from './lease.mjs';
 import { parseDocument } from './markdown.mjs';
-import { resolveAnchor } from './sidecar-anchor.mjs';
+import { resolveAnchor, resolveExactAnchor } from './sidecar-anchor.mjs';
 import {
   fail,
   genId,
@@ -24,41 +26,7 @@ import {
   suggestionsPathFor,
 } from './suggestions-store.mjs';
 
-export const QUEUE_CONTRACT = 'planners-note-queue/2';
-
-export const queuePathFor = (docPath) => join(stateDirFor(docPath), 'queue.json');
-
-function emptyQueueStore(docPath) {
-  return {
-    contract: QUEUE_CONTRACT,
-    doc: basename(resolve(docPath)),
-    notes: [],
-    tasks: [],
-    updated_at: null,
-  };
-}
-
-function isValidQueueStore(data) {
-  return Boolean(
-    data
-    && data.contract === QUEUE_CONTRACT
-    && Array.isArray(data.notes)
-    && Array.isArray(data.tasks),
-  );
-}
-
-function readQueueStore(file) {
-  const data = readJsonSafe(queuePathFor(file), null);
-  return isValidQueueStore(data) ? data : emptyQueueStore(file);
-}
-
-function readQueueStoreCached(file) {
-  const { sig, data } = readJsonCached(queuePathFor(file), null);
-  if (isValidQueueStore(data)) {
-    return { sig: sig ?? 'empty', store: data };
-  }
-  return { sig: 'missing', store: emptyQueueStore(file) };
-}
+export { QUEUE_CONTRACT, queuePathFor } from './queue-store.mjs';
 
 const resolvedNotesCache = new Map();
 
@@ -98,19 +66,32 @@ export async function listNotes(docPath) {
   };
 }
 
-export async function addNote(docPath, { text, scope = 'fragment', anchor = null, from = null, to = null } = {}) {
+export async function addNote(docPath, { text, draft_key = null, scope = 'fragment', anchor = null, from = null, to = null } = {}, checkLease = null) {
   if (typeof text !== 'string' || !text.trim()) fail('note_text', 'Note text cannot be empty');
   if (scope !== 'fragment' && scope !== 'doc') fail('note_scope', `Invalid note scope: ${scope}`);
   return withDocLock(docPath, () => {
+    checkLease?.();
     const { file, raw } = readDiskDoc(docPath);
     const parsed = parseDocument(raw);
     const store = readQueueStore(file);
+    const normalized = scope === 'doc' ? null : normalizeAnchorInput(raw, parsed, anchor, from, to);
+    if (draft_key !== null && (typeof draft_key !== 'string' || !/^[a-f0-9]{32}$/.test(draft_key))) {
+      fail('note_id', 'Invalid draft key');
+    }
+    const id = draft_key ? 'n_' + draft_key : genId('n');
+    const existing = draft_key && store.notes.find(n => n.id === id);
+    if (existing) {
+      if (existing.scope !== scope || existing.text !== text.trim() || !isDeepStrictEqual(existing.anchor, normalized)) {
+        fail('note_changed', '该批注已保存且内容有变化，请核对右栏中的已保存批注');
+      }
+      return { ok: true, note: existing, notes: store.notes, replayed: true };
+    }
     const nowIso = new Date().toISOString();
     const note = {
-      id: genId('n'),
+      id,
       scope,
       text: text.trim(),
-      anchor: scope === 'doc' ? null : normalizeAnchorInput(raw, parsed, anchor, from, to),
+      anchor: normalized,
       status: 'draft',
       task_id: null,
       created_at: nowIso,
@@ -156,11 +137,12 @@ function removeNoteFromPendingTask(linkedTask, noteId, nowIso) {
   return { taskCancelled };
 }
 
-export async function updateNote(docPath, { id, text } = {}) {
+export async function updateNote(docPath, { id, text } = {}, checkLease = null) {
   if (!id || typeof id !== 'string') fail('note_id', 'Note id is required');
   if (typeof text !== 'string' || !text.trim()) fail('note_text', 'Note text cannot be empty');
   const nextText = text.trim();
   return withDocLock(docPath, () => {
+    checkLease?.();
     const { file } = readDiskDoc(docPath);
     const store = readQueueStore(file);
     const note = store.notes.find((n) => n.id === id);
@@ -203,9 +185,10 @@ export async function updateNote(docPath, { id, text } = {}) {
   });
 }
 
-export async function deleteNote(docPath, { id } = {}) {
+export async function deleteNote(docPath, { id } = {}, checkLease = null) {
   if (!id) fail('note_id', 'Note id is required');
   return withDocLock(docPath, () => {
+    checkLease?.();
     const { file } = readDiskDoc(docPath);
     const store = readQueueStore(file);
     const idx = store.notes.findIndex((n) => n.id === id);
@@ -239,9 +222,10 @@ export async function deleteNote(docPath, { id } = {}) {
   });
 }
 
-export async function reopenNote(docPath, { id } = {}) {
+export async function reopenNote(docPath, { id } = {}, checkLease = null) {
   if (!id) fail('note_id', 'Note id is required');
   return withDocLock(docPath, () => {
+    checkLease?.();
     const { file } = readDiskDoc(docPath);
     const store = readQueueStore(file);
     const note = store.notes.find((n) => n.id === id);
@@ -298,8 +282,9 @@ function createTaskRecord({ file, digest, kind, priority, sessionId, text, items
   };
 }
 
-export async function submitNotes(docPath, { sessionId = null } = {}) {
+export async function submitNotes(docPath, { sessionId = null } = {}, checkLease = null) {
   return withDocLock(docPath, () => {
+    checkLease?.();
     const { file, raw, sha256: digest } = readDiskDoc(docPath);
     const parsed = parseDocument(raw);
     const store = readQueueStore(file);
@@ -337,44 +322,67 @@ export async function submitNotes(docPath, { sessionId = null } = {}) {
   });
 }
 
-export async function dispatchFlags(docPath, { ids = null, sessionId = null } = {}) {
-  const idFilter = Array.isArray(ids) ? new Set(ids) : null;
+function formatFlagTaskSummary(items) {
+  return items.map((s, i) => {
+    const detail = s.detail.trim();
+    return `${i + 1}. 「${s.anchor.exact}」：${s.reason || ''}${detail ? `（${detail}）` : ''}`;
+  }).join('\n');
+}
+
+export async function dispatchFlags(docPath, { ids, sessionId = null, bindToken = null, allowUnbound = true } = {}) {
   return withDocLock(docPath, () => {
+    const { bound, lease } = verifyLeaseUnlocked(docPath, { sessionId, bindToken, allowUnbound });
+    const taskSession = bound ? lease.session_id : (lease.session_id ? null : normalizeTaskSessionId(sessionId));
     const { file, raw, sha256: digest } = readDiskDoc(docPath);
     const parsed = parseDocument(raw);
-    const sStore = readStore(suggestionsPathFor(file), SUGGESTIONS_CONTRACT, file, 'suggestions');
-    const targets = sStore.suggestions.filter((s) => {
-      if (s.kind !== 'flag') return false;
-      if (idFilter) return idFilter.has(s.id);
-      return s.status === 'checked';
-    });
-    if (targets.length === 0) fail('flags_empty', 'No checked flag suggestions to dispatch');
+    const { suggestions } = readStore(suggestionsPathFor(file), SUGGESTIONS_CONTRACT, file, 'suggestions');
+    const requested = ids === undefined
+      ? suggestions.filter(s => s.kind === 'flag' && s.status === 'checked').map(s => s.id)
+      : ids;
+    if (!Array.isArray(requested) || !requested.length) fail('flags_empty', '请选择待跟进的存疑');
 
     const store = readQueueStore(file);
-    const items = targets.map((s) => ({
-      suggestion_id: s.id,
-      anchor: s.anchor,
-      reason: s.reason,
-      detail: typeof s.detail === 'string' ? s.detail : '',
-      resolved: resolveAnchor(raw, s.anchor, parsed),
-    }));
-    const text = targets.map((s, i) => {
-      const detail = typeof s.detail === 'string' && s.detail.trim() ? s.detail.trim() : '';
-      const reason = typeof s.reason === 'string' ? s.reason : '';
-      return `${i + 1}. 「${s.anchor.exact}」：${reason}${detail ? `（${detail}）` : ''}`;
-    }).join('\n');
+    const active = activeFlagTasks(store.tasks);
+    const byId = new Map(suggestions.map(s => [s.id, s]));
+    const items = [];
+    const seen = new Set();
+    let existingTask = null;
+    const results = requested.map(id => {
+      const reject = code => ({ id, status: 'rejected', code });
+      const flag = byId.get(id);
+      if (!flag) return reject('suggest_missing');
+      if (flag.kind !== 'flag') return reject('suggest_kind');
+      if (flag.status !== 'checked') return reject('flag_unchecked');
+      const owner = active.get(id);
+      if (seen.has(id)) return { id, status: 'duplicate', task_id: owner?.id };
+      const resolved = resolveExactAnchor(raw, flag.anchor, parsed);
+      if (resolved.status !== 'resolved' || !flag.anchor.exact) {
+        return reject('suggestion_stale');
+      }
+      seen.add(id);
+      if (owner) {
+        existingTask ??= owner;
+        return { id, status: 'existing', task_id: owner.id };
+      }
+      items.push({
+        suggestion_id: id, anchor: flag.anchor, reason: flag.reason,
+        detail: typeof flag.detail === 'string' ? flag.detail : '', resolved,
+      });
+      return { id, status: 'created' };
+    });
+    if (!items.length && existingTask) return { ok: true, task: existingTask, created: false, results };
+    if (!items.length) fail('flags_empty', '所选存疑已变动，请重新确认', { results });
+
+    const text = formatFlagTaskSummary(items);
     const task = createTaskRecord({
-      file,
-      digest,
-      kind: 'flag_verify',
-      priority: 'normal',
-      sessionId,
-      text,
-      items,
+      file, digest, kind: 'flag_verify', priority: 'normal', sessionId: taskSession, text, items,
     });
     store.tasks.push(task);
     writeStore(queuePathFor(file), store);
-    return { ok: true, task };
+    for (const result of results) {
+      if (result.status !== 'rejected') result.task_id ??= task.id;
+    }
+    return { ok: true, task, created: true, results };
   });
 }
 
@@ -514,14 +522,22 @@ export async function claimTask(docPath, opts = {}) {
   });
 }
 
-export async function releaseTask(docPath, opts = {}) {
+function checkRecoveryClaim(task, expected) {
+  if (expected !== undefined && (task.status !== 'claimed' || !expected || task.claimed_at !== expected)) {
+    fail('task_state', '领取状态已变化，请核对最新任务');
+  }
+}
+
+export async function releaseTask(docPath, opts = {}, checkLease = null) {
   const taskId = typeof opts === 'string' ? opts : (opts?.task_id ?? opts?.taskId);
   if (!taskId || typeof taskId !== 'string') fail('task_id', 'task_id is required');
   return withDocLock(docPath, () => {
+    checkLease?.();
     const file = canonicalDocPath(docPath);
     const store = readQueueStore(file);
     const task = store.tasks.find((t) => t.id === taskId);
     if (!task) fail('task_missing', `Task not found: ${taskId}`);
+    checkRecoveryClaim(task, opts.expected_claimed_at);
     if (task.status !== 'claimed') {
       fail('task_state', `Only claimed tasks can be released (task ${taskId} is ${task.status})`);
     }
@@ -538,16 +554,36 @@ export async function releaseTask(docPath, opts = {}) {
   });
 }
 
-export async function cancelTask(docPath, opts = {}) {
+export async function cancelTask(docPath, opts = {}, checkLease = null) {
   const taskId = typeof opts === 'string' ? opts : (opts?.task_id ?? opts?.taskId);
   if (!taskId || typeof taskId !== 'string') fail('task_id', 'task_id is required');
   return withDocLock(docPath, () => {
+    checkLease?.();
     const file = canonicalDocPath(docPath);
     const store = readQueueStore(file);
     const task = store.tasks.find((t) => t.id === taskId);
     if (!task) fail('task_missing', `Task not found: ${taskId}`);
+    checkRecoveryClaim(task, opts.expected_claimed_at);
     if (task.status !== 'pending' && task.status !== 'claimed') {
       fail('task_state', `Only pending or claimed tasks can be cancelled (task ${taskId} is ${task.status})`);
+    }
+    // A normal withdrawal is conditional on still being pending. The explicit
+    // recovery command (no flag_ids) can also cancel an interrupted claim.
+    if (opts.flag_ids !== undefined) {
+      if (task.kind !== 'flag_verify' || task.status !== 'pending') {
+        fail('task_state', 'Only pending follow-up items may be withdrawn');
+      }
+      const ids = Array.isArray(opts.flag_ids) ? new Set(opts.flag_ids) : new Set();
+      const remaining = task.items.filter(item => !ids.has(item.suggestion_id));
+      if (!ids.size || task.items.length - remaining.length !== ids.size) {
+        fail('task_request', 'Select pending flags from the same task');
+      }
+      if (remaining.length) {
+        task.items = remaining;
+        task.text = formatFlagTaskSummary(remaining);
+        writeStore(queuePathFor(file), store);
+        return { ok: true, task, tasks: store.tasks, notes: store.notes, reverted_note_ids: [] };
+      }
     }
     const nowIso = new Date().toISOString();
     task.status = 'cancelled';
@@ -595,6 +631,12 @@ export async function completeTask(docPath, opts = {}) {
     if (!task) fail('task_missing', `Task not found: ${resolvedTaskId}`);
     if (task.status === 'cancelled') {
       fail('task_cancelled', `Cannot complete cancelled task: ${resolvedTaskId}`);
+    }
+    // A release lets a different session pick up the same task ID and revised notes.
+    // Keep legacy unscoped requests valid, but never discard an explicit claimant.
+    const caller = normalizeSessionId(opts.session_id);
+    if (caller && normalizeTaskSessionId(task.session_id) !== caller) {
+      fail('task_state', 'This session no longer owns the task. Check the active task before completing it.');
     }
     const nowIso = new Date().toISOString();
     task.status = 'completed';

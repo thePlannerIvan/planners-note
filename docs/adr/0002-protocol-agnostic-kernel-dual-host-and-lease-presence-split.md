@@ -22,4 +22,4 @@ references: ./0001-pure-markdown-sidecar-anchoring-and-dirty-block-codec.md, ./0
 ## Consequences
 
 - `planners-proposal`、`planners-bypage` 与 `editor` 作为轻量外部`领域协议`复用同一编辑器内核，互不耦合。
-- 用户在监听离线期间仍可流畅书写保存，重连后自动收拢待办任务，同时彻底杜绝跨对话串台覆写。
+- 监听离线只表示无法即时唤醒 Agent。编辑服务可用且租约有效时仍可保存和派发，持久化成功才能显示已排队。服务断连或保存失败时保留本地输入并提示重试，不显示已保存或已提交。重连后按租约读回原任务。新对话接管后旧端只读，禁止旧端写回及派发。
