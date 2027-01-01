@@ -420,13 +420,14 @@ export async function startServer({
     }, 15);
   });
 
-  async function deliverTask(task) {
+  async function deliverTask(task, retry = false) {
     if (activeDelivery) {
       const dispatch = { channel: 'desktop', task_id: task.id };
       try {
         // agentapi may remain busy for minutes. Do not block editing on an acknowledgement.
         pendingDeliveries += 1;
-        void feedback.submit(task).catch(() => {
+        const delivery = retry ? feedback.recoverDelivery(task.id, 'undelivered') : feedback.submit(task);
+        void delivery.catch(() => {
           // Request may already have reached the host. Only the journal can confirm it.
         }).finally(() => {
           pendingDeliveries -= 1;
@@ -532,6 +533,7 @@ export async function startServer({
           allowUnbound: !boundRequested,
           activeSessionId,
           deliverTask,
+          retryTask: feedback?.recoverDelivery ? task => deliverTask(task, true) : null,
           activeDelivery,
           browser: true,
           emit: (eventName, data) => {
@@ -557,8 +559,12 @@ export async function startServer({
         }
         if (out?.lease) out.lease.active_delivery = activeDelivery;
         if (activeDelivery && Array.isArray(out?.tasks)) {
-          out.tasks = out.tasks.map(task => task.active_delivery && task.session_id === activeSessionId
-            ? { ...task, delivery_state: feedback.receipt(task.id).state } : task);
+          out.tasks = out.tasks.map(task => {
+            if (!task.active_delivery || task.session_id !== activeSessionId) return task;
+            let state = 'unknown';
+            try { state = feedback.receipt(task.id).state; } catch { /* Keep the document readable. */ }
+            return { ...task, delivery_state: state, delivery_action: feedback.deliveryAction ? feedback.deliveryAction(state) : 'check' };
+          });
         }
         const status = out?.ok === false ? httpStatusForError(out) : 200;
         return sendJson(res, status, out);

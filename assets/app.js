@@ -251,6 +251,38 @@
     return lease;
   }
 
+  function renderDeliveryActions(tasks) {
+    const actions = $('#deliveryActions');
+    if (!actions) return;
+    actions.replaceChildren();
+    for (const task of tasks) {
+      const action = transport.deliveryAction?.(task);
+      if (!action) continue;
+      const row = document.createElement('div');
+      row.className = 'status-pop-row';
+      const label = document.createElement('span');
+      const kind = task.kind === 'notes' ? '批注' : '存疑';
+      label.textContent = kind + ' ' + new Date(task.created_at).toLocaleTimeString() + ' · ' + AppTransport.deliveryLabel(task);
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'status-pop-reload';
+      button.textContent = action === 'retry' ? '重试通知' : '检查状态';
+      button.onclick = async () => {
+        button.disabled = true;
+        try {
+          const result = await transport.recoverDelivery(task, withAuth());
+          const current = await transport.tasks();
+          if (!current?.ok || result?.ok === false) throw Error();
+          applyLeaseState(null, current.tasks);
+          notesCtrl?.renderNotes();
+        } catch { label.textContent = '暂时无法确认，请稍后再试'; }
+        finally { button.disabled = false; }
+      };
+      row.append(label, button);
+      actions.append(row);
+    }
+  }
+
   function applyLeaseState(lease, tasks = null) {
     // A delayed open/lease response cannot restore revoked credentials.
     const effectiveLease = leaseSuperseded ? latestLease : resolveClientLease(lease ?? latestLease);
@@ -283,6 +315,8 @@
       ? 'superseded'
       : (busy ? 'busy' : (online ? 'online' : 'offline'));
     const takenBy = isSuperseded ? (effectiveLease.taken_by || '另一会话') : '';
+    const recoverable = isSuperseded ? [] : busyTasks.filter(t => t.status === 'pending' && t.active_delivery);
+    if (tasks || isSuperseded) renderDeliveryActions(recoverable);
     const nextLeaseUiSig = `${nextMode}|${progress}|${claimed}|${online}|${sessionDisplay}|${shortId}|${takenBy}|${isSidebar ? 1 : 0}`;
 
     if (nextLeaseUiSig === lastLeaseUiSig && prevSuperseded === isSuperseded) {

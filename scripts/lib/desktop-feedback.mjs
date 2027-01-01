@@ -18,8 +18,16 @@ export async function desktopFeedback(file, options) {
   if (!deliver) return { origin };
   const { createFeedback } = await import(feedbackUrl);
   const box = createFeedback({ origin, surface: file, deliver, root: options.root });
+  // Older Core installations can still deliver and read receipts.
+  let recovery;
+  try {
+    const bridge = await import(new URL('../../assets/review-bridge.js', desktopUrl));
+    recovery = bridge.default.withDeliveryRecovery(box);
+  } catch { /* No retry without a compatible recovery policy. */ }
   return {
     origin,
+    deliveryAction: recovery?.deliveryAction,
+    recoverDelivery: recovery?.recoverDelivery,
     receipt: box.receipt,
     async submit(task) {
       box.save(task.id, task);

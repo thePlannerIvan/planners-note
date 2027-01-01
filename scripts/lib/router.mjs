@@ -300,6 +300,21 @@ export const ROUTES = Object.freeze({
     },
   }),
 
+  task_retry: Object.freeze({
+    http: Object.freeze({ method: 'POST', path: '/api/task/retry' }),
+    mutating: true,
+    requireLease: true,
+    handler: async ({ docPath, body, activeSessionId, retryTask, checkLease }) => {
+      const { tasks } = await listTasks(docPath);
+      const task = tasks.find(t => t.id === body.task_id);
+      if (!retryTask || !task?.active_delivery || task.status !== 'pending' || task.session_id !== activeSessionId) {
+        fail('task_state', '当前批次不能重试通知');
+      }
+      checkLease();
+      return { ok: true, dispatch: await retryTask(task) };
+    },
+  }),
+
   task_release: Object.freeze({
     http: Object.freeze({ method: 'POST', path: '/api/task/release' }),
     mutating: true,
@@ -449,6 +464,7 @@ export async function dispatchRoute(route, body = {}, ctx = {}) {
     checkLease: () => verifyLeaseUnlocked(ctx.docPath, { ...auth, allowUnbound: ctx.allowUnbound ?? true }),
     activeDelivery: ctx.activeDelivery === true,
     deliverTask: ctx.deliverTask ?? null,
+    retryTask: ctx.retryTask ?? null,
     emit: ctx.emit ?? null,
   });
 }

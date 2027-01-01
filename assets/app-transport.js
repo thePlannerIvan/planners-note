@@ -24,6 +24,7 @@
     note_reopen: '/api/note/reopen',
     note_submit: '/api/note/submit',
     tasks: '/api/tasks',
+    task_retry: '/api/task/retry',
     task_release: '/api/task/release',
     task_cancel: '/api/task/cancel',
     history: '/api/history',
@@ -81,6 +82,9 @@
 
     return {
       mode: 'local',
+      deliveryAction: task => task.delivery_action,
+      recoverDelivery: (task, auth) => task.delivery_action === 'retry'
+        ? send('task_retry', { ...auth, task_id: task.id }) : Promise.resolve(),
       send,
       open: (query) => httpJson(withQuery(ROUTES.open, query)),
       sync: (body) => send('sync', body),
@@ -151,8 +155,11 @@
       if (!receipt || typeof receipt !== 'object') throw Error(`侧栏命令 ${route} 无回执`);
       if (['open', 'tasks'].includes(route) && Array.isArray(receipt.tasks) && typeof review.receipt === 'function') {
         await Promise.all(receipt.tasks.filter(task => task.active_delivery && task.status === 'pending').map(async task => {
-          try { task.delivery_state = (await review.receipt(task.id))?.state; }
-          catch { /* No proof of delivery. Never repeat wake on a read. */ }
+          task.delivery_state = 'unknown';
+          try {
+            const result = await review.receipt(task.id);
+            if (result?.submissionId === task.id) task.delivery_state = result.state;
+          } catch { /* No proof of delivery. Never repeat wake on a read. */ }
         }));
       }
       return receipt;
@@ -177,6 +184,8 @@
 
     return {
       mode: 'sidebar',
+      deliveryAction: task => review.deliveryAction?.(task.delivery_state) ?? (review.receipt && !review.deliveryAction ? 'check' : null),
+      recoverDelivery: task => review.recoverDelivery?.(task.id, task.delivery_state),
       canWake: typeof review.wake === 'function',
       send,
       open: (body) => send('open', body),

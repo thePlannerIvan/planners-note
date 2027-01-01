@@ -186,3 +186,27 @@ test('standalone Note explains how to enable missing desktop feedback', async t 
   assert.equal(result.stdout.trim(),'null');
   assert.match(result.stderr,/npx skills add thePlannerIvan\/planners-review-core/);
 });
+
+test('desktop reload offers same-id retry only for confirmed non-delivery', async t => {
+  const { dir } = fixture(t);
+  const sent = [];
+  const note = await openNote(t, '原文。\n', { server: { desktop: {
+    env: { CODEX_THREAD_ID: '98765432-aaaa-4321-8901-012345678902' }, root: dir,
+    deliver: async ({submissionId}) => {
+      sent.push(submissionId);
+      return {state:sent.length === 1 ? 'undelivered' : 'accepted-unverified'};
+    },
+  } } });
+  if (!note) return;
+  const { page, docPath, srv } = note;
+  page.setDefaultTimeout(4000);
+  await post(srv,'note',{scope:'doc',text:'核实'});
+  const {task} = await post(srv,'note/submit');
+  await page.reload();
+  await page.locator('#sessionState').click();
+  await page.getByRole('button',{name:'重试通知'}).click();
+  await page.getByRole('button',{name:'检查状态'}).click();
+  await post(srv,'task/retry',{task_id:task.id});
+  assert.deepEqual(sent,[task.id,task.id]);
+  assert.equal((await listTasks(docPath)).tasks.length,1);
+});

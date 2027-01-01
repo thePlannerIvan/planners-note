@@ -316,6 +316,8 @@ body:has(#inlineToolbar:not([hidden]), #searchBar:not([hidden]), .pm-link-popove
   font-family: var(--font); font-size: 12px; cursor: pointer;
   transition: background var(--wb-dur-fast) var(--wb-ease-out), color var(--wb-dur-fast) var(--wb-ease-out), border-color var(--wb-dur-fast) var(--wb-ease-out), transform var(--wb-dur-fast) var(--wb-ease-out);
 }
+#deliveryActions { max-height: 40vh; overflow-y: auto; }
+#deliveryActions button { width: auto; flex: none; }
 .status-pop-reload:hover { background: var(--hover); color: var(--ink); border-color: var(--line-strong); }
 .status-pop-reload:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--wb-focus-ring); color: var(--ink); }
 .status-pop-reload:active:not(:disabled) { transform: scale(var(--wb-press-scale)); }
