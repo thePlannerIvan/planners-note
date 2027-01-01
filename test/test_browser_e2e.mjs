@@ -512,7 +512,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.click('#notesSubmit');
       await page.waitForFunction(() => {
         const rows = [...document.querySelectorAll('#notesList .note-row:not(.note-draft)')];
-        return rows.length === 2 && rows.every((r) => r.textContent.includes('已派发'));
+        return rows.length === 2 && rows.every((r) => r.textContent.includes('已提交'));
       });
       const notesTask = (await listTasks(docPath)).tasks.find((t) => t.kind === 'notes');
       assert.ok(notesTask && notesTask.items.length === 2);
@@ -850,7 +850,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.click('#notesSubmit');
       await page.waitForFunction(() => {
         const rows = [...document.querySelectorAll('#notesList .note-row:not(.note-draft):not(.is-handled)')];
-        return rows.length === 5 && rows.every((r) => r.textContent.includes('已派发'));
+        return rows.length === 5 && rows.every((r) => r.textContent.includes('已提交'));
       });
       await page.waitForSelector('.pm-note-target');
       assert.equal(await page.evaluate(() => document.querySelector('#notesDot')?.hidden), false);
@@ -923,7 +923,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       // Re-submit the reopened draft -> generates a brand-new notes task
       await page.click('#notesSubmit');
       await page.waitForFunction(() => (
-        document.querySelector('#notesList .note-row:not(.note-draft):not(.is-handled)')?.textContent?.includes('已派发')
+        document.querySelector('#notesList .note-row:not(.note-draft):not(.is-handled)')?.textContent?.includes('已提交')
       ));
       const secondTask = (await listTasks(docPath)).tasks.find((t) => t.kind === 'notes' && t.id !== firstTask.id);
       assert.ok(secondTask && secondTask.items.length === 1);
@@ -1897,7 +1897,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.fill('#notesList .note-draft-text', '初版意见：语气太生硬');
       await page.keyboard.press('ControlOrMeta+Enter');
       await page.waitForFunction(() => (
-        document.querySelector('#notesList .note-row:not(.note-draft):not(.is-handled)')?.textContent?.includes('已派发')
+        document.querySelector('#notesList .note-row:not(.note-draft):not(.is-handled)')?.textContent?.includes('已提交')
       ));
 
       const task1 = (await listTasks(docPath)).tasks.find((t) => t.kind === 'notes');
@@ -1956,7 +1956,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
         return Boolean(
           row
           && row.textContent.includes('追改后的精准意见：改用用户视角表达')
-          && row.textContent.includes('已派发'),
+          && row.textContent.includes('已提交'),
         );
       });
 
@@ -1988,7 +1988,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.fill('#notesList .note-draft-text', '再次验证自动收起');
       await page.keyboard.press('ControlOrMeta+Enter');
       await page.waitForFunction(() => (
-        document.querySelector('#notesList .note-row:not(.note-draft):not(.is-handled)')?.textContent?.includes('已派发')
+        document.querySelector('#notesList .note-row:not(.note-draft):not(.is-handled)')?.textContent?.includes('已提交')
       ));
       const task3 = (await listTasks(docPath)).tasks.find((t) => t.kind === 'notes' && t.id !== task1.id && t.id !== task2.id);
       assert.ok(task3);
@@ -2533,7 +2533,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.click('#notesSubmit');
       await page.waitForFunction(() => {
         const rows = [...document.querySelectorAll('#notesList .note-row:not(.note-draft):not(.is-handled)')];
-        return rows.length === 2 && rows.every((r) => r.textContent.includes('已派发'));
+        return rows.length === 2 && rows.every((r) => r.textContent.includes('已提交'));
       });
       const task1 = (await listTasks(docPath, { status: 'pending' })).tasks[0];
       assert.ok(task1 && task1.items.length === 2);
@@ -2581,7 +2581,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       // 5. Re-submit note B -> agent claims task2 -> SSE transitions UI to locked 处理中 with 0 edit/reopen/delete buttons!
       await page.click('#notesSubmit');
       await page.waitForFunction((id) => (
-        document.querySelector(`#notesList .note-row[data-note-id="${id}"]`)?.textContent?.includes('已派发')
+        document.querySelector(`#notesList .note-row[data-note-id="${id}"]`)?.textContent?.includes('已提交')
       ), nB.note.id);
       const taken = await takeNextTask(docPath);
       assert.equal(taken.task?.status, 'claimed');
@@ -3702,7 +3702,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       await page.click('#notesSubmit');
       await page.waitForFunction(() => {
         const rows = [...document.querySelectorAll('#notesList .note-row:not(.note-draft):not(.is-handled)')];
-        return rows.length === 2 && rows.every((r) => r.textContent.includes('已派发'));
+        return rows.length === 2 && rows.every((r) => r.textContent.includes('已提交'));
       });
       const taken1 = await takeNextTask(docPath);
       assert.equal(taken1.task?.status, 'claimed');
@@ -3750,7 +3750,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
         return Boolean(
           row
           && !row.classList.contains('is-locked')
-          && row.textContent.includes('已派发')
+          && row.textContent.includes('已提交')
           && row.querySelectorAll('.note-reopen-btn').length === 1,
         );
       }), [n1.note.id, n2.note.id]);
@@ -3779,7 +3779,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
             row
             && !row.classList.contains('is-locked')
             && !row.textContent.includes('处理中')
-            && !row.textContent.includes('已派发'),
+            && !row.textContent.includes('已提交'),
           );
         })
         && document.querySelector('#notesSubmit')?.textContent?.includes('(2)')
@@ -3797,7 +3797,7 @@ test('Planners-note Browser E2E (single Chromium instance)', async (t) => {
       // 5. Active Session Lease guard: when superseded, locked-task recovery control is disabled and blocked
       await page.click('#notesSubmit');
       await page.waitForFunction((id) => (
-        document.querySelector(`#notesList .note-row[data-note-id="${id}"]`)?.textContent?.includes('已派发')
+        document.querySelector(`#notesList .note-row[data-note-id="${id}"]`)?.textContent?.includes('已提交')
       ), n1.note.id);
       const taken3 = await takeNextTask(docPath);
       assert.equal(taken3.task?.status, 'claimed');

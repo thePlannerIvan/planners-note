@@ -308,7 +308,7 @@ test('open followed by wait shares ambient ANTIGRAVITY_CONVERSATION_ID lease wit
   let openChildA = null;
   let waitChildA = null;
   try {
-    const agyEnv = { ...process.env, ANTIGRAVITY_CONVERSATION_ID: 'conv-agy-sync-01' };
+    const agyEnv = { ...process.env, CODEX_THREAD_ID: '', ANTIGRAVITY_CONVERSATION_ID: 'conv-agy-sync-01' };
     openChildA = spawn(process.execPath, [CLI, 'open', docA, '--port', '0', '--grace', '0'], {
       cwd: ROOT,
       env: agyEnv,
@@ -389,7 +389,7 @@ test('open followed by wait shares ambient ANTIGRAVITY_CONVERSATION_ID lease wit
   let openChildB = null;
   let waitChildB = null;
   try {
-    const cleanEnv = { ...process.env };
+    const cleanEnv = { ...process.env, CODEX_THREAD_ID: '' };
     delete cleanEnv.ANTIGRAVITY_CONVERSATION_ID;
     openChildB = spawn(process.execPath, [CLI, 'open', docB, '--port', '0', '--grace', '0'], {
       cwd: ROOT,
@@ -452,9 +452,8 @@ test('open followed by wait shares ambient ANTIGRAVITY_CONVERSATION_ID lease wit
     waitChildB = null;
     assert.equal(wokeB.code, 0);
     const wokeJsonB = JSON.parse(wokeB.stdout);
-    assert.equal(wokeJsonB.event, 'task');
-    assert.equal(wokeJsonB.resumed, false);
-    assert.equal(wokeJsonB.task.status, 'claimed', 'Unbound local wait must atomically claim task on wake');
+    assert.equal(wokeJsonB.event, 'timeout');
+    assert.equal((await (await fetch(openInfoB.base_url + '/api/tasks')).json()).tasks[0].status, 'pending');
   } finally {
     if (waitChildB && waitChildB.exitCode === null) waitChildB.kill('SIGTERM');
     if (openChildB && openChildB.exitCode === null) openChildB.kill('SIGTERM');
@@ -481,7 +480,7 @@ test('wait wakes via fs.watch in milliseconds on task dispatch and exits superse
 
     const t0 = Date.now();
     // Surface acquires dsh lease and supersedes wait-sess-1
-    await runCli(['surface', docPath, '--json']);
+    await runCli(['surface', docPath, '--json', '--takeover']);
     const supOut = await supOutPromise;
     assert.equal(supOut.code, 0);
     const supJson = JSON.parse(supOut.stdout);
@@ -515,14 +514,15 @@ test('wait wakes via fs.watch in milliseconds on task dispatch and exits superse
     assert.equal(wakeJson.task.status, 'claimed', 'CLI wait must atomically claim task on wake');
     assert.ok(elapsed < 1000, `Expected fast fs.watch wake (<1000ms), got ${elapsed}ms`);
 
-    // Case 3 (CE-12 CLI + atomic wait + same-session resume): offline unbound task created BEFORE wait
-    // is adopted and atomically claimed on wait (no redundant tasks --take needed), while a foreign-session task stays isolated
+    // Case 3 (CE-12 CLI + atomic wait + same-session resume): same-session task created BEFORE wait
+    // is atomically claimed on wait (no redundant tasks --take needed), while a foreign-session task stays isolated
     await addNote(docPath, { text: 'Foreign task', scope: 'doc' });
     const foreignSub = await submitNotes(docPath, { sessionId: 'sess-foreign-cli' });
     await addNote(docPath, { text: 'Offline unbound task', scope: 'doc' });
-    const offlineSub = await submitNotes(docPath, { sessionId: null });
+    const offlineSub = await submitNotes(docPath, { sessionId: 'wait-sess-3' });
     await new Promise((r) => setTimeout(r, 30));
 
+    await runCli(['surface', docPath, '--json', '--takeover']);
     const waitOffline = await runCli(['wait', docPath, '--session', 'wait-sess-3', '--timeout', '3000']);
     assert.equal(waitOffline.code, 0, waitOffline.stderr);
     const offlineWake = JSON.parse(waitOffline.stdout);

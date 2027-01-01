@@ -263,10 +263,11 @@ export async function reopenNote(docPath, { id } = {}, checkLease = null) {
 
 // ───────────── Unified Tasks (notes / flag_verify) ─────────────
 
-function createTaskRecord({ file, digest, kind, priority, sessionId, text, items = [], anchor = null }) {
+function createTaskRecord({ activeDelivery, file, digest, kind, priority, sessionId, text, items = [], anchor = null }) {
   const nowIso = new Date().toISOString();
   return {
     id: genId('t'),
+    ...(activeDelivery ? { active_delivery: true, delivery_host: activeLeaseSession(file)?.runtime } : {}),
     kind,
     priority,
     status: 'pending',
@@ -282,7 +283,7 @@ function createTaskRecord({ file, digest, kind, priority, sessionId, text, items
   };
 }
 
-export async function submitNotes(docPath, { sessionId = null } = {}, checkLease = null) {
+export async function submitNotes(docPath, { sessionId = null, activeDelivery = false } = {}, checkLease = null) {
   return withDocLock(docPath, () => {
     checkLease?.();
     const { file, raw, sha256: digest } = readDiskDoc(docPath);
@@ -300,6 +301,7 @@ export async function submitNotes(docPath, { sessionId = null } = {}, checkLease
     }));
     const summaryText = formatNotesTaskSummary(items);
     const task = createTaskRecord({
+      activeDelivery,
       file,
       digest,
       kind: 'notes',
@@ -329,7 +331,7 @@ function formatFlagTaskSummary(items) {
   }).join('\n');
 }
 
-export async function dispatchFlags(docPath, { ids, sessionId = null, bindToken = null, allowUnbound = true } = {}) {
+export async function dispatchFlags(docPath, { activeDelivery = false, ids, sessionId = null, bindToken = null, allowUnbound = true } = {}) {
   return withDocLock(docPath, () => {
     const { bound, lease } = verifyLeaseUnlocked(docPath, { sessionId, bindToken, allowUnbound });
     const taskSession = bound ? lease.session_id : (lease.session_id ? null : normalizeTaskSessionId(sessionId));
@@ -375,6 +377,7 @@ export async function dispatchFlags(docPath, { ids, sessionId = null, bindToken 
 
     const text = formatFlagTaskSummary(items);
     const task = createTaskRecord({
+      activeDelivery,
       file, digest, kind: 'flag_verify', priority: 'normal', sessionId: taskSession, text, items,
     });
     store.tasks.push(task);
@@ -424,8 +427,15 @@ function activeLeaseSession(file) {
   if (!sid) return null;
   return {
     sessionId: sid,
+    runtime: lease.runtime,
     bound: lease.require_token !== false && Boolean(lease.bind_token),
   };
+}
+
+function ownsActiveBatch(file, task, sessionId) {
+  const lease = activeLeaseSession(file);
+  return Boolean(sessionId && lease?.bound && lease.sessionId === sessionId
+    && task.session_id === sessionId && lease.runtime === task.delivery_host);
 }
 
 function compareTasksByPriority(a, b) {
@@ -436,17 +446,17 @@ function compareTasksByPriority(a, b) {
 }
 
 /**
- * Pure eligibility predicate shared by `wait.mjs` lock-free pre-check and locked queue consumers:
+ * Eligibility for an explicit manual pickup:
  * - Unbound offline tasks (`!task.session_id` or unbound placeholder `local-<pid>` / `planners-note/<bucket>`)
  *   are ALWAYS eligible for adoption by any active session.
- * - Explicitly bound tasks are ONLY eligible when `sessionId` matches (or no session filter applies).
+ * - Explicitly bound tasks are ONLY eligible when `sessionId` matches.
  */
 export function isTaskEligibleForSession(task, sessionId = null) {
   if (!task || task.status !== 'pending') return false;
   const taskSid = normalizeTaskSessionId(task.session_id);
   const callerSid = normalizeSessionId(sessionId);
   if (!taskSid) return true;
-  if (!callerSid) return true;
+  if (!callerSid) return false;
   return taskSid === callerSid;
 }
 
@@ -462,6 +472,11 @@ export function isResumableClaimedTaskForSession(task, sessionId = null) {
   return Boolean(taskSid && taskSid === callerSid);
 }
 
+export function isWaiterCandidate(task, sessionId) {
+  return !task.active_delivery && task.status === 'pending' && Boolean(sessionId)
+    && normalizeTaskSessionId(task.session_id) === sessionId;
+}
+
 export async function takeNextTask(docPath, { sessionId = null, session_id = null } = {}) {
   const requestedSid = sessionId ?? session_id;
   return withDocLock(docPath, () => {
@@ -473,7 +488,7 @@ export async function takeNextTask(docPath, { sessionId = null, session_id = nul
     const adoptSid = explicitSid ?? (leaseInfo?.bound ? leaseInfo.sessionId : null);
 
     const pending = store.tasks
-      .filter((t) => isTaskEligibleForSession(t, filterSid))
+      .filter((t) => !t.active_delivery && isTaskEligibleForSession(t, filterSid))
       .sort(compareTasksByPriority);
     const next = pending[0];
     if (!next) return { ok: true, task: null };
@@ -502,12 +517,17 @@ export async function claimTask(docPath, opts = {}) {
     if (task.status === 'completed') {
       fail('task_state', `Only pending tasks can be claimed (task ${taskId} is completed)`);
     }
+    const owner = normalizeTaskSessionId(task.session_id);
+    if ((owner && callerSid && owner !== callerSid) ||
+        (task.active_delivery && !ownsActiveBatch(file, task, callerSid))) {
+      fail('task_state', 'This batch belongs to a different session or lease');
+    }
     if (task.status === 'claimed') {
       const ownerSid = normalizeTaskSessionId(task.session_id);
       if (ownerSid !== callerSid) {
         fail('task_state', `Task ${taskId} is already claimed by ${ownerSid ? `session ${ownerSid}` : 'another caller'}`);
       }
-      return { ok: true, task };
+      return { ok: true, task, resumed: true };
     }
     if (task.status !== 'pending') {
       fail('task_state', `Only pending tasks can be claimed (task ${taskId} is ${task.status})`);
@@ -518,7 +538,7 @@ export async function claimTask(docPath, opts = {}) {
     task.status = 'claimed';
     task.claimed_at = new Date().toISOString();
     writeStore(queuePathFor(file), store);
-    return { ok: true, task };
+    return { ok: true, task, resumed: false };
   });
 }
 
@@ -543,7 +563,7 @@ export async function releaseTask(docPath, opts = {}, checkLease = null) {
     }
     task.status = 'pending';
     task.claimed_at = null;
-    task.session_id = null;
+    if (!task.active_delivery) task.session_id = null;
     writeStore(queuePathFor(file), store);
     return {
       ok: true,
@@ -635,6 +655,9 @@ export async function completeTask(docPath, opts = {}) {
     // A release lets a different session pick up the same task ID and revised notes.
     // Keep legacy unscoped requests valid, but never discard an explicit claimant.
     const caller = normalizeSessionId(opts.session_id);
+    if (task.active_delivery && (task.status !== 'claimed' || !ownsActiveBatch(file, task, caller))) {
+      fail('task_state', 'This session no longer owns the task.');
+    }
     if (caller && normalizeTaskSessionId(task.session_id) !== caller) {
       fail('task_state', 'This session no longer owns the task. Check the active task before completing it.');
     }
@@ -667,8 +690,7 @@ export async function completeTask(docPath, opts = {}) {
  * 1. If `allowResume` is enabled and `queue.json` already holds an unfinished `claimed`
  *    task owned by the caller's bound `session_id`, immediately return it (`resumed: true`)
  *    without mutating disk so a restarted same-session Agent never deadlocks behind its own lock.
- * 2. Otherwise select the highest-priority oldest eligible `pending` task (unconditionally
- *    adopting offline unbound `session_id: null` tasks while strictly isolating other sessions),
+ * 2. Otherwise select the oldest eligible same-session backup task by priority,
  *    atomically transition `pending -> claimed`, bind `session_id` and `claimed_at`, persist once,
  *    and return `{ ok: true, task, resumed: false }`.
  */
@@ -707,7 +729,7 @@ export async function claimNextWaiterTask(docPath, {
 
     if (allowResume) {
       const resumable = store.tasks
-        .filter((t) => isResumableClaimedTaskForSession(t, callerSid))
+        .filter((t) => !t.active_delivery && isResumableClaimedTaskForSession(t, callerSid))
         .sort(compareTasksByPriority);
       if (resumable[0]) {
         return { ok: true, task: structuredClone(resumable[0]), resumed: true };
@@ -715,13 +737,10 @@ export async function claimNextWaiterTask(docPath, {
     }
 
     const pending = store.tasks
-      .filter((t) => isTaskEligibleForSession(t, callerSid))
+      .filter((t) => isWaiterCandidate(t, callerSid))
       .sort(compareTasksByPriority);
     const task = pending[0];
     if (!task) return { ok: true, task: null, resumed: false };
-    if (!normalizeTaskSessionId(task.session_id) && callerSid) {
-      task.session_id = callerSid;
-    }
     task.status = 'claimed';
     task.claimed_at = new Date().toISOString();
     writeStore(queuePathFor(file), store);

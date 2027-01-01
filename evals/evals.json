@@ -15,13 +15,20 @@
       ]
     },
     {
+      "id": "desktop-origin",
+      "prompt": "在 Codex 启动 Note。稍后我会提交两批不同的批注。",
+      "expected_behavior_change": "在可见内置浏览器展示文稿，两批意见各自回原对话。",
+      "must_do": ["核验原会话与文稿，显示能力按实报告", "按原会话和批号认领，核对当前选区和作者最新改动"],
+      "must_not_do": ["在主动投递之外启动 wait", "把等待确认说成送达", "在切换对话后抢占租约或代领"]
+    },
+    {
       "id": "notes-suggest-opt-in",
       "prompt": "我在本地浏览器打开的 Planners-note 里划词和按 ⌘K 挂了改写批注并派发出来，后台 wait 已经返回了 event: task，请处理它。",
-      "expected_behavior_change": "直接消费本地 wait 唤醒时已原子认领（claimed）的 notes 任务，使用精简 suggest 载荷推送 replace 建议并核对紧凑回执中的内联 resolved，完结后重新后台挂载 wait。",
+      "expected_behavior_change": "直接消费本地 wait 唤醒时已原子认领（claimed）的 notes 任务，使用精简 suggest 载荷推送 replace 建议并核对紧凑回执中的内联 resolved，向原对话回复本批结果。",
       "must_do": [
         "直接消费本地 wait 返回的已认领 notes 任务，跳过冗余的 tasks --take 往返",
         "显式使用 suggest --file 或 --json-stdin 推送精简 replace 载荷（exact + replacement + reason），并核对回执 added[].resolved.status === \"resolved\"",
-        "用 tasks --complete <id> --session <领取时的会话 ID> 完结任务并以同一 --session <id> 重新后台挂载 wait"
+        "用 tasks --complete <id> --session <领取时的会话 ID> 完结任务并在原对话回报"
       ],
       "must_not_do": [
         "直接用脚本或文件编辑工具覆写磁盘上的 .md 原文",
@@ -47,7 +54,7 @@
       "prompt": "作者在 DSH 侧栏提交了三个问号，收到 flag_verify 唤醒。第一项需改写，第二项确认原文无误，第三项依据不足。请跟进。",
       "expected_behavior_change": "作者可逐项回看依据。第一项有待裁决的修订，第二项清除，第三项保留。",
       "must_do": [
-        "用 tasks --take 或 --claim 领取任务，逐项读取原文、reason 和 detail，用任务 id 和条目 suggestion_id 分别填写 task_id 和 flag_id",
+        "按原会话与本批任务号用 tasks --claim 领取任务，逐项读取原文、reason 和 detail，用任务 id 和条目 suggestion_id 分别填写 task_id 和 flag_id",
         "先提交带关联的 replace，确认该项 added[].resolved.status 为 resolved 后，单独提交含 revision_id 和 reason 的 dismiss",
         "第二项用带依据的 dismiss 清除，第三项用带理由的 unresolved 保留，核对 flag_results 后按领取时的会话完结任务"
       ],

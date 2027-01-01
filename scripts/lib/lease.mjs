@@ -27,7 +27,7 @@ export { isPidAlive };
 
 export const LEASE_CONTRACT = 'planners-note-lease/1';
 export const PRESENCE_CONTRACT = 'planners-note-presence/1';
-export const LEASE_RUNTIMES = ['antigravity', 'dsh', 'local'];
+export const LEASE_RUNTIMES = ['codex', 'antigravity', 'dsh', 'local'];
 
 const fail = (code, message, details = null) => {
   const err = Error(message);
@@ -48,21 +48,24 @@ export function sessionShortOf(sessionId) {
 export function resolveAmbientSession({ sessionId = null, runtime = null, env = process.env } = {}) {
   const explicitSession = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null;
   const explicitRuntime = typeof runtime === 'string' && runtime.trim() ? runtime.trim() : null;
-  const envSession = (env?.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;
+  const codex = env?.CODEX_THREAD_ID?.trim();
+  const agy = env?.ANTIGRAVITY_CONVERSATION_ID?.trim();
+  const envSession = codex && agy ? null : codex || agy || null;
+  const envRuntime = agy ? 'antigravity' : 'codex';
   if (explicitSession) {
     return {
       sessionId: explicitSession,
-      runtime: explicitRuntime || (envSession && explicitSession === envSession ? 'antigravity' : 'local'),
+      runtime: explicitRuntime || (envSession && explicitSession === envSession ? envRuntime : 'local'),
       explicit: true,
     };
   }
-  if (explicitRuntime && explicitRuntime !== 'antigravity') {
+  if (explicitRuntime && explicitRuntime !== envRuntime) {
     return { sessionId: null, runtime: explicitRuntime, explicit: false };
   }
   if (envSession) {
     return {
       sessionId: envSession,
-      runtime: explicitRuntime || 'antigravity',
+      runtime: explicitRuntime || envRuntime,
       explicit: false,
     };
   }
@@ -315,6 +318,7 @@ export async function acquireLease(docPath, {
   bindToken = null,
   runtime = 'local',
   preserveRuntime = false,
+  takeover = true,
   ownerPid = process.pid,
   waiter = false,
   requireToken = true,
@@ -349,6 +353,12 @@ export async function acquireLease(docPath, {
       : ((typeof bindToken === 'string' && bindToken.trim())
         ? bindToken.trim()
         : (sameSession && prev?.bind_token ? prev.bind_token : `tok_${randomBytes(12).toString('hex')}`));
+
+    if (!takeover && prev?.bind_token && prev.require_token !== false && (
+      !sameSession || explicitNewToken || !requireToken || effectiveRuntime !== prev.runtime
+    )) {
+      fail('lease_busy', '文档由另一会话持有。请回到原会话，或确认交接后使用 --takeover。');
+    }
 
     let superseded = null;
     if (prev && (!sameSession || explicitNewToken || (!requireToken && prev.bind_token))) {

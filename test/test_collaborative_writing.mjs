@@ -34,7 +34,7 @@ for (const narrow of [false, true]) {
     const draft = page.getByPlaceholder(/写下批注/);
     await draft.fill('避免因果过度推断。');
     await draft.press('ControlOrMeta+Enter');
-    await page.getByText('已派发', { exact: true }).waitFor();
+    await page.getByText('已提交', { exact: true }).waitFor();
     if (narrow && await button(/^收起批注$/).count()) await page.keyboard.press('Escape');
     const [job] = (await listTasks(docPath)).tasks;
     assert.equal(job.kind, 'notes');

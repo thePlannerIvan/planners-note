@@ -46,7 +46,7 @@ test('明确指定或清空范围只处理授权修订，重叠双方与外部�
   assert.deepEqual(out.applied_ids, ['first']);
   assert.deepEqual(new Set(out.skipped_ids), new Set(['whole', 'part', conflict, 'question', 'missing']));
   assert.deepEqual((await accept(['part'])).applied_ids, []);
-  const other = await startServer({ ...options, sessionId: 'other' });
+  const other = await startServer({ ...options, takeover: true, sessionId: 'other' });
   t.after(() => other.close());
   assert.equal((await accept(['last'])).code, 'session_superseded');
   assert.equal(readFileSync(docPath, 'utf8'), original.replace('甲方', '作者'));

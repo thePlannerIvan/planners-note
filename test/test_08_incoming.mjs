@@ -121,7 +121,7 @@ test('本地监听离线可写，组合期间收到会话接管事件立即只�
   const text = readFileSync(docPath, 'utf8');
   assert.match(text, /修改/);
   await startComposition(page, '正在输入。');
-  const next = await startServer({ docPath, sessionId: 'new', port: 0, idleExitGraceMs: 0 });
+  const next = await startServer({ docPath, takeover: true, sessionId: 'new', port: 0, idleExitGraceMs: 0 });
   t.after(() => next.close());
   await page.getByText(/已被.*接管.*禁用/).first().waitFor();
   assert.equal(await page.getByText(/正在输入。/).first().evaluate((p) => p.isContentEditable), false);
@@ -132,7 +132,7 @@ test('侧栏未收到 changed 事件时也从保存回执识别接管并停止�
   const note = await openNote(t, '侧栏离线写作。\n', { server: { sessionId: 'old' } });
   if (!note) return;
   const { browser, dir, docPath } = note;
-  const surface = await buildSurface({ docPath });
+  const surface = await buildSurface({ docPath, takeover: true });
   const page = await browser.newPage();
   page.setDefaultTimeout(5000);
   // Connect the actual sidebar command worker without a change feed.
@@ -148,7 +148,7 @@ test('侧栏未收到 changed 事件时也从保存回执识别接管并停止�
   const paragraph = page.getByText('侧栏离线写作。', { exact: true });
   await paragraph.click();
   assert.equal(await paragraph.evaluate((p) => p.isContentEditable), true);
-  const next = await startServer({ docPath, sessionId: 'new', port: 0, idleExitGraceMs: 0 });
+  const next = await startServer({ docPath, takeover: true, sessionId: 'new', port: 0, idleExitGraceMs: 0 });
   t.after(() => next.close());
   await page.keyboard.insertText('手写');
   await page.getByText(/已被.*接管.*禁用/).first().waitFor();

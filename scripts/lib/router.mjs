@@ -190,9 +190,9 @@ export const ROUTES = Object.freeze({
     http: Object.freeze({ method: 'POST', path: '/api/flags/verify' }),
     mutating: true,
     requireLease: true,
-    handler: async ({ docPath, body, auth, verifiedLease, deliverTask, emit }) => {
+    handler: async ({ docPath, body, auth, verifiedLease, activeDelivery, deliverTask, emit }) => {
       const out = await dispatchFlags(docPath, {
-        ids: body.ids, ...auth, allowUnbound: !verifiedLease.bound,
+        ids: body.ids, activeDelivery, ...auth, allowUnbound: !verifiedLease.bound,
       });
       if (!out.created) return { ...out, dispatch: defaultDeliverTask(out.task) };
       const dispatch = await (deliverTask ?? defaultDeliverTask)(out.task);
@@ -271,8 +271,9 @@ export const ROUTES = Object.freeze({
     http: Object.freeze({ method: 'POST', path: '/api/note/submit' }),
     mutating: true,
     requireLease: true,
-    handler: async ({ docPath, auth, activeSessionId, verifiedLease, deliverTask, checkLease, emit }) => {
+    handler: async ({ docPath, auth, activeSessionId, verifiedLease, activeDelivery, deliverTask, checkLease, emit }) => {
       const out = await submitNotes(docPath, {
+        activeDelivery,
         sessionId: resolveTaskSessionId(verifiedLease, auth, activeSessionId),
       }, checkLease);
       const dispatch = await (deliverTask ?? defaultDeliverTask)(out.task);
@@ -446,6 +447,7 @@ export async function dispatchRoute(route, body = {}, ctx = {}) {
     activeSessionId: ctx.activeSessionId ?? null,
     verifiedLease,
     checkLease: () => verifyLeaseUnlocked(ctx.docPath, { ...auth, allowUnbound: ctx.allowUnbound ?? true }),
+    activeDelivery: ctx.activeDelivery === true,
     deliverTask: ctx.deliverTask ?? null,
     emit: ctx.emit ?? null,
   });

@@ -9,7 +9,10 @@
 - **`会话租约（Session Lease）`与`监听在线态（Waiter Presence）`解耦**：
   - `lease.json` 绑定单文档唯一活跃 `session_id` + `bind_token`，绑定后持续有效直至新会话显式接管（无 5 秒伪 TTL），被接管旧会话记入 `lease-history.json`；
   - `presence.json` 独立记录 `wait` 在线态（仅上线/下线真实跃迁写盘并附 PID 存活兜底，与写权鉴权完全解耦；本地 HTTP 服务通过 `fs.watch` 感知变更并在 25 s SSE 保活与 `/api/lease`、`/api/doc` 读取时按需检测 PID 存活，闲置期零 250 ms 轮询）；
-  - 离线无归属任务（`session_id: null`）在活跃会话调用 `wait` 或 `tasks --take` 时自动收拢认领，同时严格隔离归属其他会话的任务；本地 `wait` 唤醒时在写锁内直接原子流转 `pending → claimed`（`resumed: false`），启动阻塞前若已存在同会话未完结的 `claimed` 任务则立即浮现续接（`resumed: true`）；
+  - 原对话主动通知使用 `task.id` 作为 `submissionId`。任务写入时标明 `active_delivery: true`，仅原会话可按号认领与完结。主动批次永不进入备用监听或 `--take`。释放保留原绑定。会话交接只能由用户明确触发。
+  - 同会话的备用 `wait` 在锁内认领 `pending → claimed`，重入返回 `resumed: true`。无归属任务（`session_id: null`）只允许明确核对后手动认领。
+  - 桌面 CLI 从当前环境解析原会话，ESM 由调用方显式指定 `startServer({docPath, desktop: true})`。本地主动通道从已安装同级 Core 加载，由服务端保存提交快照并查询回执。Dock 从各请求的宿主信封绑定会话，通过桥传递任务号。认领后须以最新可处理条目为准，尊重待领取阶段的撤回。
+  - `accepted-unverified` 显示等待确认，只有 `queued` 可显示已进入原对话队列。认领和完结以 Note 业务记录为准。恢复先查原批记录，不能从连接状态推断送达。
   - 所有写操作在 `write.lock/`（先建含 `owner.json` 的临时目录再原子 `rename`，释放严格校验 `nonce`）互斥下先校验租约。
 - **`三路合并`与有限`版本历史`**：外部修改磁盘 `.md` 时，基于 `baseline.json`（128 槽 CAS 索引）按段落执行三路合并，仅同一段落双方冲突或删改冲突时保留块边界并生成 `source: "external"` 的 `replace` 建议；基线不可考时拒绝静默覆盖并返回 `baseline_missing`（HTTP 409，附 `editor_summary` 与 `disk_summary`），供用户显式选择覆盖磁盘（`force: true`）、重新加载磁盘或保留对比（`compare: true`，保持磁盘不覆写并生成 `source: "external"` 逐段对比建议）；每次落盘写前向 `history/`（上限 50 份，纯规范 CAS 瘦元数据指向共享 `blobs/` 对象池）归档。
 

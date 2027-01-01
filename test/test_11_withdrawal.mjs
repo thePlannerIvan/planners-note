@@ -88,7 +88,7 @@ test('B8: undo restores the checked flag only while its dismissal, lease and anc
   await pushSuggestions(docPath, { dismiss: [id] });
   assert.equal((await decide('reopen', again.suggestion.updated_at)).code, 'review_changed');
   assert.equal((await current()).status, 'dismissed');
-  const next = await startServer({ docPath, sessionId: 'next' });
+  const next = await startServer({ docPath, takeover: true, sessionId: 'next' });
   t.after(() => next.close());
   assert.equal((await decide('reopen', version)).code, 'session_superseded');
   assert.equal((await withdraw([id])).code, 'session_superseded');

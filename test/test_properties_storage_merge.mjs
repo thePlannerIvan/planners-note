@@ -538,7 +538,7 @@ test('CE-5: evicted or unknown base_sha fails closed (409 baseline_missing) with
     assert.equal(readFileSync(docPath, 'utf8'), diskV130);
 
     // 3. Command router `runCommand` (`route: 'sync'`) -> baseline_missing & disk untouched
-    const built = await buildSurface({ docPath });
+    const built = await buildSurface({ docPath, takeover: true });
     const surface = {
       file: built.surface_path,
       base: join(dir, '.planners-note', built.surface.id.split('/')[1]),

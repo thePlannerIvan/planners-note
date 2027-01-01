@@ -261,26 +261,26 @@ test('CE-12 + Ticket #03: wait atomically claims pending->claimed (locking linke
   try {
     // 1. Offline task created BEFORE any session starts wait (CE-12 exact counterexample)
     const n1 = await addNote(docPath, { text: 'Offline note submitted while agent away', scope: 'doc' });
-    const offlineSub = await submitNotes(docPath, { sessionId: null });
-    assert.equal(offlineSub.task.session_id, null);
+    const offlineSub = await submitNotes(docPath, { sessionId: 'sess-online-1' });
+    assert.equal(offlineSub.task.session_id, 'sess-online-1');
     assert.equal('acked_by_waiter' in offlineSub.task, false, 'acked_by_waiter must be completely deleted from task records');
 
     await new Promise((r) => setTimeout(r, 30));
 
-    // Active session starts wait -> MUST immediately wake, adopt, and atomically claim (pending -> claimed)
+    // Active session starts wait -> MUST immediately wake and atomically claim (pending -> claimed)
     const woke = await waitForTask({
       docPath,
       sessionId: 'sess-online-1',
       timeoutMs: 1500,
     });
     assert.equal(woke.ok, true);
-    assert.equal(woke.event, 'task', `Expected wait to wake on offline unbound task, got ${JSON.stringify(woke)}`);
+    assert.equal(woke.event, 'task', `Expected wait to wake on same-session task, got ${JSON.stringify(woke)}`);
     assert.equal(woke.resumed, false, 'Fresh wake-and-claim must report resumed: false');
     assert.equal(woke.session_id, 'sess-online-1');
     assert.equal(woke.task.id, offlineSub.task.id);
     assert.equal(woke.task.status, 'claimed', 'Local wait must atomically transition pending -> claimed');
     assert.ok(woke.task.claimed_at, 'Atomically claimed task must set claimed_at');
-    assert.equal(woke.task.session_id, 'sess-online-1', 'Waiter must adopt unbound task to active session');
+    assert.equal(woke.task.session_id, 'sess-online-1', 'Waiter must preserve the active session');
     assert.equal('acked_by_waiter' in woke.task, false, 'acked_by_waiter must be deleted from task records');
 
     // Persisted in queue.json as claimed; linked submitted note is IMMEDIATELY locked (zero pending-to-claimed edit race!)
@@ -360,6 +360,7 @@ test('CE-12 + Ticket #03: wait atomically claims pending->claimed (locking linke
     assert.equal(waitForeignClaimedTimeout.event, 'timeout', 'Must never resume another session claimed task');
 
     // Foreign session DOES immediately resume its own claimed task
+    await acquireLease(docPath, { sessionId: 'sess-foreign' });
     const foreignResumed = await waitForTask({
       docPath,
       sessionId: 'sess-foreign',
@@ -610,7 +611,7 @@ test('property (P19 / CE-10 / CE-12): lease, presence, dead-PID fallback & offli
               return;
             }
             const expected = st.tasks.find(
-              (t) => t.status === 'pending' && (!t.sessionId || t.sessionId === sid),
+              (t) => t.status === 'pending' && t.sessionId === sid,
             );
             if (!expected) {
               assert.equal(res.task, null);

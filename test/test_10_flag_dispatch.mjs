@@ -43,12 +43,13 @@ test('explicit requests validate each checked flag against the latest original t
   assert.equal(readFileSync(docPath, 'utf8'), edited);
 });
 
-test('concurrent overlapping dispatches wake once per new batch, then retry after completion or cancellation', async (t) => {
+test('unbound overlapping dispatches save once per new batch without waking, then retry after completion or cancellation', async (t) => {
   const { docPath, command } = await draft(t);
   await command('suggest_decide', { id: 'c', decision: 'check' });
   const send = ids => command('flags_verify', { ids });
   const receipts = await Promise.all([send(['a','b']), send(['b','c']), send(['a','b'])]);
-  assert.equal(receipts.filter(r => r.dispatch.channel === 'wake').length, 2);
+  assert.equal(receipts.filter(r => r.created).length, 2);
+  assert.ok(receipts.every(r => r.dispatch.channel === 'tasks'));
   const active = (await listTasks(docPath)).tasks;
   assert.deepEqual(active.flatMap(task => task.items.map(item => item.suggestion_id)).sort(), ['a','b','c']);
   const owner = active.find(task => task.items.some(item => item.suggestion_id === 'b'));
@@ -75,7 +76,7 @@ test('takeover queued during authorization prevents dispatch with the superseded
   t.after(() => old.close());
   const [receipt, current] = await Promise.all([
     command('flags_verify', { session_id: old.sessionId, bind_token: old.bindToken }),
-    startServer({ docPath, sessionId: 'current' }),
+    startServer({ docPath, takeover: true, sessionId: 'current' }),
   ]);
   t.after(() => current.close());
   assert.equal(receipt.code, 'session_superseded');
@@ -218,7 +219,7 @@ test('接管排在授权之后、写入之前时，旧窗口不能增删或派�
     ['note_delete', { id: note.id }],
     ['restore', { id: history.versions[0].id }],
   ].map(([route, body]) => command(route, { ...body, session_id: old.sessionId, bind_token: old.bindToken }));
-  const current = await startServer({ docPath, sessionId: 'current' });
+  const current = await startServer({ docPath, takeover: true, sessionId: 'current' });
   t.after(() => current.close());
   for (const res of await Promise.all(pending)) assert.equal(res.code, 'session_superseded');
   assert.deepEqual((await command('notes')).notes.map(n => n.text), ['初始批注']);

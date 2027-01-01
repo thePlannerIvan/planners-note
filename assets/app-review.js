@@ -55,7 +55,7 @@
 
     function taskLabel(task) {
       if (!task) return '';
-      return task.status === 'claimed' ? '跟进中' : (canWake?.() ? '待领取' : '已排队');
+      return task.status === 'claimed' ? '跟进中' : globalThis.AppTransport?.deliveryLabel(task) || (canWake?.() ? '待领取' : '已排队');
     }
 
     function flagSubmitButton(count, drawer = false) {

@@ -273,7 +273,9 @@
     const busyTasks = tasksState.filter((t) => t.status === 'pending' || t.status === 'claimed');
     const busy = busyTasks.length > 0;
     const claimed = busyTasks.some(t => t.status === 'claimed');
-    const online = isSidebar ? transport.canWake : Boolean(effectiveLease?.waiter_online);
+    const direct = Boolean(effectiveLease?.active_delivery);
+    const online = direct || Boolean(effectiveLease?.waiter_online);
+    const progress = claimed ? '处理中' : AppTransport.deliveryLabel(busyTasks.at(-1)) || '待领取';
 
     const prevSuperseded = leaseSuperseded;
     const isSuperseded = effectiveLease?.status === 'superseded';
@@ -281,7 +283,7 @@
       ? 'superseded'
       : (busy ? 'busy' : (online ? 'online' : 'offline'));
     const takenBy = isSuperseded ? (effectiveLease.taken_by || '另一会话') : '';
-    const nextLeaseUiSig = `${nextMode}|${claimed}|${online}|${sessionDisplay}|${shortId}|${takenBy}|${isSidebar ? 1 : 0}`;
+    const nextLeaseUiSig = `${nextMode}|${progress}|${claimed}|${online}|${sessionDisplay}|${shortId}|${takenBy}|${isSidebar ? 1 : 0}`;
 
     if (nextLeaseUiSig === lastLeaseUiSig && prevSuperseded === isSuperseded) {
       return;
@@ -323,13 +325,13 @@
     if (badge) badge.className = 'status-pill is-' + nextMode;
     if (badgeText) {
       badgeText.hidden = !busy;
-      badgeText.textContent = busy ? (claimed ? '处理中' : '待领取') : '';
+      badgeText.textContent = busy ? progress : '';
     }
     if (popTitle) popTitle.textContent = busy
-      ? (claimed ? '任务处理中' : '任务待领取')
-      : online ? '当前对话在线' : '监听离线';
+      ? progress
+      : online ? '已绑定原对话' : '监听离线';
     if (popSession) popSession.textContent = sessionDisplay;
-    if (popChannel) popChannel.textContent = isSidebar && online ? '侧栏直接唤醒'
+    if (popChannel) popChannel.textContent = direct ? '提交后通知原对话'
       : online ? '监听在线，提交后即时唤醒' : '监听离线，提交后暂存本地';
     if (prevSuperseded !== leaseSuperseded && editor) {
       notesCtrl?.renderNotes?.();
@@ -835,7 +837,7 @@
       document.title = `${baseTitle} · Planners-note`;
 
       tasksState = doc.tasks ?? [];
-      if (!bindToken && doc.lease && !doc.lease.bound && doc.lease.session_id && doc.lease.status !== 'superseded' && doc.lease.status !== 'idle') {
+      if (!bindToken && doc.lease && (!doc.lease.bound || (transport.mode === 'sidebar' && doc.lease.active_delivery)) && doc.lease.session_id && doc.lease.status !== 'superseded' && doc.lease.status !== 'idle') {
         sessionId = doc.lease.session_id;
       }
       latestLease = resolveClientLease(doc.lease ?? null);
@@ -856,7 +858,7 @@
       reviewCtrl = AppReview.createReviewController({
         hasPendingConflict: () => syncCtrl.hasPendingConflict(),
         adoptDisk: () => syncCtrl.adoptDisk(),
-        canWake: () => transport?.mode === 'sidebar' ? transport.canWake : Boolean(latestLease?.waiter_online),
+        canWake: () => Boolean(latestLease?.active_delivery || latestLease?.waiter_online),
         getLayout: () => layout,
         ui,
         getEditor: () => editor,

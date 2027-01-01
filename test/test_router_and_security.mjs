@@ -553,8 +553,8 @@ test('unified router module is single source of truth shared by HTTP server, run
     assert.equal(cSub.task.kind, 'notes');
     assert.equal(wSub.task.kind, 'notes');
     assert.equal(hSub.data.dispatch.channel, 'tasks');
-    assert.equal(cSub.dispatch.channel, 'wake');
-    assert.equal(wSub.dispatch.channel, 'wake');
+    assert.equal(cSub.dispatch.channel, 'tasks');
+    assert.equal(wSub.dispatch.channel, 'tasks');
 
     // 4. suggest_decide (check flag) + flags_verify + suggest_accept_all
     const hChk = await postJson(srv.baseUrl, '/api/suggest/decide', { id: 's_flg_1', decision: 'check' });
@@ -784,7 +784,7 @@ test('regression (Fix #4): unbound local & offline DSH tasks are tagged session_
   try {
     // 1. Local `open` without --session AFTER a prior bound session (triggers unbound local-<pid> lease)
     await acquireLease(docPath, { sessionId: 'prior-sess', runtime: 'local', requireToken: true });
-    const srv = await startServer({ docPath, port: 0, idleExitGraceMs: 0 });
+    const srv = await startServer({ docPath, takeover: true, port: 0, idleExitGraceMs: 0 });
     try {
       const openRes = await (await fetch(`${srv.baseUrl}/api/doc`)).json();
       assert.equal(openRes.lease.bound, false);
@@ -802,15 +802,13 @@ test('regression (Fix #4): unbound local & offline DSH tasks are tagged session_
       assert.equal(subRes.status, 200);
       assert.equal(subRes.data.task.session_id, null, 'Unbound local note_submit must tag task session_id: null');
 
-      // Explicit agent session wakes immediately via waitForTask, adopts AND atomically claims the task
-      const wake = await waitForTask({ docPath, sessionId: 'agent-1', timeoutMs: 2000, fallbackMs: 100 });
-      assert.equal(wake.event, 'task');
-      assert.equal(wake.resumed, false);
+      // Only an explicit pickup may adopt this task
+      const wake = await takeNextTask(docPath, { sessionId: 'agent-1' });
       assert.equal(wake.task.id, subRes.data.task.id);
       assert.equal(wake.task.status, 'claimed');
       assert.equal(wake.task.session_id, 'agent-1');
 
-      // Already claimed atomically by wait -> takeNextTask returns null (no redundant round-trip)
+      // Already claimed atomically -> takeNextTask returns null (no redundant round-trip)
       const taken = await takeNextTask(docPath, { sessionId: 'agent-1' });
       assert.equal(taken.task, null);
     } finally {
@@ -818,7 +816,7 @@ test('regression (Fix #4): unbound local & offline DSH tasks are tagged session_
     }
 
     // 2. DSH offline surface (`planners-note/<bucket>`, requireToken: false)
-    const built = await buildSurface({ docPath });
+    const built = await buildSurface({ docPath, takeover: true });
     const surface = {
       file: built.surface_path,
       base: join(docDir, '.planners-note', built.surface.id.split('/')[1]),

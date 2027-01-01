@@ -10,6 +10,7 @@ import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { desktopFeedback } from './desktop-feedback.mjs';
 import { readAssetCached } from './assets.mjs';
 import { sha256, stateDirFor, watchDir } from './doc-io.mjs';
 import { acquireLease, isPidAlive, readLease, readPublicLeaseSync } from './lease.mjs';
@@ -116,6 +117,8 @@ export async function startServer({
   bindToken = null,
   runtime = 'local',
   onTask = null,
+  takeover = false,
+  desktop = false,
   idleExitGraceMs = DEFAULT_IDLE_EXIT_GRACE_MS,
   sseKeepaliveMs = DEFAULT_SSE_KEEPALIVE_MS,
   onClose = null,
@@ -125,6 +128,15 @@ export async function startServer({
   const file = realpathSync(resolve(docPath));
   if (!statSync(file).isFile()) throw Error(`Not a file: ${file}`);
 
+  const feedback = await desktopFeedback(file, desktop);
+  if (feedback) {
+    if (sessionId && sessionId !== feedback.origin.thread) {
+      throw Object.assign(Error('启动会话与指定会话不符'), { code: 'lease_busy' });
+    }
+    sessionId = feedback.origin.thread;
+    runtime = feedback.origin.host;
+  }
+  const activeDelivery = Boolean(feedback?.submit);
   const boundRequested = Boolean(sessionId || bindToken);
   let activeSessionId = null;
   let activeBindToken = null;
@@ -135,6 +147,7 @@ export async function startServer({
       runtime,
       ownerPid: process.pid,
       waiter: false,
+      takeover,
       requireToken: true,
     });
     activeSessionId = acquired.lease.session_id;
@@ -145,6 +158,7 @@ export async function startServer({
       runtime,
       ownerPid: process.pid,
       waiter: false,
+      takeover,
       requireToken: false,
     });
   }
@@ -155,6 +169,7 @@ export async function startServer({
   const sseClients = new Set();
   let hadSseClient = false;
   let activeHttpRequests = 0;
+  let pendingDeliveries = 0;
   let exitTimer = null;
   let closed = false;
   let lastDocSha = initialSnap.sha256;
@@ -220,6 +235,7 @@ export async function startServer({
       && hadSseClient
       && sseClients.size === 0
       && activeHttpRequests === 0
+      && pendingDeliveries === 0
       && Number.isFinite(idleExitGraceMs)
       && idleExitGraceMs > 0
     ) {
@@ -279,7 +295,7 @@ export async function startServer({
     if (nextSig !== lastLeaseSig) {
       lastLeaseView = nextView;
       lastLeaseSig = nextSig;
-      broadcast('lease_updated', { lease: nextView });
+      broadcast('lease_updated', { lease: { ...nextView, active_delivery: activeDelivery } });
     }
   }
 
@@ -405,6 +421,23 @@ export async function startServer({
   });
 
   async function deliverTask(task) {
+    if (activeDelivery) {
+      const dispatch = { channel: 'desktop', task_id: task.id };
+      try {
+        // agentapi may remain busy for minutes. Do not block editing on an acknowledgement.
+        pendingDeliveries += 1;
+        void feedback.submit(task).catch(() => {
+          // Request may already have reached the host. Only the journal can confirm it.
+        }).finally(() => {
+          pendingDeliveries -= 1;
+          armIdleExitTimer();
+          if (!closed) broadcast('tasks_updated', { task_id: task.id });
+        });
+        return { ...dispatch, state: feedback.receipt(task.id).state };
+      } catch {
+        return { ...dispatch, state: 'unknown' };
+      }
+    }
     if (typeof onTask === 'function') {
       try {
         return await onTask(task);
@@ -487,12 +520,19 @@ export async function startServer({
             if (v !== '') payload[k] = v;
           }
         }
+        const auth = extractAuth(payload, req);
+        if (httpRoute.mutating && activeDelivery && (
+          auth.bindToken !== activeBindToken || (auth.sessionId && auth.sessionId !== activeSessionId)
+        )) {
+          return sendJson(res, 409, { ok: false, code: 'session_superseded', error: '请使用原会话打开的文档窗口' });
+        }
         const out = await dispatchRoute(httpRoute.route, payload, {
           docPath: file,
-          auth: extractAuth(payload, req),
+          auth,
           allowUnbound: !boundRequested,
           activeSessionId,
           deliverTask,
+          activeDelivery,
           browser: true,
           emit: (eventName, data) => {
             if (eventName === 'doc_sha') {
@@ -514,6 +554,11 @@ export async function startServer({
         });
         if (httpRoute.route === 'lease' || httpRoute.route === 'open') {
           pollLeaseTransition();
+        }
+        if (out?.lease) out.lease.active_delivery = activeDelivery;
+        if (activeDelivery && Array.isArray(out?.tasks)) {
+          out.tasks = out.tasks.map(task => task.active_delivery && task.session_id === activeSessionId
+            ? { ...task, delivery_state: feedback.receipt(task.id).state } : task);
         }
         const status = out?.ok === false ? httpStatusForError(out) : 200;
         return sendJson(res, status, out);
@@ -605,6 +650,7 @@ export async function startServer({
     baseUrl,
     port: addr.port,
     path: file,
+    activeDelivery,
     sessionId: activeSessionId,
     bindToken: activeBindToken,
     requestTimeout: server.requestTimeout,

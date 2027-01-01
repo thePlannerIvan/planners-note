@@ -4,7 +4,7 @@
  * - ZERO periodic disk writes (`lease.json` is never touched while waiting).
  * - On startup before blocking on `fs.watch`, immediately surfaces any unfinished `claimed`
  *   task owned by the caller's bound `session_id` (`resumed: true`).
- * - On task arrival (including adopted offline unbound tasks), atomically claims
+ * - On task arrival (same binding, no active delivery), atomically claims
  *   `pending -> claimed` inside the document write lock (`resumed: false`).
  * - Exits cleanly on task claim/resume, session takeover (`superseded`), timeout, or SIGINT/SIGTERM.
  */
@@ -21,7 +21,7 @@ import {
 import {
   claimNextWaiterTask,
   isResumableClaimedTaskForSession,
-  isTaskEligibleForSession,
+  isWaiterCandidate,
   queuePathFor,
 } from './collab-queue.mjs';
 
@@ -58,22 +58,14 @@ export async function waitForTask({
       preserveRuntime: !runtime,
       ownerPid: process.pid,
       waiter: true,
+      takeover: false,
     });
     activeSessionId = acquired.lease.session_id;
     activeBindToken = acquired.lease.bind_token;
   } else {
     const existing = await readLease(file);
     if (existing?.bound && existing.status === 'active' && existing.session_id && existing.bind_token) {
-      const acquired = await acquireLease(file, {
-        sessionId: existing.session_id,
-        bindToken: existing.bind_token,
-        runtime: ambient.runtime,
-        preserveRuntime: !runtime,
-        ownerPid: process.pid,
-        waiter: true,
-      });
-      activeSessionId = acquired.lease.session_id;
-      activeBindToken = acquired.lease.bind_token;
+      throw Object.assign(Error('请以原会话身份启动备用监听'), { code: 'lease_busy' });
     } else {
       unboundMode = true;
     }
@@ -143,8 +135,8 @@ export async function waitForTask({
         hasCandidateTask = true;
       } else if (Array.isArray(rawQueue.tasks)) {
         hasCandidateTask = rawQueue.tasks.some(
-          (t) => (allowResume && isResumableClaimedTaskForSession(t, activeSessionId))
-            || isTaskEligibleForSession(t, activeSessionId),
+          (t) => (allowResume && !t.active_delivery && isResumableClaimedTaskForSession(t, activeSessionId))
+            || isWaiterCandidate(t, activeSessionId),
         );
       }
     }
@@ -305,7 +297,7 @@ export async function waitForTask({
       }, timeoutMs);
     }
 
-    // Immediate initial check (adopts any pre-existing offline unbound tasks)
+    // Check same-session pending tasks before the first filesystem event.
     checkOnce().catch(() => {});
   });
 }

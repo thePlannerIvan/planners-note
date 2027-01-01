@@ -8,9 +8,11 @@ import { existsSync, readFileSync, watch } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { taskNotice } from './desktop-feedback.mjs';
+import { acquireLease, readLease } from './lease.mjs';
 import { sha256 } from './doc-io.mjs';
 import { syncSidecarHead } from './doc-sync.mjs';
-import { dispatchRoute, MODEL_ONLY_ROUTES, resolveRouteName } from './router.mjs';
+import { dispatchRoute, MODEL_ONLY_ROUTES, resolveRouteName, ROUTES } from './router.mjs';
 import { fail } from './sidecar-store.mjs';
 import {
   docBindingOf,
@@ -22,10 +24,11 @@ const CLI_ENTRY_PATH = fileURLToPath(new URL('../planners-note.mjs', import.meta
 
 function dispatchReceipt(surface, task) {
   return {
-    channel: surface?.host === 'local' ? 'tasks' : 'wake',
+    channel: task.active_delivery ? 'wake' : 'tasks',
     task_id: task.id,
     status: task.status,
-    mode: surface?.data?.wake?.mode ?? 'steer',
+    mode: 'queue',
+    text: taskNotice(task),
     next: surface?.file ? `node ${CLI_ENTRY_PATH} tasks ${surface.file}` : '',
   };
 }
@@ -39,7 +42,7 @@ function errorReceipt(err) {
   };
 }
 
-export async function runCommand(surface, payload, { browser = true } = {}) {
+export async function runCommand(surface, payload, { browser = true, hostEnv = {} } = {}) {
   try {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       fail('command_shape', 'Command must be a JSON object');
@@ -56,13 +59,34 @@ export async function runCommand(surface, payload, { browser = true } = {}) {
     }
     if (!canonical) fail('command_operation', `Unknown route: ${route}`);
     const { docPath } = docBindingOf(surface);
+    // A shared worker may serve different conversations. Trust only this envelope.
+    const thread = surface.host === 'dsh' && hostEnv?.PLANNERS_ORIGIN_HOST === 'dsh'
+      ? hostEnv.PLANNERS_ORIGIN_THREAD?.trim() : null;
+    let auth;
+    if (thread) {
+      if (canonical === 'open') {
+        await acquireLease(docPath, { sessionId: thread, runtime: 'dsh', takeover: false }).catch(err => {
+          if (err.code !== 'lease_busy') throw err;
+        });
+      }
+      const lease = await readLease(docPath, { sessionId: thread });
+      const owned = lease.runtime === 'dsh' && lease.status === 'active' && lease.session_id === thread;
+      auth = { sessionId: thread, bindToken: owned ? lease.bind_token : null };
+      // Reject stale views even if a page knows a different writer's token.
+      if (!owned && ROUTES[canonical].mutating) {
+        fail('session_superseded', '文档已由其他会话接管');
+      }
+    }
     const out = await dispatchRoute(canonical, body, {
       docPath,
-      allowUnbound: true,
-      activeSessionId: null,
+      auth,
+      allowUnbound: !thread,
+      activeDelivery: Boolean(thread),
+      activeSessionId: thread,
       deliverTask: (task) => dispatchReceipt(surface, task),
       browser,
     });
+    if (out.lease && thread) out.lease.active_delivery = Boolean(auth.bindToken);
     return out;
   } catch (err) {
     return errorReceipt(err);
@@ -79,7 +103,7 @@ export async function runCommandJson({ rootArg = null, browser = true, rawInput 
       fail('command_shape', 'stdin is not valid JSON');
     }
     const surface = loadSurfaceFromEnv(rootArg);
-    return await runCommand(surface, payload, { browser });
+    return await runCommand(surface, payload, { browser, hostEnv: process.env });
   } catch (err) {
     return errorReceipt(err);
   }
@@ -175,7 +199,7 @@ export async function runWorkerStdio({
             env: msg?.env,
           });
         const payload = msg?.payload && typeof msg.payload === 'object' ? msg.payload : msg;
-        receipt = await runCommand(surface, payload, { browser });
+        receipt = await runCommand(surface, payload, { browser, hostEnv: msg.env });
         if (receipt?.ok) {
           ensureWorkerDocWatch(surface);
           try {

@@ -103,6 +103,11 @@
       return task?.status ?? null;
     }
 
+    function deliveryLabel(note) {
+      const task = (getTasks?.() ?? []).find(t => t.id === note.task_id);
+      return globalThis.AppTransport?.deliveryLabel(task) || '已提交';
+    }
+
     function isNoteLocked(note) {
       return note?.status === 'submitted' && getNoteTaskStatus(note) === 'claimed';
     }
@@ -401,7 +406,7 @@
           }),
           !isHandled && note.status === 'submitted' && (locked
             ? h('span', { className: 'note-status-chip is-locked', html: `${ICON.lock}<span>处理中</span>` })
-            : h('span', { className: 'note-status-chip', text: '已派发' })),
+            : h('span', { className: 'note-status-chip', text: deliveryLabel(note) })),
         ),
         h('div', { className: 'note-row-actions' }, locked ? [
           canRecover && h('button', {
@@ -562,7 +567,7 @@
         editingNote ? editingNote.id : null,
         recoveryOpenNoteId,
         [...recoveringTaskIds].sort(),
-        active.map((n) => [n.id, n.status, n.scope, n.text, n.anchor?.exact ?? '', getNoteTaskStatus(n) ?? '']),
+        active.map((n) => [n.id, n.status, n.scope, n.text, n.anchor?.exact ?? '', getNoteTaskStatus(n) ?? '', deliveryLabel(n)]),
         handled.map((n) => [n.id, n.scope, n.text, n.anchor?.exact ?? '']),
       ]);
 
@@ -966,12 +971,13 @@
         }
         notesState = res.notes ?? notesState;
         if (res.task) {
-          const nextTasks = [...(getTasks?.() ?? []).filter((t) => t.id !== res.task.id), res.task];
+          const current = res.task.active_delivery ? await getTransport().tasks().catch(() => null) : null;
+          const nextTasks = current?.tasks ?? [...(getTasks?.() ?? []).filter((t) => t.id !== res.task.id), res.task];
           setTasks?.(nextTasks);
           applyLeaseState(null, nextTasks);
         }
         renderNotes();
-        status('已派发批注给当前对话', false, { toast: true });
+        status('批注已提交', false, { toast: true });
       } catch (err) {
         status(`提交失败 · ${err.message}`, true);
       } finally {

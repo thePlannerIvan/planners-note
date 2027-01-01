@@ -137,7 +137,7 @@ test('a conversion requires an earlier receipt, and takeover blocks subsequent w
   assert.equal(first.status, 'partial');
   assert.equal(first.added.length, 1);
   assert.deepEqual(first.dismissed, []);
-  const srv = await startServer({ docPath, sessionId: 'new' });
+  const srv = await startServer({ docPath, takeover: true, sessionId: 'new' });
   t.after(() => srv.close());
   const late = await pushSuggestions(docPath, { dismiss });
   assert.equal(late.rejected[0].code, 'session_superseded');

@@ -211,7 +211,8 @@ test('unified review queue: suggest never mutates .md; accept/accept-all apply c
     assert.equal((await listTasks(docPath, { status: 'cancelled' })).tasks.length, 1);
     assert.equal((await listTasks(docPath, { status: 'pending' })).tasks.length, 2);
     await assert.rejects(() => listTasks(docPath, { status: 'bogus' }), { code: 'task_status' });
-    const taken = await takeNextTask(docPath);
+    assert.equal((await takeNextTask(docPath)).task, null);
+    const taken = await takeNextTask(docPath, { sessionId: 'sess-1' });
     assert.equal(taken.task.status, 'claimed');
     assert.equal(taken.task.kind, 'flag_verify');
     // Claimed task remains in default active view

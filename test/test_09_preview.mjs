@@ -189,7 +189,7 @@ test('B6: projected copy stays stable through withdrawal, then the latest review
   await pushSuggestions(docPath, [{ exact: '旧文', replacement: '来稿' }]);
   await count.click();
   await preview.waitFor();
-  const next = await startServer({ docPath, sessionId: 'next', port: 0, idleExitGraceMs: 0 });
+  const next = await startServer({ docPath, takeover: true, sessionId: 'next', port: 0, idleExitGraceMs: 0 });
   t.after(() => next.close());
   await page.getByRole('alert').filter({ hasText: '只读' }).waitFor();
   await page.keyboard.press('Escape');

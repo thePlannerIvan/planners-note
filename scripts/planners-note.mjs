@@ -47,8 +47,8 @@ export {
 export const USAGE = `Planners-note CLI (planners-note/1)
 
 Usage:
-  planners-note open <doc.md> [--port 0] [--host 127.0.0.1] [--session <id>] [--bind-token <tok>] [--runtime <local|antigravity>] [--open]
-  planners-note surface <doc.md> [--json]
+  planners-note open <doc.md> [--port 0] [--host 127.0.0.1] [--session <id>] [--bind-token <tok>] [--runtime <local|codex|antigravity>] [--open|--no-open] [--takeover]
+  planners-note surface <doc.md> [--json] [--takeover]
   planners-note wait <doc.md> [--session <id>] [--token <tok>] [--timeout <ms>] [--fallback <ms>] [--runtime <name>]
   planners-note suggest <doc.md> (--file <json> | --json-stdin | --dismiss <flag-id>)
   planners-note tasks <doc.md|review-surface.json> [--all] [--status <pending|claimed|completed|cancelled>] [--take [--session <id>]] [--claim <id>] [--release <id>] [--cancel <id>] [--complete <id>] [--summary <text>]
@@ -65,20 +65,21 @@ Subcommands:
 `;
 
 export const SUBCOMMAND_USAGE = {
-  open: `Usage: planners-note open <doc.md> [--port 0] [--host 127.0.0.1] [--session <id>] [--bind-token <tok>] [--runtime <local|antigravity>] [--open]
+  open: `Usage: planners-note open <doc.md> [--port 0] [--host 127.0.0.1] [--session <id>] [--bind-token <tok>] [--runtime <local|codex|antigravity>] [--open|--no-open] [--takeover]
 
-Start local HTTP + SSE server for a pure Markdown file, bind a persistent Session Lease (never idle-expires; superseded only on takeover), and print connection JSON ({ ok, url, base_url, port, path, session_id }).
+Start local HTTP + SSE server for a pure Markdown file, bind a persistent Session Lease (never idle-expires; superseded only on takeover), and print connection JSON ({ ok, url, base_url, port, path, session_id, active_delivery }).
+Only use --takeover after an explicit handoff. Codex opens the returned URL in a visible in-app tab.
 Page close drains after a short grace window unless active SSE clients remain connected.
 `,
-  surface: `Usage: planners-note surface <doc.md> [--json]
+  surface: `Usage: planners-note surface <doc.md> [--json] [--takeover]
 
 Create .planners-note/<bucket>/{review-surface.json, binding.json, index.html} for DSH sidebar hosting (review-surface/2.0.0).
 index.html stays lightweight; Mermaid diagrams load lazily on demand via the read-only mermaid_bundle command route.
 `,
   wait: `Usage: planners-note wait <doc.md> [--session <id>] [--token <tok>] [--timeout <ms>] [--fallback <ms>] [--runtime <name>]
 
-Block via fs.watch (+5s fallback) until an eligible pending task (including auto-adopted offline session_id: null tasks) arrives — atomically claiming it (pending -> claimed, resumed: false) inside the document write lock — or another session takes over (event: "superseded").
-On startup before blocking, immediately surfaces any unfinished claimed task owned by the caller's bound session_id (resumed: true) so a restarted Agent never deadlocks behind its own lock.
+Block via fs.watch (+5s fallback) until a pending backup task for this session arrives — atomically claiming it (pending -> claimed, resumed: false) inside the document write lock — or another session takes over (event: "superseded").
+On startup before blocking, immediately surfaces any unfinished backup task owned by the caller's bound session_id (resumed: true) so a restarted Agent never deadlocks behind its own lock.
 Tracks Waiter Presence in presence.json independently of Session Lease ownership and writing/saving permissions.
 `,
   suggest: `Usage: planners-note suggest <doc.md> (--file <json> | --json-stdin | --dismiss <flag-id>)
@@ -127,7 +128,7 @@ For a claimed flag_verify task, use the task id and each item's suggestion_id as
 
 List active (pending/claimed) tasks by default (use --all for completed/cancelled history or --status <status> for a single status), atomically claim (--take [--session <id>] or --claim <id>), release/cancel stuck tasks (--release <id> / --cancel <id>), or finish (--complete <id>) tasks in unified sidecar queue.json (notes / flag_verify).
 --complete <id> --session <id> checks the current owner so a late result cannot complete a reassigned task.
---take automatically adopts offline unbound tasks (session_id: null) for the active session and locks linked notes (note_locked) until --complete transitions them to handled.
+--claim <id> --session <id> atomically claims an active batch. Stop if resumed: true. --take is for manual recovery of backup or unbound tasks only.
 --release <id> unlocks a claimed task back to pending (clearing claimed_at) for editing or re-pickup; --cancel <id> cancels a pending/claimed task and reverts linked submitted notes back to draft.
 To dismiss flag items, use the single canonical path: planners-note suggest <doc.md> --dismiss <flag-id>.
 `,
@@ -191,6 +192,8 @@ async function cmdOpen(args) {
     sessionId: ambient.sessionId,
     bindToken: opts['bind-token'] || opts.token || null,
     runtime: ambient.runtime,
+    desktop: true,
+    takeover: opts.takeover === true,
     idleExitGraceMs: opts.grace !== undefined ? Number(opts.grace) : DEFAULT_IDLE_EXIT_GRACE_MS,
     onClose: () => process.exit(0),
   });
@@ -201,8 +204,9 @@ async function cmdOpen(args) {
     port: srv.port,
     path: srv.path,
     session_id: srv.sessionId,
+    active_delivery: srv.activeDelivery,
   })}\n`);
-  if (opts.open) {
+  if (opts.open && !opts['no-open'] && ambient.runtime !== 'codex') {
     const opener = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'start' : 'xdg-open';
     const child = spawn(opener, [srv.url], { stdio: 'ignore', detached: true });
     child.on('error', () => {});
@@ -214,11 +218,11 @@ async function cmdOpen(args) {
 
 async function cmdSurface(args) {
   const { opts, positional } = parseFlagList(args, []);
-  const unknownFlag = Object.keys(opts).find((k) => k !== 'json' && k !== 'help');
+  const unknownFlag = Object.keys(opts).find((k) => k !== 'json' && k !== 'help' && k !== 'takeover');
   if (unknownFlag) fail('cli_args', `Unknown flag for surface: --${unknownFlag}`);
   const docArg = positional[0];
-  if (!docArg) fail('cli_args', 'Usage: planners-note surface <doc.md> [--json]');
-  const out = await buildSurface({ docPath: docArg });
+  if (!docArg) fail('cli_args', 'Usage: planners-note surface <doc.md> [--json] [--takeover]');
+  const out = await buildSurface({ docPath: docArg, takeover: opts.takeover === true });
   if (opts.json) {
     process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
   } else {
@@ -344,6 +348,18 @@ async function cmdTasks(args) {
   const target = positional[0];
   if (!target) fail('cli_args', 'Usage: planners-note tasks <doc.md|review-surface.json> [--all|--status <status>|--take|--claim <id>|--release <id>|--cancel <id>|--complete <id>]');
   const docPath = resolveDocTarget(target);
+  const taskId = opts.claim || opts.complete || opts.release || opts.cancel;
+  if (taskId) {
+    const task = (await listTasks(docPath)).tasks.find(item => item.id === taskId);
+    if (task?.active_delivery && task.delivery_host !== 'dsh') {
+      const ambient = resolveAmbientSession();
+      if (!ambient.sessionId || ambient.sessionId !== task.session_id || ambient.runtime !== task.delivery_host
+          || (opts.session && opts.session !== ambient.sessionId)) {
+        fail('task_state', '请从发起此批次的原对话操作');
+      }
+      opts.session = ambient.sessionId;
+    }
+  }
   let out;
   if (opts.take) out = await takeNextTask(docPath, { sessionId: opts.session || null });
   else if (opts.claim) out = await claimTask(docPath, { task_id: opts.claim, session_id: opts.session || null });

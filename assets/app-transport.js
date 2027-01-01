@@ -31,6 +31,19 @@
     asset_upload: '/api/assets/upload',
   };
 
+  function deliveryLabel(task) {
+    if (!task?.active_delivery) return '';
+    return ({
+      queued: '原对话排队中',
+      'accepted-unverified': '等待确认',
+      processing: '处理中',
+      completed: '已完成',
+      failed: '处理失败',
+      undelivered: '未送达',
+      saved: '已保存，尚未通知',
+    })[task.delivery_state] || '等待确认';
+  }
+
   function bridgeUsable() {
     const inFrame = globalThis.parent && globalThis.parent !== globalThis;
     return typeof globalThis.ReviewBridge !== 'undefined' && (inFrame || typeof globalThis.__REVIEW_BASE__ === 'string');
@@ -136,6 +149,12 @@
     const send = async (route, body) => {
       const receipt = await review.command({ route, body: body || {} });
       if (!receipt || typeof receipt !== 'object') throw Error(`侧栏命令 ${route} 无回执`);
+      if (['open', 'tasks'].includes(route) && Array.isArray(receipt.tasks) && typeof review.receipt === 'function') {
+        await Promise.all(receipt.tasks.filter(task => task.active_delivery && task.status === 'pending').map(async task => {
+          try { task.delivery_state = (await review.receipt(task.id))?.state; }
+          catch { /* No proof of delivery. Never repeat wake on a read. */ }
+        }));
+      }
       return receipt;
     };
     const dispatchWithWake = async (route, payload) => {
@@ -144,13 +163,15 @@
       if (receipt.ok && dispatch.channel === 'wake') {
         if (typeof review.wake === 'function') {
           try {
-            const woke = await review.wake({ unit: receipt.task?.id, text: dispatch.text });
-            receipt.dispatch = { ...dispatch, woke: woke?.ok !== false };
+            const id = receipt.task.id;
+            const result = await review.wake({ unit: id, submissionId: id, text: dispatch.text });
+            receipt.dispatch = { ...dispatch, state: result?.state || 'accepted-unverified' };
           } catch (error) {
-            receipt.dispatch = { ...dispatch, woke: false, error: error?.message ?? String(error) };
+            receipt.dispatch = { ...dispatch, state: 'accepted-unverified', error: error?.message ?? String(error) };
           }
         }
       }
+      if (receipt.task) receipt.task.delivery_state = receipt.dispatch?.state;
       return receipt;
     };
 
@@ -206,5 +227,5 @@
     return localTransport();
   }
 
-  return { connect, ROUTES };
+  return { connect, ROUTES, deliveryLabel };
 });

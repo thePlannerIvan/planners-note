@@ -96,7 +96,7 @@ export async function buildSurface(docOrOpts = {}, extraOpts = {}) {
     dir: '../..',
     entry: `.planners-note/${bucket}/index.html`,
     wake: {
-      mode: 'steer',
+      mode: 'queue',
       text: 'Planners-note 派发了一条审阅任务（{unit}）：请读取任务并用 suggest 推送修订建议，勿直接覆写原文。',
     },
     watch: [...SURFACE_WATCH_FILES],
@@ -114,6 +114,10 @@ export async function buildSurface(docOrOpts = {}, extraOpts = {}) {
       ownerPid: process.pid,
       waiter: false,
       requireToken: false,
+      takeover: opts.takeover === true,
+    }).catch(err => {
+      // Rendering a surface grants no right to evict the active writer.
+      if (err.code !== 'lease_busy') throw err;
     });
   }
 

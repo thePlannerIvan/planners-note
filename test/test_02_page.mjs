@@ -284,7 +284,7 @@ test('B8: history restores an archive, then takeover locks editing controls in t
   await title.click();
   await button('版本历史').click();
   await button('恢复此版本').first().waitFor();
-  const other = await startServer({ docPath, sessionId: 'next', port: 0, idleExitGraceMs: 0 });
+  const other = await startServer({ docPath, takeover: true, sessionId: 'next', port: 0, idleExitGraceMs: 0 });
   t.after(() => other.close());
   await page.getByRole('alert').filter({ hasText: '只读' }).waitFor();
   assert.ok(await button('恢复此版本').first().isDisabled());

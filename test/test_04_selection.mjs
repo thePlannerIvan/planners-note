@@ -83,7 +83,7 @@ test('B4/B8: cancelling from a narrow drawer restores the selected text even wit
   await page.getByRole('button', { name: '添加批注', exact: true }).click();
   await draft.fill('确认数字');
   await page.keyboard.press('ControlOrMeta+Enter');
-  await page.getByText('已派发', { exact: true }).waitFor();
+  await page.getByText('已提交', { exact: true }).waitFor();
   const { tasks } = await listTasks(docPath);
   assert.equal(tasks.length, 1);
   assert.deepEqual(tasks[0].items.map(i => [i.scope, i.anchor.exact, i.text]), [['fragment', '**这一条**', '确认数字']]);
@@ -121,7 +121,7 @@ test('B8: failed note save preserves the draft, queues nothing, and retries once
   assert.equal(await draft.inputValue(), '补充说明');
   assert.equal((await listTasks(docPath)).tasks.length, 0);
   await page.getByRole('button', { name: /提交模型/ }).click();
-  await page.getByText('已派发', { exact: true }).waitFor();
+  await page.getByText('已提交', { exact: true }).waitFor();
   const { tasks } = await listTasks(docPath);
   assert.equal(tasks.length, 1);
   assert.deepEqual(tasks[0].items.map(i => [i.anchor.exact, i.text]), [['第二条', '补充说明']]);
@@ -168,7 +168,7 @@ test('B4: source mode keeps selected Markdown, returns focus on cancel, and neve
   await page.keyboard.press('ControlOrMeta+k');
   await draft.fill('复核此项');
   await page.keyboard.press('ControlOrMeta+Enter');
-  await page.getByText('已派发', { exact: true }).waitFor();
+  await page.getByText('已提交', { exact: true }).waitFor();
   const { tasks } = await listTasks(docPath);
   assert.deepEqual(tasks[0].items.map(i => [i.scope, i.anchor?.exact]), [['fragment', '第二条']]);
   await raw.focus();
@@ -179,7 +179,7 @@ test('B4: source mode keeps selected Markdown, returns focus on cancel, and neve
   await page.keyboard.press('ControlOrMeta+k');
   await draft.fill('校对原始标记');
   await page.keyboard.press('ControlOrMeta+Enter');
-  await page.getByText('已派发', { exact: true }).nth(1).waitFor();
+  await page.getByText('已提交', { exact: true }).nth(1).waitFor();
   const again = await listTasks(docPath);
   const item = again.tasks.flatMap(task => task.items).find(i => i.text === '校对原始标记');
   assert.equal(item.anchor.exact, '- **第一条**');
